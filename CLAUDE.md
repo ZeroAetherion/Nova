@@ -104,7 +104,69 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-16: **The still-screen keyframe needs real motion** (deployed, Xbox test owed) + **the repo split is next**
+## 2026-12-16 (later): **AMD AMF + Intel VPL encoders** (built, NOT run on hardware) + **Nova 2.0 is back on**
+
+**Status first.** Nova 2.0 (multi-seat concurrent Windows sessions with
+VirtualHere USB isolation) is back on, alongside the longer-term Sovereign OS /
+Aetherion work. **The repo split below is ON HOLD** until Beta-2 has been tested
+on the Xbox and multi-vendor GPU support has shipped. The checklist is approved;
+do not start it early.
+
+**What landed (uncommitted at the time of writing):** `[stream] encoder =
+"auto" | "nvenc" | "amf" | "qsv"` (default `auto`). **The NVENC path is
+unchanged** (preset, AQ, intra-refresh tiering, LTR/RFI, `StaticRefine`); the
+smoke test below re-runs it as the control.
+
+- **`nova_shim.dll` delay-loads `nvEncodeAPI64.dll`** (`/DELAYLOAD` +
+  `delayimp.lib`). Before this, Nova could not START on a PC without an
+  NVIDIA driver. `NvencRuntimeAvailable()` (LoadLibraryEx from System32) guards
+  every NVENC entry, because a missing delay-loaded DLL raises an SEH exception
+  that `/EHsc` cannot catch (`InitEncoder` returns -30). **Rule: never add a
+  static import of a vendor runtime to the shim.** CI checks this with dumpbin,
+  and the CI NVENC stub is gone (the test executables now start with no GPU
+  runtime at all).
+- **`src/gpu.rs` picks the adapter before the ONE D3D11 device is created**
+  (`WgcCapturer::create_d3d11_device` → `gpu::encoder_adapter()`). Capture and
+  encode share that device, so the backend is decided when the adapter is chosen;
+  `Encoder::new` then reads the device's vendor (0x10DE / 0x1002 / 0x8086).
+  `auto` = adapter 0 if its runtime is installed, else NVIDIA → AMD → Intel. An
+  explicit preference that cannot be met falls back to `auto` and logs why.
+  Logs: `🖥️ GPU i …`, `🎛️ Encoder GPU: …`. Adapter 0 keeps the original
+  device-creation call byte for byte. Cross-adapter capture works: WGC delivers
+  on any device, and DDA already copies through the CPU.
+- **Shim:** the colour conversion is shared, split out of `InitColorConversion`
+  and `EncodeFrame` into `SetConversionGeometry`, `InitConversionPipeline` and
+  `ConvertFrameIntoEncoderInput` (code moved, not changed). AMF and QSV live
+  behind `hwenc.h`'s `NovaHwEncoder` (`amf_encoder.cpp`, `vpl_encoder.cpp`) and
+  the exports `OpenHwEncoder`, `HwEncodeFrame`, `HwReconfigureBitrate`,
+  `CleanupHwEncoder` and `HwEncoderRuntimeAvailable`. Both new backends use CBR
+  with a 4-frame VBV and no filler, an infinite GOP, one reference, an
+  intra-refresh sweep about every 2.5 s, BT.709 limited range for SDR and
+  BT.2020 PQ full range with mastering-display and CLL metadata for HDR10, and
+  IDR on demand.
+- **AMF:** vendored MIT headers (`shim/third_party/amf`, v1.5.3), with
+  `amfrt64.dll` loaded at run time. Input is wrapped zero-copy with
+  `CreateSurfaceFromDX11Native`, using ULTRA_LOW_LATENCY usage.
+- **VPL:** the libvpl 2.17 dispatcher is compiled from source by `build.rs` (no
+  Intel SDK needed) and finds the GPU runtime itself. Input goes through
+  `ImportFrameSurface` (API 2.10+), with `WriteIVFHeaders` OFF for AV1 (the
+  same IVF trap as NVENC AV1, 2026-07-11). Older Media-SDK-only iGPUs are refused
+  with a log line.
+- **Limits, stated honestly:**
+  - AMF and QSV have no RFI or LTR, so every repair is an IDR (`DrainRepairQueue`
+    falls through, and the IDR fallback is still charged as congestion).
+  - **The Master still advertises a static `0x1301`**, so a GPU without AV1
+    encode fails a session that negotiates AV1. Per-backend codec capability is
+    the follow-up.
+  - Neither new backend has run on hardware: this PC's 9800X3D iGPU is disabled
+    (no `VEN_1002` device, no `amfrt64.dll`).
+- **Smoke test** (ignored, release build): `cargo test -p nova-server --release
+  --lib --locked hwenc_smoke -- --ignored --nocapture --test-threads=1` runs
+  `hwenc_smoke_{nvenc,amf,qsv}`. Each encodes H.264, HEVC, HEVC HDR10 and AV1 at
+  1080p120, then checks the first-frame keyframe, an IDR on demand at frame 60,
+  a reconfigure, and no `DKIF` in AV1. **NVENC passes on the RTX 5070.**
+
+## 2026-12-16: **The still-screen keyframe needs real motion** (deployed, Xbox test owed) + **the repo split (now on hold, see above)**
 
 **Symptom:** on a 4K120 HDR10 Echo/Xbox session the picture periodically
 went soft, "as if the signal got weak", then sharpened again. **Measured
@@ -126,7 +188,7 @@ per session, each one second after motion stops, not one every 10 s.
 **Signature to recognise:** `🧊` lines at a steady 10 s cadence with
 `🎞 Encoder output` at ~10-30 Kbps between them.
 
-**Roadmap: Nova and Echo become separate repositories.** Echo's clients
+**Roadmap: Nova and Echo become separate repositories** (on hold, see the section above). Echo's clients
 (`echo-xbox` + `xbox/`, `echo-android` + `android/`) move to their own repo so
 the Microsoft Store package builds from a tree that contains no host code,
 service, drivers or SYSTEM-level components, and so the host can grow toward

@@ -11,6 +11,9 @@ pub mod debug; // pub so nova-server binary can call init_debug_logger() during 
 /// future CLI/diagnostic mode can drive the same surfaces in-process.
 pub mod echo;
 mod encoder;
+mod gpu;
+#[cfg(test)]
+mod hwenc_smoke;
 #[cfg(test)]
 mod encode_bench;
 mod gamepad_mouse;
@@ -2716,6 +2719,9 @@ impl StaticRefine {
 /// Hand `[stream] nvenc_preset / nvenc_aq / nvenc_aq_strength` to the shim
 /// and say what was chosen. Called by both capture loops at startup.
 fn apply_encoder_tuning(stream: &config::StreamConfig) {
+    // Which GPU/encoder: must precede the first D3D11 device (both loops call
+    // this before building their capturer).
+    gpu::set_encoder_preference(&stream.encoder);
     let (preset, aq) = (stream.nvenc_preset(), stream.nvenc_aq_mode());
     encoder::set_encoder_tuning(preset, aq, i32::from(stream.nvenc_aq_strength));
     let aq_name = match aq {

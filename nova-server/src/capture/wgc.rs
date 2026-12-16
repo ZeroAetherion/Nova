@@ -400,13 +400,27 @@ impl WgcCapturer {
     /// the shared device when starting DDA-first (pre-login boot, where WGC
     /// cannot initialize at all).
     pub(crate) fn create_d3d11_device() -> Result<ID3D11Device> {
+        // `[stream] encoder` (gpu.rs) decides the adapter. None = the system
+        // default, created exactly as it always was (every NVIDIA-default PC
+        // in auto mode). Some = another GPU's encoder was chosen: the device
+        // must live on that GPU, and its encoder runtime needs the D3D11
+        // video interfaces, so VIDEO_SUPPORT is requested there.
+        let adapter: Option<IDXGIAdapter> =
+            crate::gpu::encoder_adapter().and_then(|a| a.cast::<IDXGIAdapter>().ok());
         unsafe {
             let mut device = None;
+            let (driver_type, flags) = match adapter {
+                None => (D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+                Some(_) => (
+                    D3D_DRIVER_TYPE_UNKNOWN, // required when an adapter is supplied
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                ),
+            };
             D3D11CreateDevice(
-                None,                           // let the system pick the primary GPU
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter.as_ref(),
+                driver_type,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&[D3D_FEATURE_LEVEL_11_1]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),

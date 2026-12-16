@@ -15,6 +15,9 @@
 #include "NvEncoderD3D11.h"
 #include "snapshot.h"
 #include "recorder.h"
+#include "hwenc.h"   // AMD AMF / Intel QSV backends (amf_encoder.cpp, vpl_encoder.cpp)
+
+extern "C" __declspec(dllexport) int NvencRuntimeAvailable();
 
 // ==================== SHIM FILE LOGGER ====================
 // Writes to the same nova.log as the Rust side.
@@ -1438,7 +1441,9 @@ extern "C" __declspec(dllexport) void SetHdrMetadata(
 }
 
 // ==================== INIT COLOR CONVERSION ====================
-extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, int width, int height, bool is_hdr, int fps) {
+// Session geometry for the conversion. Shared by NVENC's InitColorConversion
+// and the AMF/QSV path (OpenHwEncoder) — vendor-neutral by construction.
+static void SetConversionGeometry(int width, int height, bool is_hdr) {
     g_isHdr      = is_hdr;
     g_encWidth   = (UINT)width;
     g_encHeight  = (UINT)height;
@@ -1448,6 +1453,13 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
     // size/format from this encoder (see the g_capWidth block's comment).
     g_lastSrcTex = nullptr;
     UpdateScaleRect();
+}
+
+static int InitConversionPipeline(ID3D11Device* device, ID3D11Texture2D* targetTex,
+                                  bool is_hdr, int width, int height, const char* targetName);
+
+extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, int width, int height, bool is_hdr, int fps) {
+    SetConversionGeometry(width, height, is_hdr);
     if (!device || !g_context) {
         ShimLog("❌ InitColorConversion: device=%p context=%p — null pointer (Session 0 D3D11 failure?)\n",
             device, g_context);
@@ -1539,6 +1551,17 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
     // Cache the NVENC input texture for both paths.
     g_nvencInputTex = nvencInputTex; // borrowed — do NOT AddRef or Release
 
+    return InitConversionPipeline(device, nvencInputTex, is_hdr, width, height, "NVENC");
+}
+
+// Shaders, typed Y/UV render-target views on the encoder's input texture,
+// tone-map constants and the cursor pipeline. `targetTex` is NVENC's own
+// input buffer, or the NV12/P010 texture an AMF/QSV backend owns; the code is
+// the same either way (moved here unchanged from InitColorConversion).
+static int InitConversionPipeline(ID3D11Device* device, ID3D11Texture2D* nvencInputTex,
+                                  bool is_hdr, int width, int height, const char* targetName) {
+    HRESULT hr = S_OK;
+
     // ── Compile the YUV conversion shaders (once per process) ────────────────
     // Apollo-style: typed RTV draws replace both VideoProcessorBlt (SDR) and
     // the CS+UAV path (HDR).  RTVs with typed planar formats (R8_UNORM / R8G8_UNORM
@@ -1629,7 +1652,8 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
         hr = device->CreateRenderTargetView(nvencInputTex, &rtvDesc, &g_nv12UVRtv);
         if (FAILED(hr)) { ShimLog("❌ NV12 UV RTV failed: 0x%08X\n", (unsigned)hr); return -11; }
 
-        ShimLog("✅ NV12 typed RTVs created (R8_UNORM Y, R8G8_UNORM UV) — Apollo-style SDR path\n");
+        ShimLog("✅ NV12 typed RTVs created (R8_UNORM Y, R8G8_UNORM UV) — Apollo-style SDR path%s%s\n",
+                strcmp(targetName, "NVENC") == 0 ? "" : " on ", strcmp(targetName, "NVENC") == 0 ? "" : targetName);
     }
 
     // ── Create P010 typed RTVs directly on the NVENC input texture (HDR) ───────
@@ -1655,8 +1679,8 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
         hr = device->CreateRenderTargetView(nvencInputTex, &rtvDesc, &g_p010UVRtv);
         if (FAILED(hr)) { ShimLog("❌ P010 UV RTV on NVENC tex failed: 0x%08X\n", (unsigned)hr); return -13; }
 
-        ShimLog("✅ P010 RTVs created directly on NVENC input tex (%dx%d) — no intermediate, no CopyResource\n",
-               width, height);
+        ShimLog("✅ P010 RTVs created directly on %s input tex (%dx%d) — no intermediate, no CopyResource\n",
+               targetName, width, height);
     }
 
     // Tone-mapping constants (b0) — the SDR white level the conversion shaders
@@ -1751,6 +1775,13 @@ extern "C" __declspec(dllexport) int InitEncoder(
 {
     g_lastInitStatus = 0;
     if (!g_device) return -1;
+    // nvEncodeAPI64.dll is DELAY-loaded (build.rs) so nova_shim.dll also loads
+    // on AMD- and Intel-only PCs. The first NVENC call would raise a delay-load
+    // SEH exception that /EHsc cannot catch, so refuse here instead.
+    if (!NvencRuntimeAvailable()) {
+        ShimLog("❌ InitEncoder: nvEncodeAPI64.dll is not installed — no NVIDIA driver on this PC\n");
+        return -30;
+    }
     g_hdrMetadataReady = false;
 
     GUID codecGuid = NV_ENC_CODEC_H264_GUID;
@@ -2319,15 +2350,11 @@ static bool DrainRepairQueue(bool alreadyIdr) {
 }
 
 // ==================== ENCODE FRAME ====================
-extern "C" __declspec(dllexport) int EncodeFrame(
-    void* /*encoder*/, void* d3d11_texture,
-    int /*width*/, int /*height*/,
-    uint8_t* out_buffer, int max_size,
-    uint64_t frame_index)
-{
-    if (!g_nvEncoder || !d3d11_texture) return -1;
-
-    ID3D11Texture2D* dxgiFrame = (ID3D11Texture2D*)d3d11_texture;
+// Capture → composite (+cursor, +bug-report snapshot) → NV12/P010 in the
+// encoder's input texture. Vendor-neutral: NVENC's EncodeFrame and the AMF/QSV
+// HwEncodeFrame both run it. False = the frame was dropped before encode (the
+// conditions that used to `return 0` from EncodeFrame, which still does).
+static bool ConvertFrameIntoEncoderInput(ID3D11Texture2D* dxgiFrame) {
 
     // Use dimensions cached in InitColorConversion — avoids a per-frame COM
     // GetDesc() round-trip on the hot encode path. Resolution can only change
@@ -2592,6 +2619,18 @@ extern "C" __declspec(dllexport) int EncodeFrame(
         g_context->PSSetShader(nullptr, nullptr, 0);
         // srcSRV is the cached g_compositeSRV — do NOT Release here.
     }
+    return true;
+}
+
+extern "C" __declspec(dllexport) int EncodeFrame(
+    void* /*encoder*/, void* d3d11_texture,
+    int /*width*/, int /*height*/,
+    uint8_t* out_buffer, int max_size,
+    uint64_t frame_index)
+{
+    if (!g_nvEncoder || !d3d11_texture) return -1;
+
+    if (!ConvertFrameIntoEncoderInput((ID3D11Texture2D*)d3d11_texture)) return 0;
 
     std::vector<NvEncOutputFrame> vPacket;
     // Nova RFI: every frame carries picParams now, because inputTimeStamp must
@@ -3117,4 +3156,178 @@ extern "C" __declspec(dllexport) void NotifyLtrAcked(uint64_t frame_index) {
 // Whether the frame just encoded was an LTR recovery frame.
 extern "C" __declspec(dllexport) int LastFrameWasLtrRecovery() {
     return g_lastFrameLtrRecovery.load() ? 1 : 0;
+}
+
+// ==================== NON-NVIDIA HARDWARE ENCODERS (AMF / QSV) ====================
+//
+// Everything below is reached ONLY when Rust chose AMF or QSV for this session
+// (encoder.rs `Backend`). The NVENC exports above are untouched by it: an
+// NVIDIA session never calls a Hw* function, and a Hw* session never calls an
+// NVENC one, so `g_nvEncoder` stays null for its whole life. That is what makes
+// the shared repair ladder safe here: with no NVENC session, RFI and LTR both
+// decline (they test g_nvEncoder) and DrainRepairQueue answers "IDR".
+
+static NovaHwEncoder*       g_hwEnc = nullptr;
+static std::vector<uint8_t> g_hwOut;
+
+// nvEncodeAPI64.dll is delay-loaded; this is the only way the shim asks
+// whether it exists. LOAD_LIBRARY_SEARCH_SYSTEM32: the driver installs it
+// there, and a copy beside the exe must not stand in for a missing driver.
+extern "C" __declspec(dllexport) int NvencRuntimeAvailable() {
+    static int cached = -1;
+    if (cached < 0) {
+        HMODULE h = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        cached = h ? 1 : 0;   // kept loaded: the delay-load stub resolves against it
+    }
+    return cached;
+}
+
+// 1 = AMF, 2 = QSV. Whether the vendor runtime is installed on this PC.
+extern "C" __declspec(dllexport) int HwEncoderRuntimeAvailable(int backend) {
+    switch (backend) {
+        case NOVA_HW_AMF: return NovaAmfRuntimeAvailable() ? 1 : 0;
+        case NOVA_HW_QSV: return NovaVplRuntimeAvailable() ? 1 : 0;
+        default:          return 0;
+    }
+}
+
+extern "C" __declspec(dllexport) int CleanupEncoder(void* encoder);
+
+// Open + configure an AMF/QSV session on `device` and build the conversion
+// pipeline onto its input texture. The equivalent of NVENC's OpenNvEncSession
+// + InitEncoder + InitColorConversion, in one call. 0 or a negative code.
+extern "C" __declspec(dllexport) int OpenHwEncoder(
+    int backend, void* d3d11_device, const char* codec,
+    int width, int height, int bitrate_kbps, int fps, int is_hdr)
+{
+    if (!d3d11_device || !codec) return -1;
+    if (g_hwEnc || g_device) {
+        ShimLog("❌ OpenHwEncoder: a previous encoder was not cleaned up\n");
+        return -2;
+    }
+    g_device = (ID3D11Device*)d3d11_device;
+    g_device->AddRef();
+    g_device->GetImmediateContext(&g_context);
+
+    {
+        IDXGIDevice* dxgiDev = nullptr;
+        if (SUCCEEDED(g_device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev))) {
+            IDXGIAdapter* adapter = nullptr;
+            if (SUCCEEDED(dxgiDev->GetAdapter(&adapter))) {
+                DXGI_ADAPTER_DESC desc = {};
+                if (SUCCEEDED(adapter->GetDesc(&desc)))
+                    ShimLog("[Shim] %s on D3D11 GPU adapter: %S (vendor 0x%04X)\n",
+                            backend == NOVA_HW_AMF ? "AMF" : "QSV", desc.Description, desc.VendorId);
+                adapter->Release();
+            }
+            dxgiDev->Release();
+        }
+    }
+
+    NovaHwConfig cfg;
+    cfg.width        = width;
+    cfg.height       = height;
+    cfg.fps          = fps > 0 ? fps : 60;
+    cfg.bitrate_kbps = bitrate_kbps;
+    cfg.codec        = strcmp(codec, "hevc") == 0 ? 1 : strcmp(codec, "av1") == 0 ? 2 : 0;
+    cfg.hdr          = is_hdr != 0;
+    cfg.vbv_frames   = (int)kVbvFrames;
+    // Same rule as NVENC's: the sweep is for Echo sessions; Moonlight asks for
+    // an IDR on every loss, and these backends have no RFI/LTR to repair with,
+    // so for Echo the sweep is the only repair cheaper than a keyframe.
+    cfg.intra_refresh = g_intraRefreshAllowed;
+    if (cfg.hdr) {
+        BuildHdrMetadata();   // the nova.toml [hdr] values, as NVENC uses them
+        cfg.prim_r[0] = g_masteringDisplay.r.x; cfg.prim_r[1] = g_masteringDisplay.r.y;
+        cfg.prim_g[0] = g_masteringDisplay.g.x; cfg.prim_g[1] = g_masteringDisplay.g.y;
+        cfg.prim_b[0] = g_masteringDisplay.b.x; cfg.prim_b[1] = g_masteringDisplay.b.y;
+        cfg.white[0]  = g_masteringDisplay.whitePoint.x;
+        cfg.white[1]  = g_masteringDisplay.whitePoint.y;
+        cfg.max_luma  = g_masteringDisplay.maxLuma;
+        cfg.min_luma  = g_masteringDisplay.minLuma;
+        cfg.max_cll   = (uint16_t)g_contentLightLevel.maxContentLightLevel;
+        cfg.max_fall  = (uint16_t)g_contentLightLevel.maxPicAverageLightLevel;
+    }
+
+    g_hwEnc = backend == NOVA_HW_AMF ? NovaCreateAmfEncoder()
+            : backend == NOVA_HW_QSV ? NovaCreateVplEncoder()
+            : nullptr;
+    int rc = g_hwEnc ? g_hwEnc->Init(g_device, g_context, cfg) : -3;
+    if (rc == 0) {
+        g_encoderCodec = cfg.codec;
+        g_encoderFps   = cfg.fps;
+        // No RFI and no LTR on these backends: every repair is an IDR.
+        g_rfiSupported = false;
+        g_ltrActive    = false;
+        g_lastFrameRecovery.store(false);
+        g_lastFrameLtrRecovery.store(false);
+        SetConversionGeometry(width, height, cfg.hdr);
+        rc = InitConversionPipeline(g_device, g_hwEnc->InputTexture(), cfg.hdr, width, height,
+                                    g_hwEnc->Name());
+    }
+    if (rc != 0) {
+        ShimLog("❌ OpenHwEncoder(%s, %s %dx%d%s) failed: %d\n",
+                backend == NOVA_HW_AMF ? "AMF" : "QSV", codec, width, height,
+                cfg.hdr ? " HDR" : "", rc);
+        delete g_hwEnc;
+        g_hwEnc = nullptr;
+        CleanupEncoder(nullptr);   // releases the device + any partial pipeline
+        return rc < 0 ? rc : -4;
+    }
+    g_hwOut.reserve((size_t)width * height);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int HwEncodeFrame(
+    void* d3d11_texture, uint8_t* out_buffer, int max_size, uint64_t frame_index)
+{
+    if (!g_hwEnc || !d3d11_texture) return -1;
+    if (!ConvertFrameIntoEncoderInput((ID3D11Texture2D*)d3d11_texture)) return 0;
+
+    // Same request plumbing as NVENC: the forced-IDR flag, then the repair
+    // queue (which, with no NVENC session, always resolves to an IDR).
+    bool forceIdr = g_force_idr.exchange(false);
+    if (DrainRepairQueue(forceIdr)) forceIdr = true;
+    if (g_lastEncodedFrameIndex.load() == 0) forceIdr = true;   // the session's first frame
+
+    g_hwOut.clear();
+    const int rc = g_hwEnc->Encode(forceIdr, frame_index, g_hwOut);
+    if (rc < 0) return rc;
+
+    g_lastEncodedFrameIndex.store(frame_index);
+    if (forceIdr) g_lastIdrFrameIndex.store(frame_index);
+    g_lastFrameRecovery.store(false);
+    g_lastFrameLtrRecovery.store(false);
+
+    const int total = (int)g_hwOut.size();
+    if (total > max_size) {
+        // Unlike NVENC's packet list this is one buffer, so nothing partial
+        // can be salvaged; drop it and let the caller's IDR logic repair.
+        ShimLog("[X] HwEncodeFrame: frame %llu is %d bytes, caller buffer holds %d — dropped\n",
+                (unsigned long long)frame_index, total, max_size);
+        g_force_idr.store(true);
+        return 0;
+    }
+    if (total > 0) {
+        memcpy(out_buffer, g_hwOut.data(), (size_t)total);
+        if (RecorderIsActive()) RecorderSubmit(out_buffer, total, forceIdr ? 1 : 0, frame_index);
+    }
+    return total;
+}
+
+extern "C" __declspec(dllexport) int HwReconfigureBitrate(int bitrate_kbps, int fps) {
+    if (!g_hwEnc || bitrate_kbps <= 0) return -1;
+    return g_hwEnc->Reconfigure(bitrate_kbps, fps > 0 ? fps : g_encoderFps);
+}
+
+extern "C" __declspec(dllexport) int CleanupHwEncoder() {
+    // The backend first (it holds its texture and the runtime's references to
+    // the device), then the shared teardown, which with g_nvEncoder null
+    // releases exactly the conversion pipeline, the device and the session state.
+    delete g_hwEnc;
+    g_hwEnc = nullptr;
+    g_hwOut.clear();
+    g_lastEncodedFrameIndex.store(0);
+    g_lastIdrFrameIndex.store(0);
+    return CleanupEncoder(nullptr);
 }

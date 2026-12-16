@@ -77,6 +77,8 @@ Source: "LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "licenses\RUST_CRATES_HOST.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "licenses\NVIDIA-Video-Codec-SDK-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "licenses\AMD-AMF-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "licenses\Intel-libvpl-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "licenses\Virtual-Display-Driver-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 ; Virtual Display Driver files (adjust this path if your VDD folder is elsewhere).

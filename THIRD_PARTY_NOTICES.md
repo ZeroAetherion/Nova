@@ -33,6 +33,27 @@ headless streaming would not exist without their driver.
 - **Licence:** MIT, Copyright (c) 2010-2024 NVIDIA Corporation, [`licenses/NVIDIA-Video-Codec-SDK-MIT.txt`](licenses/NVIDIA-Video-Codec-SDK-MIT.txt)
 - Encoding needs an NVIDIA GPU and driver, which are not part of Nova.
 
+### AMD Advanced Media Framework (AMF) headers
+- **Author:** Advanced Micro Devices, Inc., <https://github.com/GPUOpen-LibrariesAndSDKs/AMF>
+- **Version:** the public headers (`amf/public/include`, core and encoder
+  components) from AMF v1.5.3, commit `57ee0cf`, unmodified, in
+  `nova-server/shim/third_party/amf`. They are compiled into `nova_shim.dll`.
+  None of the AMF SDK's samples or libraries are included, so the FFmpeg
+  sentence in AMD's licence file does not apply to Nova.
+- **Licence:** MIT, Copyright (c) 2016 Advanced Micro Devices, Inc., [`licenses/AMD-AMF-MIT.txt`](licenses/AMD-AMF-MIT.txt)
+- Encoding on AMD needs an AMD GPU and its display driver (`amfrt64.dll`),
+  which are not part of Nova. AMD's notice that it grants no licence to codec
+  standards applies here as it does to every encoder.
+
+### Intel Video Processing Library (libvpl) dispatcher and API headers
+- **Author:** Intel Corporation, <https://github.com/intel/libvpl>
+- **Version:** libvpl 2.17.0, commit `ec718e8`: the API headers and the
+  dispatcher sources, unmodified, in `nova-server/shim/third_party/libvpl`.
+  The dispatcher is compiled from source into `nova_shim.dll`.
+- **Licence:** MIT, Copyright (c) 2020 Intel Corporation, [`licenses/Intel-libvpl-MIT.txt`](licenses/Intel-libvpl-MIT.txt)
+- Encoding on Intel needs an Intel GPU and its display driver (the oneVPL GPU
+  runtime), which are not part of Nova.
+
 ### Rust crates
 `nova-server.exe` and `nova-relay.exe` are built from about 220 open-source Rust
 crates, almost all under MIT and/or Apache-2.0, plus a few under BSD, ISC,
@@ -123,7 +144,9 @@ code from them is included in Nova.
 ## Trademarks
 
 NVIDIA, GeForce, GeForce Experience, GameStream and NVENC are trademarks of
-NVIDIA Corporation. Microsoft, Windows, Xbox and Microsoft Store are trademarks
+NVIDIA Corporation. AMD, Radeon and Ryzen are trademarks of Advanced Micro
+Devices, Inc. Intel, Arc and Quick Sync are trademarks of Intel Corporation.
+Microsoft, Windows, Xbox and Microsoft Store are trademarks
 of the Microsoft group of companies. Android is a trademark of Google LLC.
 Steam is a trademark of Valve Corporation. All other trademarks are the property
 of their respective owners. They are used here only to describe compatibility.

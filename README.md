@@ -417,6 +417,9 @@ height               = 1080
 bitrate_kbps         = 15000
 fps                  = 60
 codec                = "h264"  # "h264" | "hevc" | "av1"
+encoder              = "auto"  # "auto" | "nvenc" | "amf" | "qsv" — which GPU encodes.
+                               # auto = the primary GPU if its vendor runtime is
+                               # installed, else NVIDIA → AMD → Intel
 enable_hdr           = false   # force HDR10 even if VDD capability query is slow
 headless_for_all_apps = true   # route apps 2-4 through the VDD (app 5 is always
                                # headless; app 1 always mirrors the physical monitor)
@@ -522,7 +525,11 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 ## System Requirements
 
 - **OS:** Windows 10 1803+ / Windows 11
-- **GPU:** NVIDIA with NVENC — RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
+- **GPU:** one with a hardware video encoder and its vendor's driver:
+  - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
+  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *New in this build, not yet tested on hardware.*
+  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+). *New in this build, not yet tested on hardware.*
+  - AMD and Intel repair every lost frame with a keyframe (NVENC can usually avoid one), and AV1 needs a GPU whose encoder supports it.
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
 - **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)
@@ -638,7 +645,8 @@ is dual licensed as above, without any additional terms or conditions.
 Nova stands on other people's work. The headless virtual monitor is the
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 by MikeTheTech and contributors (MIT). NVENC encoding uses NVIDIA's Video Codec
-SDK (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
+SDK (MIT), AMD encoding uses AMD's AMF headers (MIT) and Intel encoding uses
+Intel's libvpl dispatcher (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
 encodes the microphone with [Opus](https://opus-codec.org) (BSD). Hundreds of
 open-source Rust crates do the rest. Every component, its licence and its
 authors are listed in **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**.
@@ -663,7 +671,9 @@ Nova's service runs as SYSTEM, so please report vulnerabilities privately; see
 [SECURITY.md](SECURITY.md). Nova and Echo collect no data; see
 [PRIVACY.md](PRIVACY.md).
 
-NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; Xbox
-and Windows are trademarks of Microsoft. Nova is an independent project, not
-affiliated with or endorsed by NVIDIA, Microsoft, VirtualHere or the Moonlight
+NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; AMD,
+Radeon and Ryzen are trademarks of Advanced Micro Devices, Inc.; Intel, Arc and
+Quick Sync are trademarks of Intel Corporation; Xbox and Windows are trademarks
+of Microsoft. Nova is an independent project, not affiliated with or endorsed by
+NVIDIA, AMD, Intel, Microsoft, VirtualHere or the Moonlight
 project.
