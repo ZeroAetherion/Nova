@@ -164,6 +164,7 @@ void InputBridge::SetRelativeSink(RelativeSink sink) noexcept {
 
 void InputBridge::SetRelativeMouse(bool on) noexcept {
     m_relative.store(on, std::memory_order_release);
+    ApplyCursor(on && m_forwarding.load(std::memory_order_acquire));
 }
 
 // ── Keyboard ────────────────────────────────────────────────────────────────
@@ -219,6 +220,7 @@ void InputBridge::OnKey(VirtualKey key, CorePhysicalKeyStatus const& status, boo
         if (vk == kChordRelativeMouse) {
             const bool on = !m_relative.load(std::memory_order_acquire);
             m_relative.store(on, std::memory_order_release);
+            ApplyCursor(on && m_forwarding.load(std::memory_order_acquire));
             RelativeSink sink;
             {
                 std::lock_guard<std::mutex> guard(m_sinkLock);
@@ -306,7 +308,7 @@ void InputBridge::SetForwarding(bool on) noexcept {
     // The PC's cursor is in the video; a second one drawn by the console on
     // top of it, a stream-latency ahead, is noise. Parked (overlay, dashboard)
     // the console cursor comes back so the mouse can work the menus.
-    ApplyCursor(on);
+    ApplyCursor(on && m_relative.load(std::memory_order_acquire));
     if (on) return;
 
     // Turning forwarding OFF: whatever the host believes is held, it is not any
@@ -363,11 +365,13 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
                     }
                     // Forwarding may have started before this source existed;
                     // ApplyCursor could not reach it then.
-                    if (m_forwarding.load(std::memory_order_acquire)) {
+                    if (m_forwarding.load(std::memory_order_acquire) &&
+                        m_relative.load(std::memory_order_acquire)) {
                         try { source.PointerCursor(nullptr); } catch (...) {}
                     }
 
                     source.PointerMoved([this](auto&&, PointerEventArgs const& args) {
+                        m_pointerEvents.fetch_add(1, std::memory_order_relaxed);
                         // Relative mode takes motion from MouseMoved instead.
                         if (m_relative.load(std::memory_order_relaxed)) return;
                         const auto pos = args.CurrentPoint().Position();
@@ -386,6 +390,7 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
                     });
 
                     source.PointerPressed([this](auto&&, PointerEventArgs const& args) {
+                        m_pointerEvents.fetch_add(1, std::memory_order_relaxed);
                         const auto props = args.CurrentPoint().Properties();
                         int32_t button = 0;
                         if (props.IsLeftButtonPressed())        button = kLeft;
@@ -502,6 +507,7 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
                 m_mouseToken = m_mouse.MouseMoved(
                     [this](Windows::Devices::Input::MouseDevice const&,
                            Windows::Devices::Input::MouseEventArgs const& args) {
+                        m_rawMoves.fetch_add(1, std::memory_order_relaxed);
                         if (!m_relative.load(std::memory_order_relaxed)) return;
                         const auto delta = args.MouseDelta();
                         if (delta.X == 0 && delta.Y == 0) return;

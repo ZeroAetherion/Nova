@@ -32,7 +32,7 @@ What is settled, in one place:
 | Resolution | the console's **HDMI output** size, never the swap chain's — §4b.1 |
 | Present | `SyncInterval 0`, `FLIP_DISCARD`, frame-latency 1, never queue — §4b.3 |
 | Pointer | `CreateCoreIndependentInputSource` on a high-priority pool thread — §6.1 |
-| USB keyboard/mouse | `AcceleratorKeyActivated` (Alt/F10 included), sided modifiers, absolute or relative mouse, console cursor hidden while forwarding — §26 |
+| USB keyboard/mouse | `AcceleratorKeyActivated` (Alt/F10 included), sided modifiers, absolute or relative mouse, console cursor hidden in relative mode — §26 |
 | Pad | 250 Hz on a high-resolution timer — §6.2 |
 | Mouse mode | **client-side**, Menu+View, chord swallowed — §6.3 |
 | Overlay | hold **Menu+View** 700 ms; a tap toggles mouse mode — §6.4, §12.2b |
@@ -2231,11 +2231,15 @@ physical keyboard and mouse still could not do, and what 0.1.7.0 changes:
   the hidden pointer is pinned at the panel edge. Buttons and wheel still come
   from the independent pointer thread in both modes; absolute `PointerMoved`
   returns early in relative mode.
-- **The console's cursor is hidden while forwarding** (`CoreWindow` and the
-  independent input source each get `PointerCursor(nullptr)` on their own
-  thread; a source created after forwarding started applies it itself). The
-  PC's cursor is in the video. Parking forwarding restores the arrow, so the
-  mouse works the overlay and dashboard.
+- **The console's cursor is hidden only in RELATIVE mode while forwarding**
+  (`CoreWindow` and the independent input source each get
+  `PointerCursor(nullptr)` on their own thread; a source created after
+  forwarding started applies it itself). A null `CoreWindow` cursor is how
+  UWP enters its pinned relative-input state, so hiding it in absolute mode
+  risked freezing the positions absolute mode sends — the first 0.1.7.0 build
+  hid it in both modes and was changed before any console test. Absolute keeps
+  the console arrow over the PC's cursor (cosmetic, as in 0.1.6.0). Parking
+  forwarding always restores the arrow.
 - **Keyboard chords** (Moonlight's vocabulary), swallowed locally including
   their auto-repeats and their key-up:
   - **Ctrl+Alt+Shift+M**: mouse absolute ↔ relative, with a toast, persisted,
@@ -2248,7 +2252,9 @@ physical keyboard and mouse still could not do, and what 0.1.7.0 changes:
   The controller chord is unchanged (Menu+View: tap = controller mouse mode,
   hold = overlay, §12.2b).
 - Diagnostics: a `mouse     absolute (pointer position)` / `relative (raw
-  counts)` line, and the startup log gains a `keyboard` line naming the chords.
+  counts)` line with two raw arrival counters, `pointer N` (independent
+  source moves + presses) and `raw N` (`MouseMoved`), counted before any
+  mode or forwarding check, and the startup log gains a `keyboard` line naming the chords.
 - **Version 0.1.7.0.** The Rust bridge is unchanged; no host change was needed
   (the host already injects relative motion, all five buttons, and sided
   modifier VKs by scan code).
@@ -2257,7 +2263,14 @@ physical keyboard and mouse still could not do, and what 0.1.7.0 changes:
 1. Type in a PC text field, including Shift and AltGr characters on a
    non-US layout if one is available.
 2. Alt+Tab and Alt+F4 act on the PC, not on the console.
-3. No console cursor over the video; the PC cursor follows the mouse.
+3. Absolute: the PC cursor follows the mouse (the console arrow rides on top).
+   **Store 0.1.6.0 did nothing at all with a USB mouse (2026-12-16) while the
+   keyboard worked.** Open Diagnostics after moving the mouse: `pointer 0` =
+   the panel's independent input source never receives the mouse on the
+   console (next suspect: the source on a pool thread; try `CoreWindow`
+   pointer events); `pointer` climbing with no PC motion = forwarding or the
+   host; `raw` climbing alone = only `MouseMoved` delivers, so relative mode
+   is the working path.
 4. Ctrl+Alt+Shift+M toasts "RELATIVE"; mouse-look in a game turns past the
    screen edge. Toggle back, and the desktop cursor tracks the pointer again.
 5. Ctrl+Alt+Shift+Q opens the overlay with the arrow visible; the mouse can

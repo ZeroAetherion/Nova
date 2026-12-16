@@ -3619,7 +3619,10 @@ namespace winrt::EchoXbox::implementation
 
             line += L"\nmouse     " +
                     std::wstring(m_input && m_input->RelativeMouse()
-                                     ? L"relative (raw counts)" : L"absolute (pointer position)");
+                                     ? L"relative (raw counts)" : L"absolute (pointer position)") +
+                    (m_input ? L"   pointer " + std::to_wstring(m_input->PointerEvents()) +
+                                   L"   raw " + std::to_wstring(m_input->RawMouseMoves())
+                             : std::wstring{});
             line += L"\npresented " + std::to_wstring(m_renderer->PresentedFrames()) +
                     L"   sync " + std::to_wstring(m_renderer->SyncInterval()) +
                     (m_renderer->SmoothPacing() ? L" (smooth)" : L" (immediate)");

@@ -142,11 +142,20 @@ public:
     // the panel edge. Relative sends raw counts from `MouseDevice::MouseMoved`
     // (kind 1), which is what the game's raw-input reader wants.
     //
-    // Either way the console's own cursor is hidden while forwarding (the PC's
-    // cursor is in the video) and shown again whenever forwarding parks, so
-    // the overlay and dashboard stay usable with the mouse. Thread-safe.
+    // The console's own cursor is hidden only in RELATIVE mode while forwarding.
+    // A null CoreWindow cursor is how UWP enters its pinned, relative-input
+    // state, so hiding it in absolute mode would risk freezing the very pointer
+    // positions absolute mode sends. Absolute keeps the console arrow visible
+    // over the PC's (cosmetic). Parked, the arrow always returns. Thread-safe.
     void SetRelativeMouse(bool on) noexcept;
     bool RelativeMouse() const noexcept { return m_relative.load(std::memory_order_acquire); }
+
+    // Raw arrival counts, taken before any mode or forwarding check, for the
+    // diagnostics line: pointer events (moves + presses) from the panel's
+    // independent input source, and MouseDevice::MouseMoved deltas. A USB
+    // mouse that does nothing shows WHICH layer is dead.
+    uint64_t PointerEvents() const noexcept { return m_pointerEvents.load(std::memory_order_relaxed); }
+    uint64_t RawMouseMoves() const noexcept { return m_rawMoves.load(std::memory_order_relaxed); }
 
     // How many times the pad loop changed the physical motors, for the
     // diagnostics line. Climbing with the host's rumble counters = working.
@@ -201,6 +210,8 @@ private:
     RelativeSink m_relativeSink;
     std::mutex m_sinkLock;
     std::atomic<uint64_t> m_rumbleApplied{ 0 };
+    std::atomic<uint64_t> m_pointerEvents{ 0 };
+    std::atomic<uint64_t> m_rawMoves{ 0 };
 
     // Written by the pool thread, read by whoever calls Stop, so it is guarded.
     // `m_pointerDone` is how Stop knows the pool thread has actually left
