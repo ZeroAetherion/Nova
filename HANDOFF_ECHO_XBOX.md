@@ -1,7 +1,7 @@
 # HANDOFF — Echo for Xbox (UWP)
 
 **Status (2026-12-10): PUBLISHED ON THE MICROSOFT STORE** as **Echo Stream
-Client**, Store ID `9NBGGQF3D377`. The current package is 0.1.5.0 (§22's rule
+Client**, Store ID `9NBGGQF3D377`. The current package is 0.1.6.0 (§22's rule
 still applies: the fourth version field must stay 0). Shipped and validated:
 4K120 HEVC Main10 / HDR10 at up to ~84 Mbps continuous (§21), controller rumble,
 the Opus microphone with auto-reconnect and the Menu + View overlay slider
@@ -2173,3 +2173,19 @@ wakes, card turns ONLINE with `IS AWAKE` toast. Diagnostics log shows
 mid-stream: `sync 1 (smooth)`, even motion on a pan. Open About and licenses,
 scroll all three texts with the pad (Rust libraries is the long one), B back
 to Settings.
+
+## 25. Host-side: the still-screen keyframe stops pulsing (2026-12-16) + the repo split
+
+**No client change.** On a 4K120 HDR10 session the picture went briefly soft
+every ~10 s on a still desktop. The host's `🧊` still-screen keyframe was
+re-armed by any captured frame, so a ticking clock produced one ~222 KB IDR
+per `MIN_GAP` for the whole session (465 of 472 keyframes in one 8.5 h
+session; the console requested none). Each IDR is softer than the refined
+still picture, hence the pulse. The host now arms it only after ~20 frame
+budgets of real motion (CLAUDE.md, 2026-12-16). On the console, expect one
+brief soften a second after motion stops, and none on an idle desktop.
+
+**Next: Echo moves to its own repository.** `xbox/`, `echo-xbox`, `android/`
+and `echo-android` (plus whatever of `echo-client`/`nova-core` they need, as a
+pinned dependency) leave the Nova workspace, so the Store package builds from a
+client-only tree. Until then this document and the workspace rules stand.

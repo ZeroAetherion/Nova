@@ -450,7 +450,8 @@ wake_on_lan = true             # turn on Wake-on-LAN on the LAN adapter at start
 enabled        = true          # Echo's mutual-TLS control port (LAN only)
 port           = 48011
 long_term_refs = false         # Echo only: LTR keyframeless repair (off — see config.rs)
-still_keyframe = true          # one keyframe when the picture goes still
+still_keyframe = true          # one keyframe when the picture goes still after
+                               # real motion (a clock tick or cursor never arms it)
 intra_refresh  = true          # rolling repair sweep on 4K Echo sessions
 
 [echo.signaling]
@@ -563,6 +564,8 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | **16** | **Master/Worker split, lock-screen streaming + remote PIN entry (SYSTEM input helper), strict frame pacing, universal VDD app routing** | ✅ **Alpha 2.0** |
 | 17 | Sign-out stream recovery, detached sessions with hot reconnect, per-session bitrate budget, physical display-mode baseline | ✅ Complete |
 | 17.x | Stream integrity (filler off, repair ladder, keyframe-storm gate), 4K120 HDR10 at ~84 Mbps, controller rumble, duplicate input filtering, Wake-on-LAN, boot monitor-wake fix, non-blocking logger, scheduling priority | ✅ Shipped |
+| 17.x | 4K120 HDR still screens stay sharp: the still-screen keyframe fires only after real motion, not every 10 s on a ticking clock | ✅ Shipped |
+| **Split** | **Echo (Xbox + Android clients) moves to its own repository**, so the Store package builds from client-only code and the host can move toward 2.0 independently | 🔜 Next |
 | **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
 | Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |
 

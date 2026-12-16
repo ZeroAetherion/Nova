@@ -104,6 +104,39 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
+## 2026-12-16: **The still-screen keyframe needs real motion** (deployed, Xbox test owed) + **the repo split is next**
+
+**Symptom:** on a 4K120 HDR10 Echo/Xbox session the picture periodically
+went soft, "as if the signal got weak", then sharpened again. **Measured
+(nova.log, 8.5 h session):** 472 keyframes, **465 of them `🧊` still-screen
+keyframes**, most exactly 10 s (`MIN_GAP`) apart; the Xbox requested none and
+the session had ~8 repairs. Each trigger was a 1-3 KB real frame (a clock tick,
+a tray animation), each keyframe ~222 KB, which is softer than the picture
+`StaticRefine` had converged, so every one showed as a pulse.
+
+**Fix (`StillKeyframe`, lib.rs):** the keyframe is armed by encoded bytes of
+REAL (non-duplicate) frames since the last keyframe reaching `MOTION_BUDGETS`
+(20) frame budgets (~1.6 MB at 4K120/75 Mbps): a window drag or game motion,
+never a clock, a caret or a cursor wiggle. `content_changed` now only restarts
+the 1 s still clock; `real_frame_encoded` (called from the send path for
+non-IDR, non-duplicate frames) does the arming. `STILL_FOR`, `MIN_GAP`,
+encoder settings and `StaticRefine` are unchanged. Test:
+`small_changes_do_not_arm_the_still_keyframe`. **Expect** a handful of `🧊`
+per session, each one second after motion stops, not one every 10 s.
+**Signature to recognise:** `🧊` lines at a steady 10 s cadence with
+`🎞 Encoder output` at ~10-30 Kbps between them.
+
+**Roadmap: Nova and Echo become separate repositories.** Echo's clients
+(`echo-xbox` + `xbox/`, `echo-android` + `android/`) move to their own repo so
+the Microsoft Store package builds from a tree that contains no host code,
+service, drivers or SYSTEM-level components, and so the host can grow toward
+Nova 2.0's multi-seat sessions without touching what the Store certified.
+Shared crates (`nova-core`, `echo-client`) must be consumable from both sides
+(published or git dependency, pinned) before the move; the wire protocol stays
+versioned in `nova-core`. Until the split lands, the rules in this file still
+apply to the whole workspace (`cargo check --workspace` after changing
+`echo-client`'s public structs).
+
 ## 2026-12-10: **NVENC preset and AQ benchmark** (branch `tune/nvenc-quality`)
 
 `[stream] nvenc_preset` (1-7), `nvenc_aq` (off/spatial/temporal/both) and
@@ -251,6 +284,8 @@ sessions only, applied per session in `apply_configure_start`:
 - `still_keyframe` (default **false** until the LTR test has run alone) →
   `StillKeyframe` in `run_worker`: one IDR after the picture is still 1 s,
   only if content changed since the last IDR, ≥10 s after any IDR. Log `🧊`.
+  **2026-12-16: "changed" now means ≥20 frame budgets of real-frame bytes** —
+  a clock tick re-armed it every 10 s for whole sessions (see that section).
 - `intra_refresh` (default true) → gates `set_intra_refresh_allowed`.
 
 Log line per session: `🧪 Echo integrity: …`. **Test order:** multi-hour

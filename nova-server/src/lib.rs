@@ -2755,8 +2755,22 @@ static STILL_KEYFRAME_SESSION: std::sync::atomic::AtomicBool =
 /// carries is the one already showing). Once per still period, after content
 /// changed, and never within `MIN_GAP` of the last keyframe of any kind, so
 /// typing with pauses cannot turn into a keyframe per second.
+///
+/// **"Changed" means real motion, measured in encoded bytes** (2026-12-16).
+/// Arming on any captured frame made a taskbar clock or a tray animation
+/// re-arm it after every keyframe: 465 of a session's 472 keyframes were this
+/// one, most exactly `MIN_GAP` apart, each triggered by a 1-3 KB frame. A 4K
+/// keyframe (~222 KB at 75 Mbps) is softer than the picture `StaticRefine` had
+/// converged, so each one showed as a brief "weak signal" pulse. The real
+/// frames since the last keyframe must now add up to `MOTION_BUDGETS` frame
+/// budgets (~1.6 MB at 4K120/75 Mbps), the size of a window drag or a game
+/// scene. A clock tick, a caret or a cursor wiggle costs a few KB a frame and
+/// would take hundreds of them; the drift this guards against lives in exactly
+/// that bulk of inter-predicted content, so the threshold costs no protection.
 struct StillKeyframe {
     last_change: Instant,
+    /// Encoded bytes of REAL (non-duplicate) frames since the last keyframe.
+    motion_bytes: usize,
     dirty: bool,
     last_idr: Option<Instant>,
 }
@@ -2764,20 +2778,33 @@ struct StillKeyframe {
 impl StillKeyframe {
     const STILL_FOR: Duration = Duration::from_secs(1);
     const MIN_GAP: Duration = Duration::from_secs(10);
+    /// Real-frame bytes since the last keyframe, in frame budgets, before a
+    /// still screen earns a keyframe.
+    const MOTION_BUDGETS: usize = 20;
 
     fn new(now: Instant) -> Self {
-        Self { last_change: now, dirty: false, last_idr: None }
+        Self { last_change: now, motion_bytes: 0, dirty: false, last_idr: None }
     }
 
-    /// A real captured frame: the picture changed.
+    /// A real captured frame: the picture changed. Restarts the still clock;
+    /// whether it was enough change to arm is `real_frame_encoded`'s call.
     fn content_changed(&mut self, now: Instant) {
         self.last_change = now;
-        self.dirty = true;
+    }
+
+    /// A real (non-duplicate) frame was encoded at `bytes`, against the
+    /// encoder's current per-frame `budget`.
+    fn real_frame_encoded(&mut self, bytes: usize, budget: usize) {
+        self.motion_bytes = self.motion_bytes.saturating_add(bytes);
+        if self.motion_bytes >= Self::MOTION_BUDGETS.saturating_mul(budget.max(1)) {
+            self.dirty = true;
+        }
     }
 
     /// Any keyframe that actually went out, whoever asked for it.
     fn idr_sent(&mut self, now: Instant) {
         self.last_idr = Some(now);
+        self.motion_bytes = 0;
         self.dirty = false;
     }
 
@@ -4233,6 +4260,10 @@ pub async fn run_worker() -> Result<()> {
                         ) {
                             println!("{line}");
                         }
+                    } else {
+                        still_keyframe.real_frame_encoded(
+                            packet_size as usize, frame_budget_bytes(&enc.config),
+                        );
                     }
                     if !first_idr_sent && !is_idr {
                         enc.request_idr();
@@ -5959,19 +5990,27 @@ mod tests {
         // Nothing has changed since the session began: nothing to reset.
         assert!(!s.take_due(at(5_000)));
 
-        // Content changes, then goes still: due only after STILL_FOR.
-        s.content_changed(at(5_000));
+        // Real motion, then the picture goes still: due only after STILL_FOR.
+        real_motion(&mut s, at(5_000));
         assert!(!s.take_due(at(5_900)), "fired before the picture had been still 1 s");
         assert!(s.take_due(at(6_000)));
         // ...and only once for that still period.
         assert!(!s.take_due(at(9_000)), "fired twice in one still period");
 
-        // The keyframe goes out; a new change soon after is held off by MIN_GAP.
+        // The keyframe goes out; new motion soon after is held off by MIN_GAP.
         s.idr_sent(at(6_100));
-        s.content_changed(at(8_000));
+        real_motion(&mut s, at(8_000));
         assert!(!s.take_due(at(10_000)), "fired within 10 s of the last keyframe");
-        // Still dirty, so it fires as soon as the gap has passed.
+        // Still armed, so it fires as soon as the gap has passed.
         assert!(s.take_due(at(16_100)));
+    }
+
+    /// A window drag's worth of real frames: `MOTION_BUDGETS` full budgets.
+    fn real_motion(s: &mut StillKeyframe, now: Instant) {
+        for _ in 0..StillKeyframe::MOTION_BUDGETS {
+            s.content_changed(now);
+            s.real_frame_encoded(BUDGET, BUDGET);
+        }
     }
 
     /// A repair or session-start keyframe also satisfies the still-screen one:
@@ -5981,9 +6020,31 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut s = StillKeyframe::new(t0);
-        s.content_changed(at(1_000));
+        real_motion(&mut s, at(1_000));
         s.idr_sent(at(1_500)); // e.g. a repair keyframe
         assert!(!s.take_due(at(30_000)), "re-sent a keyframe nothing had changed since");
+    }
+
+    /// The 2026-12-16 pulse: a clock tick or tray animation (1-3 KB a frame)
+    /// re-armed the keyframe every MIN_GAP for a whole session. Small changes
+    /// must not arm it, however long the session runs; their bulk eventually
+    /// does, which is the drift the keyframe exists for.
+    #[test]
+    fn small_changes_do_not_arm_the_still_keyframe() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = StillKeyframe::new(t0);
+        s.idr_sent(t0);
+        // A 3 KB change every 10 s for an hour: 360 changes, ~1 MB in all.
+        for i in 1..=360u64 {
+            s.content_changed(at(i * 10_000));
+            s.real_frame_encoded(3_000, BUDGET);
+            assert!(!s.take_due(at(i * 10_000 + 1_500)), "a 3 KB change armed it (change {i})");
+        }
+        // One window drag and it fires, once.
+        real_motion(&mut s, at(3_700_000));
+        assert!(s.take_due(at(3_701_000)));
+        assert!(!s.take_due(at(3_720_000)));
     }
 
     /// 4K120 at 83 Mbps: ~87 KB a frame, so "converged" is under ~2.7 KB.
