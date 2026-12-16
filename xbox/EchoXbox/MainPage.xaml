@@ -672,6 +672,26 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- A physical USB mouse on the console. Absolute is the
+                             default and what every session used before this
+                             existed. See MainPage::SetRelativeMouse and
+                             InputBridge::SetRelativeMouse. -->
+                        <Border Style="{StaticResource IonCard}">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="USB MOUSE"
+                                           Style="{StaticResource IonLabel}" />
+                                <ToggleSwitch x:Name="RelativeMouseToggle"
+                                              IsOn="False"
+                                              OnContent="Relative (games)"
+                                              OffContent="Absolute (desktop)"
+                                              Foreground="{StaticResource IonText}"
+                                              Toggled="OnRelativeMouseToggled" />
+                                <TextBlock Style="{StaticResource IonTelemetry}"
+                                           TextWrapping="Wrap"
+                                           Text="Absolute puts the PC's cursor wherever you point, which suits the desktop. Relative sends raw mouse movement, which games that capture the mouse need for mouse-look. Switch mid-stream with Ctrl+Alt+Shift+M; Ctrl+Alt+Shift+Q opens the overlay. Remembered across restarts." />
+                            </StackPanel>
+                        </Border>
+
                         <Border Style="{StaticResource IonCard}">
                             <StackPanel Spacing="14">
                                 <TextBlock Text="MICROPHONE PASSTHROUGH"

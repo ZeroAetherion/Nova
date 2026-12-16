@@ -326,6 +326,7 @@ namespace winrt::EchoXbox::implementation
         LoadHdrPreference();
         LoadMicPreference();
         LoadPacingPreference();
+        LoadMousePreference();
         BuildOverlayChoices();
         // After the buttons exist, so the stored mode can light them up.
         LoadStreamPreference();
@@ -1155,6 +1156,15 @@ namespace winrt::EchoXbox::implementation
         m_input->SetRumbleSource([session](int32_t slot, uint16_t& low, uint16_t& high) {
             session->PollRumble(slot, low, high);
         });
+        // Physical mouse mode: the stored preference, and the keyboard chord's
+        // report back. The chord fires inside the key handler, so the page's
+        // part runs on a later dispatcher turn rather than re-entering it.
+        m_input->SetRelativeMouse(m_relativeMouse);
+        m_input->SetRelativeSink([this](bool on) {
+            Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [this, on] {
+                SetRelativeMouse(on);
+            });
+        });
 
         std::wstring error;
         if (!m_input->Start(VideoPanel(), Window::Current().CoreWindow(), error)) {
@@ -1165,6 +1175,7 @@ namespace winrt::EchoXbox::implementation
         m_input->SetSurfaceSize(static_cast<float>(panel.ActualWidth()),
                                 static_cast<float>(panel.ActualHeight()));
         Append(L"input       core-independent pointer + 250 Hz pad. Menu+View: tap = mouse mode, hold = overlay");
+        Append(L"keyboard    all keys incl. Alt/F10. Ctrl+Alt+Shift+M = mouse absolute/relative, Ctrl+Alt+Shift+Q = overlay");
     }
 
     void MainPage::StartDiscovery()
@@ -1934,6 +1945,55 @@ namespace winrt::EchoXbox::implementation
         if (m_renderer) m_renderer->SetSmoothPacing(on);
         ShowToast(on ? L"SMOOTH   ::   frames are shown at the display refresh"
                      : L"IMMEDIATE   ::   frames are shown as soon as they decode",
+                  L"IonAmber");
+    }
+
+    // ── Physical mouse: absolute (default) or relative ──────────────────────
+    //
+    // Absolute puts the PC cursor where the console's pointer is, which is
+    // what a desktop wants. A game that captures the mouse (mouse-look) needs
+    // relative counts instead, or the camera stops at the screen edge. Absent
+    // = absolute, the behaviour before this setting existed. Applied live; see
+    // InputBridge::SetRelativeMouse.
+    void MainPage::LoadMousePreference()
+    {
+        try {
+            auto settings = ApplicationData::Current().LocalSettings().Values();
+            if (settings.HasKey(L"relativeMouse")) {
+                m_relativeMouse = unbox_value_or<bool>(settings.Lookup(L"relativeMouse"), false);
+            }
+        } catch (...) {
+            m_relativeMouse = false;
+        }
+        try {
+            RelativeMouseToggle().IsOn(m_relativeMouse);
+        } catch (...) {
+        }
+    }
+
+    void MainPage::OnRelativeMouseToggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        bool on = false;
+        try { on = RelativeMouseToggle().IsOn(); } catch (...) { return; }
+        SetRelativeMouse(on);
+    }
+
+    // One path for the toggle and the keyboard chord. Setting the toggle's
+    // IsOn re-enters OnRelativeMouseToggled, which the no-change guard ends.
+    void MainPage::SetRelativeMouse(bool on)
+    {
+        if (on == m_relativeMouse) return;   // also swallows the load-time set
+        m_relativeMouse = on;
+        try {
+            ApplicationData::Current().LocalSettings().Values()
+                .Insert(L"relativeMouse", box_value(on));
+        } catch (...) {
+            // Costs the preference on the next launch, never this session.
+        }
+        try { RelativeMouseToggle().IsOn(on); } catch (...) {}
+        if (m_input) m_input->SetRelativeMouse(on);
+        ShowToast(on ? L"MOUSE: RELATIVE   ::   for games that capture the mouse"
+                     : L"MOUSE: ABSOLUTE   ::   the PC cursor follows the pointer",
                   L"IonAmber");
     }
 
@@ -3557,6 +3617,9 @@ namespace winrt::EchoXbox::implementation
             // has run for a while, not at the dashboard.
             line += L"\nmemory    " + MemoryReport();
 
+            line += L"\nmouse     " +
+                    std::wstring(m_input && m_input->RelativeMouse()
+                                     ? L"relative (raw counts)" : L"absolute (pointer position)");
             line += L"\npresented " + std::to_wstring(m_renderer->PresentedFrames()) +
                     L"   sync " + std::to_wstring(m_renderer->SyncInterval()) +
                     (m_renderer->SmoothPacing() ? L" (smooth)" : L" (immediate)");
