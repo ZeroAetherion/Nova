@@ -1,17 +1,17 @@
 # Nova — Native Rust GameStream Host
 
-A zero-copy, native Rust + C++ NVENC game-streaming host that speaks the Moonlight/GameStream protocol. Goal: replace Sunshine with a portable, minimal single executable.
+A zero-copy, native Rust + C++ game-streaming host that speaks the Moonlight/GameStream protocol and encodes on NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) GPUs. Goal: replace Sunshine with a portable, minimal single executable.
 
 ---
 
 ## Current State — production (Session-Survival Architecture, Phase 17)
 
-Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
+Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. The current release is **[Beta 3](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3)** (NVIDIA, AMD and Intel GPUs, automatic AV1 detection). Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
 
 | Client | Platform | Where to get it |
 |---|---|---|
 | **Echo Stream Client** | Xbox Series X\|S (UWP) | **Live on the Microsoft Store** — Store ID [`9NBGGQF3D377`](https://apps.microsoft.com/detail/9NBGGQF3D377) |
-| Echo | Android | APK built from `android/` (sideload) |
+| Echo | Android | `echo-android-v0.1.apk` on [GitHub Releases](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3) (sideload) |
 | Moonlight | Any (Android, iOS, Windows, macOS, Linux, Xbox, …) | Unmodified — Nova speaks GameStream |
 
 What shipped, in short:
@@ -21,6 +21,7 @@ What shipped, in short:
 - **Sessions that outlive the client.** A client that drops keeps its display for ten minutes, and Echo hands a live stream between Wi-Fi and cellular without ending it.
 - **Zero-config WAN for Echo.** Nova asks the router for its port mappings over UPnP, publishes the public endpoint, and the client picks LAN or WAN per connection. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan).
 - **Controller rumble, two-way audio, Wake-on-LAN**, plus the input and audio routing covered below.
+- **NVIDIA, AMD and Intel GPUs.** Nova picks the encoding GPU by itself (or follows `[stream] encoder` in `nova.toml`), starts without an NVIDIA driver, and offers AV1 only when the encoding GPU can encode it.
 
 | Layer | Status |
 |---|---|
@@ -30,7 +31,8 @@ What shipped, in short:
 | RTSP handshake (OPTIONS/DESCRIBE/SETUP×3/ANNOUNCE/PLAY) | ✅ Working |
 | H.264 video (NVENC CBR, infinite GOP, intra-refresh) | ✅ Working |
 | HEVC Main8 / Main10 | ✅ Shipped — 4K@120, validated to ~84 Mbps continuous |
-| AV1 Main8 (SDR, low-overhead OBU) | ✅ Working (Pixel 9 Pro confirmed) |
+| AV1 Main8 (SDR, low-overhead OBU) | ✅ Working (Pixel 9 Pro confirmed); offered only when the encoding GPU has an AV1 encoder |
+| Encoders: NVIDIA NVENC, AMD AMF, Intel Quick Sync (oneVPL), automatic GPU choice | ✅ Shipped in Beta 3 |
 | HDR10 (HEVC Main10, BT.2020 PQ, MDCV/CLL SEI, configurable SDR white level) | ✅ Shipped — Xbox (4K120) and Android |
 | 120 Hz negotiation (CCD-committed refresh) | ✅ Working |
 | Strict frame pacing (duplicate P-frames on a static desktop) | ✅ Working |
@@ -364,7 +366,7 @@ Nova manages the [VirtualDrivers/Virtual-Display-Driver](https://github.com/Virt
 
 ## Download
 
-Installers are published on the [GitHub Releases page](https://github.com/Zero19-85/Nova/releases).
+Installers are published on the [GitHub Releases page](https://github.com/ZeroAetherion/Nova/releases). The latest is [Beta 3](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3): `Nova_Setup.exe`, the Echo for Android APK, and `SHA256SUMS.txt` (the files are not code-signed yet, so check the checksums).
 Echo for Xbox is on the [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377).
 
 Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
@@ -527,10 +529,11 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 - **OS:** Windows 10 1803+ / Windows 11
 - **GPU:** one with a hardware video encoder and its vendor's driver:
   - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
-  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *Confirmed on real hardware: a Ryzen 7 9800X3D's integrated Radeon streamed 4K HDR10 HEVC at about 50 fps with no stalls or errors. Integrated Radeon graphics suit up to 4K60 or 1440p120; that iGPU has no AV1 encoder.*
-  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+). *New in this build, still awaiting a live hardware test.*
+  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *A Ryzen 7 9800X3D's integrated Radeon streams 4K HDR10 HEVC at about 50 fps; integrated Radeon graphics suit up to 4K60 or 1440p120.*
+  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+).
   - **AV1 is offered only when your GPU can encode it.** At startup Nova asks the encoding GPU whether it has an AV1 encoder (NVIDIA RTX 40-series and newer, AMD RDNA 3 and newer, Intel Arc and Core Ultra). If it does not, clients are offered H.264 and HEVC only and pick one of those automatically, so you never get a session that fails because AV1 was negotiated on hardware without it.
-  - **Recovering from packet loss:** NVENC repairs most lost frames without a keyframe. AMD and Intel have no equivalent, so a lost frame costs a keyframe. To keep that from flooding the network, a repair that arrives within 250 ms of the previous keyframe waits until 250 ms have passed (it is never dropped). Sessions from Nova's own Echo clients also get a rolling intra-refresh that gradually heals minor damage in between. *This AMD and Intel recovery behaviour is checked in the build and in code review; it has not yet been measured on AMD or Intel hardware.*
+  - **Recovering from packet loss:** NVENC repairs most lost frames without a keyframe. AMD and Intel have no equivalent, so a lost frame costs a keyframe. To keep that from flooding the network, a repair that arrives within 250 ms of the previous keyframe waits until 250 ms have passed (it is never dropped). Sessions from Nova's own Echo clients also get a rolling intra-refresh that gradually heals minor damage in between.
+  - Ran into a quirk? Choose **Report an Issue…** from Nova's tray icon; it saves a log zip to your Desktop and opens a GitHub issue form to attach it to.
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
 - **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)
@@ -573,6 +576,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | 17 | Sign-out stream recovery, detached sessions with hot reconnect, per-session bitrate budget, physical display-mode baseline | ✅ Complete |
 | 17.x | Stream integrity (filler off, repair ladder, keyframe-storm gate), 4K120 HDR10 at ~84 Mbps, controller rumble, duplicate input filtering, Wake-on-LAN, boot monitor-wake fix, non-blocking logger, scheduling priority | ✅ Shipped |
 | 17.x | 4K120 HDR still screens stay sharp: the still-screen keyframe fires only after real motion, not every 10 s on a ticking clock | ✅ Shipped |
+| 17.x | **Beta 3:** AMD AMF and Intel Quick Sync encoders beside NVENC with automatic GPU choice, AV1 capability detection, rate-limited repair keyframes and an H.264 intra-refresh fix on AMD | ✅ Shipped |
 | **Split** | **Echo (Xbox + Android clients) moves to its own repository**, so the Store package builds from client-only code and the host can move toward 2.0 independently | 🔜 Next |
 | **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
 | Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |

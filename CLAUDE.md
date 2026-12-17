@@ -112,13 +112,32 @@ Aetherion work. **The repo split below is ON HOLD** until Beta-2 has been tested
 on the Xbox and multi-vendor GPU support has shipped. The checklist is approved;
 do not start it early.
 
-**Both follow-up gaps closed (2026-12-16, same branch, merged to `main`): AV1 is
+**Both follow-up gaps closed (2026-12-16, `ddf3c55`, merged to `main` as `0fde6d3`): AV1 is
 advertised only when the encoder GPU is probed and can encode it, and AMF/QSV
 repair keyframes are rate-limited. NVENC verified by the smoke test; the AMF/QSV
 halves are compile- and logic-verified only (the Radeon iGPU stays disabled, no
 Intel GPU).** Details in the two "Limits" bullets below.
 
-**What landed (`464c4cf`, branch `feat/multi-vendor-encoders`, CI green; deployed to the dev box, running `auto` = NVENC):** `[stream] encoder =
+**SHIPPED as GitHub Release `Beta-3` (2026-12-16, Latest), built from `main`
+`0fde6d3` (PR #9 merge; branch deleted).** Tag deliberately NOT `v*`, so the
+CI release job leaves the hand-written notes and checksums alone. Assets:
+`Nova_Setup.exe` (Inno Setup 7, `ISCC /Odist\beta-3 /FNova_Setup nova.iss`,
+SHA-256 `246249472aefdc42b7a7c5244c909147e4510b09d7d161fef5880d2bd4f13663`),
+`echo-android-v0.1.apk` (byte-identical to Beta-2's; no Android change since
+`a7c4e90`; SHA-256 `d1bafa34717d5bbecc01bc8957d528aaac804c120fdff5a340352dfde77134f2`)
+and `SHA256SUMS.txt`; staging copy in `dist/beta-3/` (gitignored). The notes
+carry no hardware-coverage disclaimers by the operator's choice and point users
+at the tray's **Report an Issue…** instead, so **the honest coverage record
+lives here, not in the notes**: VPL has never run on hardware, and the AMF/QSV
+repair gate + H.264 two-reference fix are not hardware-measured. **Deployed
+live on the dev box** the same evening (`deploy.ps1 -SkipBuild`; previous pair
+kept as `*.hotpatch-20261216-204541`): `🎛️ Encoder GPU: … RTX 5070`,
+`🎞️ AV1 probe (NVENC): the encoder GPU encodes AV1`, Master `av1=true` →
+`AV1 is now offered (0x1301)`. The Radeon iGPU is visible with its AMF runtime
+and `auto` still picks NVENC. Multi-vendor has shipped, so the remaining gate
+on the repo split is the Beta-2 Xbox test.
+
+**What landed (`464c4cf`; merged to `main` via PR #9, released as Beta-3; deployed to the dev box, running `auto` = NVENC):** `[stream] encoder =
 "auto" | "nvenc" | "amf" | "qsv"` (default `auto`). **The NVENC path is
 unchanged** (preset, AQ, intra-refresh tiering, LTR/RFI, `StaticRefine`); the
 smoke test below re-runs it as the control.
