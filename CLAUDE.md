@@ -104,6 +104,68 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
+## 2026-12-17 (latest): **Linux port, Phase 3 — the `shim.cpp` NVENC split (Windows first) + a Linux test bundle** (branch `feat/nvenc-split`)
+
+Phase 2 merged as PR #12 (`eb8ed25`). **The NVENC session no longer knows
+where its pictures come from.** Everything Nova decides about an NVENC
+session moved out of `shim.cpp`, verbatim (same settings, same log lines),
+into files that compile on Linux too:
+
+- **`shim/nvenc_session.{h,cpp}` — `NvencSession`**: Sunshine's recipe, the
+  DPB tiers (`dpb_depth_for_geometry`), the intra-refresh tiers, LTR, AQ and
+  preset, the RFI → LTR → IDR ladder (`RepairWithoutKeyframe`,
+  `RetireReferencesNewerThanLtr`), per-frame picture parameters, HDR SEI,
+  `Reconfigure`. It talks to the SDK's device-agnostic **`NvEncoder` base
+  class** and owns the adapter. `kNovaVbvFrames` (4) lives here; AMF/QSV read
+  it through shim.cpp's `kVbvFrames`.
+- **`shim/encode_requests.{h,cpp}` (`nova::`)**: the forced-IDR flag, the
+  repair queue (`QueueRepair` / `DrainRepairQueue(alreadyIdr, ladder)`), the
+  fallback-IDR counter and the last-encoded / last-IDR indices, shared by
+  NVENC, AMF and QSV. AMF/QSV drain with **no ladder**, which is how they get
+  "every repair is an IDR" (the 250 ms repair gate is unchanged).
+- **Two input adapters, both thin**: `NvEncoderD3D11` (capture path,
+  unchanged) and the new **`shim/NvEncoder/NvEncoderCuda.{h,cpp}`** (pitched
+  device memory in a CUDA context, host or device uploads). **CUDA is never
+  linked**: `shim/cuda_driver.{h,cpp}` loads `nvcuda.dll` / `libcuda.so.1`
+  at run time and declares the dozen driver-API entry points it uses. On
+  Linux `NvEncoder.cpp::LoadNvEncApi` now `dlopen`s `libnvidia-encode.so.1`
+  (Windows path byte-identical; still delay-loaded). CI also fails if
+  `nova_shim.dll` ever imports `nvcuda.dll`.
+- **shim.cpp** keeps the D3D11 conversion, `InitEncoder` (builds
+  `NvEncoderD3D11` + `NvencSession`, registers the bench recon texture through
+  a callback), `EncodeFrame` (convert → `Encode` → `DeliverNvencPackets`) and
+  every export, same names and signatures. New exports: `NvencCudaAvailable`,
+  `OpenNvencCuda`, `NvencCudaEncodeHostFrame`, `CloseNvencCuda`;
+  `ReconfigureBitrate`, `RequestIdrFrame`, `QueueRepair` and the recovery
+  queries work on whichever adapter is open (only one session at a time).
+- **Verified on the RTX 5070**: `hwenc_smoke_nvenc` output is **byte-identical**
+  to the pre-split baseline (every IDR/P size, first bytes, AV1 probe) and its
+  log differs only in the PID; `encode_bench` passes with every size,
+  PSNR and convergence figure identical to the baseline (its timing tables
+  were not comparable: the installed host was streaming on the same NVENC);
+  new ignored test **`nvenc_cuda_smoke`** passes H.264/HEVC/HEVC HDR10/AV1
+  from host NV12/P010 (keyframe first, IDR on demand, a frame-100 loss
+  **repaired by RFI** through the CUDA adapter, reconfigure, no DKIF;
+  2.6-2.7 ms/frame upload + encode). The portable files pass
+  `g++ -fsyntax-only` on Linux. Guardrails untouched: P1, AQ off,
+  `intra_refresh = true`, `StaticRefine::MAX_FULL_RATE = 60`.
+- **Not yet done:** a Linux NVENC Worker backend (CUDA import of the portal's
+  DMA-BUF, `RFI_ENABLED` per backend), and building the shim's portable half
+  on Linux at all — `build.rs` still builds nothing off Windows.
+
+**Linux test bundle.** `.github/scripts/package_linux_test.sh` assembles
+`nova-linux-test.tar.gz` (nova-server, libnova_vaapi.so, `test-probe.sh`,
+`60-nova-uinput.rules`, README, `BUILD-INFO.txt` with the glibc floor and
+NEEDED lists, SHA256SUMS); the CI Linux job builds it on **ubuntu-24.04
+(glibc 2.39 floor)** and uploads artifact `nova-linux-test`. **Do not build
+the bundle in the dev box's WSL** — it is Ubuntu 26.04 (glibc 2.43).
+`nova-server/packaging/linux/test-probe.sh` is POSIX sh (dash-tested):
+bundle, `ldd` per binary with per-distro package hints, render nodes and their
+kernel driver, VA-API drivers, then `nova-server probe` as PASS/FAIL lines;
+exit codes mirror `probe` (0 READY, 1 test pattern, 2 cannot run). On the dev
+box, Linux VA-API needs the **Radeon iGPU enabled** — nouveau has no encode
+and NVENC-on-Linux is not wired yet.
+
 ## 2026-12-17 (later): **Linux port, Phase 2 — a real Worker: portal capture, VA-API, uinput, PipeWire audio** (branch `feat/linux-phase2`)
 
 Phase 1 merged as PR #11 (`4c74086`). **Nothing in this phase has run on

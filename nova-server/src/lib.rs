@@ -45,6 +45,8 @@ mod gpu;
 mod hwenc_smoke;
 #[cfg(all(test, windows))]
 mod encode_bench;
+#[cfg(all(test, windows))]
+mod nvenc_cuda_smoke;
 #[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 mod gamepad_mouse;
 #[cfg(windows)]

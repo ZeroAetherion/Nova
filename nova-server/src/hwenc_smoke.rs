@@ -41,7 +41,7 @@ use crate::encoder::{self, Codec, Encoder, EncoderConfig};
 use crate::gpu::{self, Backend};
 
 /// The shim's encoder state is process-global; cases must not overlap.
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
 const W: u32 = 1920;
 const H: u32 = 1080;

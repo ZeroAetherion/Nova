@@ -121,6 +121,9 @@ jobs:
           $static = $imports[0..($delay - 2)] | Select-String -Pattern 'nvEncodeAPI64.dll' -SimpleMatch
           if ($static) { throw "nova_shim.dll imports nvEncodeAPI64.dll at load time" }
           "nvEncodeAPI64.dll is delay-loaded"
+          # NVENC-on-CUDA loads nvcuda.dll at run time (shim/cuda_driver.cpp).
+          if ($imports | Select-String -Pattern 'nvcuda.dll' -SimpleMatch) { throw "nova_shim.dll imports nvcuda.dll" }
+          "nvcuda.dll is not imported"
 
       # The installer ships upstream's signed driver files unmodified; a
       # checkout that altered them would produce a driver Windows refuses.
@@ -309,6 +312,22 @@ jobs:
       - name: End to end (host, Echo, GameStream)
         timeout-minutes: 5
         run: bash .github/scripts/linux_e2e.sh target/release
+
+      # The portable test bundle (nova-server, libnova_vaapi.so, test-probe.sh,
+      # the uinput rule): built here because ubuntu-24.04's glibc (2.39) is the
+      # floor the bundle promises. Not part of the release; a download for
+      # testing on real Linux hardware.
+      - name: Package the Linux test bundle
+        run: |
+          bash .github/scripts/package_linux_test.sh target/release dist/linux
+          sh dist/linux/nova-linux-test/test-probe.sh || [ $? -eq 1 ]
+
+      - name: Upload the Linux test bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nova-linux-test
+          path: dist/linux/nova-linux-test.tar.gz
+          if-no-files-found: error
 
   release:
     name: Attach to a draft GitHub Release
