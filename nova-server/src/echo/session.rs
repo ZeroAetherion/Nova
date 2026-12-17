@@ -1002,6 +1002,30 @@ impl SessionManager {
     /// request leaves the pipeline byte-for-byte as it was. That is what makes
     /// "deny while Moonlight is streaming" a real guarantee rather than a
     /// window: there is no partial application to unwind.
+    /// Wait, at most `limit`, for a punched path to be recorded; how long it
+    /// took, or `None` if none was.
+    ///
+    /// A client can finish its punch before the host does: it declares the
+    /// path open on the host's first probe, while the host latches the peer
+    /// only when the client's answer is drained from the media socket (on
+    /// `media_supervisor`'s 500 ms tick — see `wan::spawn_gatherer`). On a fast
+    /// LAN the client's `start_session` then lands in that gap and was refused
+    /// `no_path` (seen every time on one CI runner, 2026-12-17). The RPC layer
+    /// awaits this before dispatching `start_session`, so the gap costs a wait
+    /// instead of a failed connect; a path that never appears is still refused.
+    pub async fn await_path(&self, limit: Duration) -> Option<Duration> {
+        let begin = tokio::time::Instant::now();
+        loop {
+            if self.latched.lock().unwrap().is_some() {
+                return Some(begin.elapsed());
+            }
+            if begin.elapsed() >= limit {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub fn start(
         &self,
         device: &EchoIdentity,
@@ -1675,6 +1699,35 @@ mod tests {
             );
             Fixture { mgr, plane, client_info }
         }
+    }
+
+    #[tokio::test]
+    async fn start_waits_for_a_punch_the_host_has_not_recorded_yet() {
+        let latched: LatchedPeer = Arc::new(Mutex::new(None));
+        let mgr = SessionManager::new(
+            Arc::new(Arc::new(MockPlane::default())),
+            Arc::new(Mutex::new(None)),
+            latched.clone(),
+            SessionPolicy { audio_reserve_kbps: 0, detach_grace: Duration::from_secs(600) },
+        );
+        // Recorded already: no wait.
+        *latched.lock().unwrap() = Some(peer());
+        assert!(mgr.await_path(Duration::from_millis(500)).await.unwrap() < Duration::from_millis(20));
+
+        // Recorded 120 ms after the client asked: the wait covers the gap.
+        *latched.lock().unwrap() = None;
+        let late = latched.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            *late.lock().unwrap() = Some(peer());
+        });
+        let waited = mgr.await_path(Duration::from_millis(1500)).await.expect("path appeared");
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(mgr.start(&device("Phone", 3), SessionRequest::default()).is_ok());
+
+        // Never recorded: gives up at the limit, and start still refuses.
+        *latched.lock().unwrap() = None;
+        assert_eq!(mgr.await_path(Duration::from_millis(60)).await, None);
     }
 
     #[test]
