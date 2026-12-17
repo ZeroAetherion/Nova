@@ -1,9 +1,15 @@
 Nova — Linux test bundle
 ========================
 
-A portable build of the Nova host for x86_64 Linux. Nothing is installed:
-everything runs from this folder.
+A portable build of the Nova host for x86_64 Linux. The host itself runs
+from this folder; Nova Setup only adds the system pieces listed below.
 
+  Nova Setup.desktop    click-to-run setup (see "The quick way" below)
+  nova-setup.sh         the same setup as a script
+  nova-host.sh          Nova Host: run the host in a terminal window
+  nova-pair.sh          Nova Pair: a dialog for the PIN a client shows
+  nova-probe.sh         Nova Probe: test-probe.sh in a window
+  nova-term.sh          shared by the four scripts above
   nova-server           the host (Master + Worker in one process)
   libnova_vaapi.so      the VA-API encoder (AMD + Intel), found beside nova-server
   test-probe.sh         first-boot check: what works on this PC, and what to fix
@@ -11,14 +17,41 @@ everything runs from this folder.
   BUILD-INFO.txt        commit, build system, minimum glibc, library needs
   SHA256SUMS            checksums of the files above
 
+
+The quick way (no typing)
+-------------------------
+  1. Copy nova-linux-test.tar.gz to your home folder (not a FAT/NTFS stick),
+     double-click it and choose Extract.
+  2. Open the nova-linux-test folder, right-click nova-setup.sh and choose
+     "Run as a Program". (On a desktop that launches .desktop files, opening
+     "Nova Setup.desktop" does the same; GNOME may ask you to right-click it
+     and choose "Allow Launching" first.)
+     A terminal opens and Nova Setup:
+       - installs libva2, libva-drm2 and your GPU's VA-API driver if missing
+         (and zenity, for the PIN dialog),
+       - installs the uinput rule so remote mouse and keyboard work,
+       - adds Nova Host, Nova Pair and Nova Probe to the app grid and the desktop,
+       - runs the probe.
+     It asks for your password for the system changes (a live USB does not).
+  3. Start Nova Host. The first start asks which screen to share: pick it
+     and allow it.
+  4. Start pairing on the client, then open Nova Pair and type its PIN.
+
+The desktop icons may need "Allow Launching" (right-click) once each.
+Nova Setup is safe to run again; it skips what is already done.
+
+Everything below is the same thing by hand, in a terminal.
+
 Built on Ubuntu 24.04 (glibc 2.39). Runs on any distribution at least that new
 that has these standard libraries (a normal GNOME or KDE desktop already does):
 
   libpipewire-0.3, libopus, libva + libva-drm, and a VA-API driver for the GPU
   (Mesa's radeonsi for AMD, intel-media-driver for Intel).
 
-No NVIDIA library is ever needed to START; NVENC on Linux is not wired in yet,
-so an NVIDIA-only PC streams the test pattern for now.
+NVIDIA GPUs encode with NVENC through NVIDIA's own driver (not nouveau);
+no NVIDIA library is needed to START, so the same bundle runs everywhere. A
+live USB usually cannot load NVIDIA's driver (Secure Boot), so test NVENC on
+an installed system.
 
 
 1. Check the PC
@@ -27,7 +60,7 @@ so an NVIDIA-only PC streams the test pattern for now.
   cd nova-linux-test
   ./test-probe.sh
 
-  READY      exit 0   hardware encoding + screen capture are available
+  READY      exit 0   hardware encoding (NVENC or VA-API) + screen capture are available
   PARTIAL    exit 1   Nova runs, but streams its test pattern (see the FAIL lines)
   NOT READY  exit 2   a library is missing or libnova_vaapi.so failed to load
 

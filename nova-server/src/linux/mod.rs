@@ -11,6 +11,14 @@
 //! streams [`test_pattern`] instead — a hand-written H.264 bitstream, and what
 //! CI runs end to end. Gamepads, the tray and systemd are the next phases.
 //!
+//! **Phase 4:** NVIDIA GPUs encode through NVENC on CUDA ([`nvenc`]): the
+//! shim's portable NVENC core is compiled into this binary by `build.rs`
+//! (libstdc++ linked statically), and `libcuda.so.1` /
+//! `libnvidia-encode.so.1` are `dlopen`'d, so the binary still starts on a
+//! machine without the NVIDIA driver. Unlike VA-API it keeps reference-frame
+//! invalidation (`crate::encoder::rfi_enabled`). Audio streams through a
+//! ghost sink so the host's speakers go quiet (`crate::audio`).
+//!
 //! ## How the platform split is laid out
 //!
 //! - **Shared types** that protocol code needs moved into small neutral
@@ -38,6 +46,7 @@
 mod capture;
 mod host;
 pub(crate) mod keymap;
+pub(crate) mod nvenc;
 mod portal;
 mod test_pattern;
 pub(crate) mod uinput;

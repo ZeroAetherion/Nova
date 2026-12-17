@@ -52,6 +52,11 @@ static void Load() {
         { (void**)&g_api.cuMemFree,        "cuMemFree_v2" },
         { (void**)&g_api.cuMemcpy2D,       "cuMemcpy2D_v2" },
         { (void**)&g_api.cuGetErrorName,   "cuGetErrorName" },
+        { (void**)&g_api.cuModuleLoadData,    "cuModuleLoadData" },
+        { (void**)&g_api.cuModuleUnload,      "cuModuleUnload" },
+        { (void**)&g_api.cuModuleGetFunction, "cuModuleGetFunction" },
+        { (void**)&g_api.cuLaunchKernel,      "cuLaunchKernel" },
+        { (void**)&g_api.cuCtxSynchronize,    "cuCtxSynchronize" },
     };
     for (auto& e : table) {
         *e.slot = Sym(lib, e.name);

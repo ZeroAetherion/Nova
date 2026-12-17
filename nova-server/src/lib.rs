@@ -4452,7 +4452,7 @@ pub async fn run_worker() -> Result<()> {
                         // reference — and the client needs telling), 1 = P.
                         let frame_type = if is_idr {
                             2u8
-                        } else if (encoder::RFI_ENABLED && encoder::last_frame_was_rfi_recovery())
+                        } else if (encoder::rfi_enabled() && encoder::last_frame_was_rfi_recovery())
                             || encoder::last_frame_was_ltr_recovery()
                         {
                             5u8
@@ -6096,7 +6096,7 @@ pub async fn run() -> Result<()> {
                     // 1 = P. See the Worker path for the full reasoning.
                     let frame_type = if is_idr {
                         2u8
-                    } else if (encoder::RFI_ENABLED && encoder::last_frame_was_rfi_recovery())
+                    } else if (encoder::rfi_enabled() && encoder::last_frame_was_rfi_recovery())
                         || encoder::last_frame_was_ltr_recovery()
                     {
                         5u8

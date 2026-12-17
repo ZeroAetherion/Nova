@@ -104,7 +104,92 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-17 (latest): **Linux CONFIRMED ON REAL HARDWARE** — the test bundle streamed from an Ubuntu 24.04 live USB
+## 2026-12-17 (latest): **Linux port, Phase 4 — NVENC on Linux, the ghost sink, click-to-run helpers** (branch `feat/linux-phase4`)
+
+Phase 3 merged as PR #13 (`c540d37`). Three pieces, each tested as far as
+this box allows; **none has run on a native Linux desktop yet.**
+
+- **NVENC on Linux through CUDA (v1: shared-memory frames).** `build.rs` now
+  compiles the shim's portable half on Linux (`build_linux_nvenc`: NvEncoder,
+  NvEncoderCuda, nvenc_session, encode_requests, cuda_driver, the new
+  `nvenc_cuda.cpp` and the Linux-only `nvenc_linux.cpp`) straight into
+  `nova-server`, with **libstdc++ linked statically** (`cpp_link_stdlib(None)`
+  + `static:-bundle=stdc++` from `g++ -print-file-name`). CI fails if
+  `libstdc++` appears in `readelf -d`, beside the existing vendor check;
+  `libcuda.so.1` / `libnvidia-encode.so.1` stay `dlopen`'d. NEEDED is now
+  libpipewire, libopus, libgcc_s, libm, libc and `ld-linux-x86-64.so.2`
+  (static libstdc++ pulls the loader in; it is always present).
+  - **`NvencCudaPipeline`** (`nvenc_cuda.{h,cpp}`, portable): CUDA context,
+    `NvEncoderCuda` + `NvencSession`, and an ARGB path for the Worker — the
+    captured frame is copied host→device, then a **hand-written PTX kernel**
+    (no nvcc on the dev box; `.target sm_50`, JIT-compiled by the driver via
+    `cuModuleLoadData`) scales it bilinearly into the encoder-sized picture
+    with black letterbox, optional R/B swap. The picture is held, so a
+    duplicate re-encodes it. **Windows' CUDA exports now use the same class**
+    (`shim.cpp` `g_cuda`); `nvenc_cuda_smoke` and `hwenc_smoke_nvenc` are
+    byte-identical to the Phase 3 baseline, `nvcuda.dll` still not imported.
+  - **NVENC does the RGB→YUV conversion, and it is BT.709 limited range** —
+    measured, not assumed: colour bars encoded through the ARGB path and
+    decoded with PyAV matched BT.709 limited range with **zero error** for
+    H.264, HEVC and AV1 (and with the R/B swap). That is exactly what the
+    session's VUI says, so no colour-description change was needed. Re-check
+    with bars if a driver ever changes it.
+  - **`src/linux/nvenc.rs`** — FFI over `nova_nvenc_*` (`nvenc_linux.cpp`);
+    the encoder **encodes with the wire frame index** (`next_index`), so RFI,
+    LTR acks and repair ranges line up with what the Master sent. A frame
+    larger than the buffer is collected again (`nova_nvenc_copy_last`), never
+    dropped; a failed encode asks for an IDR.
+  - **`RFI_ENABLED` is per encoder now: `encoder::rfi_enabled()`** (Windows:
+    the const, unchanged; Linux: true only on the NVENC backend, set by
+    `host::choose_backend` before the Master starts). Used by `control.rs`,
+    `rtsp.rs` and both lib.rs sites. On NVENC, `queue_repair` goes to the
+    shim's RFI → LTR → IDR ladder; `ControlMsg::LtrAck` reaches it; bitrate
+    changes are `Reconfigure` in place (no keyframe, unlike VA-API's reopen).
+  - **Backend choice:** `[stream] encoder = "auto" | "nvenc" | "vaapi"` (amf /
+    qsv map to vaapi). `auto` probes NVENC first. Log: `🎥 Video: … → NVENC on
+    <GPU> … losses repaired by reference invalidation`. `probe` prints an
+    `✅ NVENC:` or `➖ NVENC:` line; a missing `libnova_vaapi.so` is only fatal
+    (exit 2) when NVENC is unavailable too. Capture offers DMA-BUF only to
+    VA-API (`Capture::start(.., allow_dmabuf)`); NVENC takes shm for v1.
+  - **Verified on the RTX 5070 through WSL** (`/usr/lib/wsl/lib` exposes
+    `libcuda.so.1` + `libnvidia-encode.so.1`): ignored test
+    `nvenc_linux_smoke` (`LD_LIBRARY_PATH=/usr/lib/wsl/lib`) scales a
+    2560x1440 frame to 1080p and passes H.264, HEVC and AV1 — keyframe first,
+    a loss **repaired by RFI** without a keyframe, in-place reconfigure, an
+    oversized frame collected, no DKIF. A real desktop needs NVIDIA's driver,
+    which a Secure Boot live USB usually cannot load.
+  - **Next for NVENC:** zero-copy (import the portal's DMA-BUF into CUDA),
+    HDR, and a native-desktop run.
+- **PipeWire ghost sink (`src/linux/audio.rs`).** With `host_audio = false`
+  (Moonlight's default) the audio thread creates a `support.null-audio-sink`
+  node `nova_ghost_sink` on its own connection (`object.linger = false`, so
+  it dies with Nova), sets the session manager's `default` metadata key
+  `default.configured.audio.sink` to it (previous value saved to
+  `data_dir()/audio_default_before_stream`), captures **the ghost's monitor
+  by name** (`target.object`), and restores the previous value at session
+  end. `heal_default_output()` runs at host start and restores a leftover
+  after a crash. No session manager ⇒ a warning and the old behaviour (host
+  keeps playing). Logs: `🔇 Audio: the host's speakers are muted …`, `🔊
+  Audio: the host's default output is back`. **Tested against a real
+  PipeWire + WirePlumber** (unpacked into a user dir in WSL, no sudo): the
+  ignored test `ghost_sink_live` checks the swap, that WirePlumber's
+  effective `default.audio.sink` follows it, Opus packets from the monitor,
+  the restore, the crash heal and `host_audio = true`. **CI runs it** in a new
+  Linux step (pipewire + wireplumber under `dbus-run-session`).
+- **Click-to-run bundle helpers** (`nova-server/packaging/linux/`, packed by
+  `package_linux_test.sh`): `nova-setup.sh` (installs missing libva2 /
+  libva-drm2 / mesa-va-drivers / intel-media-va-driver / zenity via apt,
+  prints the command on dnf/pacman/zypper; installs the uinput rule + module;
+  adds **Nova Host**, **Nova Pair** (zenity PIN dialog) and **Nova Probe**
+  `.desktop` launchers to the app grid and the desktop, marked trusted; runs
+  the probe), `nova-host.sh`, `nova-pair.sh`, `nova-probe.sh`,
+  `nova-term.sh` (each script reopens itself in the desktop's terminal when
+  started without one), and `Nova Setup.desktop` (`Exec=sh -c … %k`, launch
+  verified with `gio launch` from a path with a space). README-test.txt leads
+  with "the quick way": extract, right-click `nova-setup.sh` → *Run as a
+  Program* (GNOME Files does not launch `.desktop` files from a folder).
+
+## 2026-12-17: **Linux CONFIRMED ON REAL HARDWARE** — the test bundle streamed from an Ubuntu 24.04 live USB
 
 The CI-built `nova-linux-test.tar.gz` (branch `feat/nvenc-split`, glibc 2.39
 floor) ran end to end on the dev box booted from an **Ubuntu 24.04.5 LTS
@@ -128,8 +213,9 @@ Desktop live USB** (GNOME, Ubuntu's default desktop), Ryzen 7 9800X3D with the
   (the `.so` must stay linked to the system libva and the system's driver).
 - **Still unproven on hardware:** Intel (`iHD`), KDE Plasma, AV1 on Linux,
   which capture path the session negotiated (DMA-BUF LINEAR vs shm — the log
-  says; not captured this time), and anything NVIDIA (the 5070 ran under
-  nouveau, which has no encode; NVENC-on-Linux is not wired yet).
+  says; not captured this time), and anything NVIDIA on a native desktop (the
+  5070 ran under nouveau, which has no encode; NVENC-on-Linux landed in
+  Phase 4 above and has run only through WSL).
 
 ## 2026-12-17 (evening): **Linux port, Phase 3 — the `shim.cpp` NVENC split (Windows first) + a Linux test bundle** (branch `feat/nvenc-split`)
 

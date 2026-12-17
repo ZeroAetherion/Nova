@@ -12,6 +12,10 @@
 //!    a buffer here, uploaded by the library. The fallback for compositors or
 //!    drivers that cannot hand out DMA-BUFs.
 //!
+//! The NVENC backend asks for shared memory only (`allow_dmabuf = false`):
+//! its v1 path uploads host pictures into CUDA, and importing a DMA-BUF into
+//! CUDA is later work.
+//!
 //! **Buffer ownership.** A DMA-BUF frame is the compositor's buffer, so it is
 //! held (not re-queued) for as long as anyone holds its [`Frame`]: the newest
 //! frame waiting in [`Capture::latest`], and whatever the encoder is
@@ -103,7 +107,8 @@ pub struct Capture {
 
 impl Capture {
     /// Start streaming node `node_id` through the portal socket `remote`.
-    pub fn start(remote: OwnedFd, node_id: u32) -> Result<Self, String> {
+    /// `allow_dmabuf = false` offers shared memory only.
+    pub fn start(remote: OwnedFd, node_id: u32, allow_dmabuf: bool) -> Result<Self, String> {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = pw::channel::channel::<Msg>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -113,7 +118,7 @@ impl Capture {
             std::thread::Builder::new()
                 .name("nova-pw-video".into())
                 .spawn(move || {
-                    if let Err(e) = run(remote, node_id, shared.clone(), rx, release_tx, &ready_tx) {
+                    if let Err(e) = run(remote, node_id, allow_dmabuf, shared.clone(), rx, release_tx, &ready_tx) {
                         let _ = ready_tx.send(Err(e.clone()));
                         *shared.failed.lock().unwrap() = Some(e);
                     }
@@ -246,6 +251,7 @@ fn buffers_param(dmabuf: bool) -> Result<Vec<u8>, String> {
 fn run(
     remote: OwnedFd,
     node_id: u32,
+    allow_dmabuf: bool,
     shared: Arc<Shared>,
     rx: pw::channel::Receiver<Msg>,
     release_tx: pw::channel::Sender<Msg>,
@@ -331,16 +337,17 @@ fn run(
 
     let dmabuf_fmt = enum_format(true)?;
     let shm_fmt = enum_format(false)?;
-    let mut params = [
-        Pod::from_bytes(&dmabuf_fmt).ok_or("bad DMA-BUF format pod")?,
-        Pod::from_bytes(&shm_fmt).ok_or("bad shm format pod")?,
-    ];
+    let mut params = vec![];
+    if allow_dmabuf {
+        params.push(Pod::from_bytes(&dmabuf_fmt).ok_or("bad DMA-BUF format pod")?);
+    }
+    params.push(Pod::from_bytes(&shm_fmt).ok_or("bad shm format pod")?);
     stream
         .connect(
             spa::utils::Direction::Input,
             Some(node_id),
             pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut params,
+            &mut params[..],
         )
         .map_err(|e| format!("PipeWire stream connect: {e}"))?;
 

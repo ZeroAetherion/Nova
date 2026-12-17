@@ -20,12 +20,20 @@ mkdir -p "$stage"
 
 install -m 0755 "$bin_dir/nova-server"       "$stage/nova-server"
 install -m 0755 "$bin_dir/libnova_vaapi.so"  "$stage/libnova_vaapi.so"
-# A Windows checkout may carry CRLF text; the bundle never does.
-for f in test-probe.sh:0755 60-nova-uinput.rules:0644 README-test.txt:0644; do
-    src=${f%%:*}; mode=${f##*:}
-    dst=$src; [ "$src" = README-test.txt ] && dst=README.txt
-    tr -d '\r' < "$repo/nova-server/packaging/linux/$src" > "$stage/$dst"
-    chmod "$mode" "$stage/$dst"
+# A Windows checkout may carry CRLF text; the bundle never does. The nova-*.sh
+# helpers and "Nova Setup.desktop" are the click-to-run versions of what the
+# README says to type (see nova-setup.sh).
+scripts="test-probe.sh nova-setup.sh nova-host.sh nova-pair.sh nova-probe.sh"
+for f in $scripts nova-term.sh 60-nova-uinput.rules README-test.txt "Nova Setup.desktop"; do
+    case "$f" in
+        README-test.txt) dst=README.txt ;;
+        *) dst=$f ;;
+    esac
+    tr -d '\r' < "$repo/nova-server/packaging/linux/$f" > "$stage/$dst"
+    case " $scripts Nova Setup.desktop " in
+        *" $f "*) chmod 0755 "$stage/$dst" ;;
+        *) chmod 0644 "$stage/$dst" ;;
+    esac
 done
 
 needed() { readelf -d "$1" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); printf "%s ", $NF }'; }
@@ -40,7 +48,8 @@ os=$( . /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s)
     echo "libnova_vaapi.so needs: $(max_glibc "$stage/libnova_vaapi.so") — $(needed "$stage/libnova_vaapi.so")"
 } > "$stage/BUILD-INFO.txt"
 
-(cd "$stage" && sha256sum nova-server libnova_vaapi.so test-probe.sh 60-nova-uinput.rules README.txt BUILD-INFO.txt > SHA256SUMS)
+(cd "$stage" && sha256sum nova-server libnova_vaapi.so $scripts nova-term.sh "Nova Setup.desktop" \
+    60-nova-uinput.rules README.txt BUILD-INFO.txt > SHA256SUMS)
 
 tar -C "$out_dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out_dir/$name.tar.gz" "$name"
 cat "$stage/BUILD-INFO.txt"

@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 include!("../build-support/version_rc.rs");
 
 fn main() {
-    // Linux (Phase 0): there is no Linux shim yet, so there is nothing to
-    // compile or link — the protocol core is pure Rust. When the VA-API/NVENC
-    // shim lands it is built here as libnova_shim.so, and every vendor runtime
-    // it touches (libva, libcuda, libnvidia-encode) is dlopen'd, never linked:
-    // CI's `readelf -d` check holds that line. Everything below is Windows.
+    // Linux: the portable half of the shim (the NVENC session core and its
+    // CUDA input) is built into a static archive and linked into nova-server.
+    // Every vendor runtime it touches (libcuda, libnvidia-encode) is dlopen'd,
+    // never linked, and the C++ runtime is linked statically: CI's
+    // `readelf -d` check holds both lines. Everything after this is Windows.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        build_linux_nvenc();
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -72,6 +76,8 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/encode_requests.h");
     println!("cargo:rerun-if-changed=shim/cuda_driver.cpp");
     println!("cargo:rerun-if-changed=shim/cuda_driver.h");
+    println!("cargo:rerun-if-changed=shim/nvenc_cuda.cpp");
+    println!("cargo:rerun-if-changed=shim/nvenc_cuda.h");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.cpp");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
@@ -115,6 +121,72 @@ fn main() {
     }
 }
 
+// ── Linux: the NVENC-on-CUDA half of the shim ──────────────────────────────
+
+/// The shim files that compile on Linux. shim.cpp itself (D3D11, WASAPI,
+/// AMF, VPL) stays Windows-only; nvenc_linux.cpp is the Linux C API over the
+/// same session core the Windows DLL uses.
+const LINUX_NVENC_SRCS: [&str; 7] = [
+    "shim/NvEncoder/NvEncoder.cpp",
+    "shim/NvEncoder/NvEncoderCuda.cpp",
+    "shim/nvenc_session.cpp",
+    "shim/encode_requests.cpp",
+    "shim/cuda_driver.cpp",
+    "shim/nvenc_cuda.cpp",
+    "shim/nvenc_linux.cpp",
+];
+
+fn build_linux_nvenc() {
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .include("shim")
+        .include("shim/include")
+        .include("shim/NvEncoder")
+        // The vendored SDK headers are not ours to warn about.
+        .warnings(false)
+        .flag_if_supported("-fvisibility=hidden")
+        // The C++ runtime is linked statically below, not as libstdc++.so.
+        .cpp_link_stdlib(None);
+    for src in LINUX_NVENC_SRCS {
+        build.file(src);
+    }
+    build.compile("nova_nvenc");
+
+    // Static libstdc++ (GCC runtime library exception), so nova-server's
+    // NEEDED list stays libpipewire, libopus, libgcc_s, libm, libc. `-bundle`
+    // keeps the archive out of the rlib: each final link pulls only the
+    // objects the shim needs.
+    let compiler = build.get_compiler();
+    let out = std::process::Command::new(compiler.path())
+        .arg("-print-file-name=libstdc++.a")
+        .output()
+        .expect("could not ask the C++ compiler where libstdc++.a is");
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let dir = path
+        .parent()
+        .filter(|_| path.is_absolute() && path.exists())
+        .unwrap_or_else(|| panic!("libstdc++.a not found (the compiler answered {path:?}) — install libstdc++-dev for g++"));
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static:-bundle=stdc++");
+
+    for src in LINUX_NVENC_SRCS {
+        println!("cargo:rerun-if-changed={src}");
+    }
+    for header in [
+        "shim/NvEncoder/NvEncoder.h",
+        "shim/NvEncoder/NvEncoderCuda.h",
+        "shim/nvenc_session.h",
+        "shim/encode_requests.h",
+        "shim/cuda_driver.h",
+        "shim/nvenc_cuda.h",
+        "shim/include/nvEncodeAPI.h",
+    ] {
+        println!("cargo:rerun-if-changed={header}");
+    }
+}
+
 // ── C++ shim DLL build ────────────────────────────────────────────────────────
 
 fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &Path) {
@@ -133,6 +205,7 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         "shim/nvenc_session.cpp",
         "shim/encode_requests.cpp",
         "shim/cuda_driver.cpp",
+        "shim/nvenc_cuda.cpp",
         "shim/audio_shim.cpp",
         // Bug-reporter frame capture and local recording. Both are teed off the
         // existing encode path rather than duplicating it — see each file's

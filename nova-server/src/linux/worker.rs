@@ -1,12 +1,13 @@
 //! The Linux Worker: speaks the real Master↔Worker protocol over the real
 //! Unix-socket IPC, and streams either a captured desktop or a test pattern.
 //!
-//! **Hardware mode** (a VA-API GPU and a ScreenCast portal were found at
+//! **Hardware mode** (a GPU encoder and a ScreenCast portal were found at
 //! start-up, see `host.rs`): each session opens a portal screen cast (no
 //! dialog once a restore token is saved), streams its PipeWire node through
 //! [`super::capture`], converts and encodes on the GPU with
-//! [`super::vaapi`], captures the default output's monitor with
-//! [`crate::audio`], and injects input through uinput ([`crate::input`]).
+//! [`super::nvenc`] (NVIDIA, through CUDA) or [`super::vaapi`] (AMD, Intel),
+//! captures the session's audio with [`crate::audio`], and injects input
+//! through uinput ([`crate::input`]).
 //! Until the first captured frame arrives the session streams black, so a
 //! client never times out waiting for a permission dialog.
 //!
@@ -17,9 +18,14 @@
 //! The pacing and repair rules are the Windows Worker's, shared code:
 //! [`crate::StaticRefine`] (duplicates refine a still picture, then drop to a
 //! keep-alive), [`crate::StillKeyframe`] (Echo's still-screen keyframe),
-//! [`crate::qos::QosController`] (congestion cuts and ramps), and the
-//! AMF/QSV repair rule — every repair is an IDR, at most one per 250 ms —
-//! in [`crate::encoder::IdrGate`].
+//! [`crate::qos::QosController`] (congestion cuts and ramps). Repairs follow
+//! the backend: NVENC walks Windows' ladder (RFI, a long-term reference,
+//! then an IDR) inside the shim; VA-API uses the AMF/QSV rule — every repair
+//! is an IDR, at most one per 250 ms — in [`crate::encoder::IdrGate`].
+//!
+//! **Frame indices.** A frame's index is the wire index the Master sends it
+//! under, and NVENC repairs by index, so the NVENC path encodes every frame
+//! with the index it will carry and sends every frame it encodes.
 
 use std::io;
 use std::path::PathBuf;
@@ -32,6 +38,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior};
 
 use super::capture::{Capture, FrameData};
+use super::nvenc;
 use super::portal::ScreenCast;
 use super::test_pattern::TestPattern;
 use super::vaapi::{self, DmabufRef, Gpu, Rect};
@@ -48,6 +55,8 @@ pub type PinEntry = (String, String);
 pub enum Backend {
     TestPattern,
     Vaapi { gpu: Gpu, native: (u32, u32) },
+    /// `codecs`: the ServerCodecModeSupport bits the GPU's NVENC probed.
+    Nvenc { name: String, codecs: u32, native: (u32, u32) },
 }
 
 impl Backend {
@@ -55,6 +64,7 @@ impl Backend {
         match self {
             Backend::TestPattern => "test pattern, H.264".into(),
             Backend::Vaapi { gpu, .. } => format!("screen capture → VA-API on {}", gpu.describe()),
+            Backend::Nvenc { name, .. } => format!("screen capture → NVENC on {name}"),
         }
     }
 }
@@ -158,16 +168,45 @@ enum Source {
     Down,
 }
 
+/// The GPU encoder of a captured-desktop session.
+enum HwEnc {
+    /// VA-API: repairs are IDRs under `gate`; a bitrate change reopens the
+    /// encoder (an IDR), so `policy` decides when.
+    Vaapi { enc: vaapi::Encoder, gate: IdrGate, policy: BitratePolicy },
+    /// NVENC: repairs and forced IDRs live in the shim; bitrate changes apply
+    /// in place.
+    Nvenc(nvenc::Encoder),
+}
+
+impl HwEnc {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            HwEnc::Vaapi { enc, .. } => (enc.width, enc.height),
+            HwEnc::Nvenc(enc) => (enc.width, enc.height),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            HwEnc::Vaapi { .. } => "VA-API",
+            HwEnc::Nvenc(_) => "NVENC",
+        }
+    }
+}
+
+/// `XB24` / `AB24`: R,G,B,x in memory (BGRx is `XR24` / `AR24`).
+fn rgb_byte_order_is_rgbx(drm_fourcc: u32) -> bool {
+    matches!(drm_fourcc, 0x3432_4258 | 0x3432_4241)
+}
+
 /// A captured-desktop session.
 struct HwStream {
-    enc: vaapi::Encoder,
+    enc: HwEnc,
     config: EncoderConfig,
     source: Source,
     last_seq: u64,
     /// The encoder holds a picture (black or captured) to re-encode.
     have_picture: bool,
-    gate: IdrGate,
-    policy: BitratePolicy,
     refine: StaticRefine,
     still: StillKeyframe,
     first_idr_sent: bool,
@@ -230,11 +269,12 @@ impl Stream {
 
 /// Open the portal session and its PipeWire stream (interactive: the share
 /// dialog may be shown on the host when no restore token is saved).
-async fn start_capture() -> Result<(ScreenCast, Capture), String> {
+/// `allow_dmabuf = false` (NVENC) asks for shared memory only.
+async fn start_capture(allow_dmabuf: bool) -> Result<(ScreenCast, Capture), String> {
     let cast = ScreenCast::start(true).await?;
     let remote = cast.open_pipewire_remote().await?;
     let node = cast.node_id;
-    let capture = tokio::task::spawn_blocking(move || Capture::start(remote, node))
+    let capture = tokio::task::spawn_blocking(move || Capture::start(remote, node, allow_dmabuf))
         .await
         .map_err(|e| e.to_string())??;
     Ok((cast, capture))
@@ -270,31 +310,58 @@ fn start_session(
                 counters: Counters::new(),
             })
         }
-        Backend::Vaapi { gpu, .. } => {
+        Backend::Vaapi { .. } | Backend::Nvenc { .. } => {
             let codec = codec_of(cs.codec);
             // 4:2:0 needs even dimensions.
             let (width, height) = (cs.width.max(2) & !1, cs.height.max(2) & !1);
             let kbps = cs.bitrate_kbps.max(500);
-            let enc = vaapi::Encoder::open(gpu, codec, width, height, fps, kbps)
-                .map_err(|e| format!("VA-API could not open {} {width}x{height}@{fps}: {e}", codec.as_str()))?;
+            let cfg = crate::config::NovaConfig::load();
+            let enc = match backend {
+                Backend::Nvenc { .. } => {
+                    // Windows' per-session rules (apply_configure_start): the
+                    // intra-refresh sweep for Echo only, long-term references
+                    // off for Echo unless [echo] long_term_refs.
+                    let tuning = nvenc::Tuning {
+                        preset: cfg.stream.nvenc_preset(),
+                        aq_mode: cfg.stream.nvenc_aq_mode(),
+                        aq_strength: i32::from(cfg.stream.nvenc_aq_strength),
+                    };
+                    let enc = nvenc::Encoder::open(
+                        codec,
+                        width,
+                        height,
+                        fps,
+                        kbps,
+                        cs.echo_session && cfg.echo.intra_refresh,
+                        !cs.echo_session || cfg.echo.long_term_refs,
+                        tuning,
+                    )?;
+                    HwEnc::Nvenc(enc)
+                }
+                Backend::Vaapi { gpu, .. } => {
+                    let enc = vaapi::Encoder::open(gpu, codec, width, height, fps, kbps).map_err(|e| {
+                        format!("VA-API could not open {} {width}x{height}@{fps}: {e}", codec.as_str())
+                    })?;
+                    HwEnc::Vaapi { enc, gate: IdrGate::default(), policy: BitratePolicy::new(Instant::now()) }
+                }
+                Backend::TestPattern => unreachable!(),
+            };
             encoder::reset_requests();
             encoder::set_stream_bitrate_kbps(kbps as i32);
-            let cfg = crate::config::NovaConfig::load();
             STILL_KEYFRAME_SESSION.store(cs.echo_session && cfg.echo.still_keyframe, Ordering::Relaxed);
-            if !cs.host_audio {
-                println!("🎵 Audio: \"stream audio only to the client\" is not supported on Linux yet — the host keeps playing it");
-            }
-            let audio = match crate::audio::AudioCapture::start(cs.audio_packet_duration_ms, audio_tx.clone()) {
+            let audio = match crate::audio::AudioCapture::start(cs.audio_packet_duration_ms, cs.host_audio, audio_tx.clone()) {
                 Ok(a) => Some(a),
                 Err(e) => {
                     println!("⚠️  Audio: no capture this session: {e}");
                     None
                 }
             };
+            let allow_dmabuf = matches!(enc, HwEnc::Vaapi { .. });
             println!(
-                "🎬 Worker: streaming the desktop as {width}x{height}@{fps} {} at {kbps} Kbps (VA-API) to \"{}\" \
+                "🎬 Worker: streaming the desktop as {width}x{height}@{fps} {} at {kbps} Kbps ({}) to \"{}\" \
                  ({kind} session, frames from #{start_index})",
                 codec.as_str(),
+                enc.name(),
                 cs.device_name,
             );
             let now = Instant::now();
@@ -309,11 +376,9 @@ fn start_session(
                         codec,
                         is_hdr: false,
                     },
-                    source: Source::Starting(tokio::spawn(start_capture())),
+                    source: Source::Starting(tokio::spawn(start_capture(allow_dmabuf))),
                     last_seq: 0,
                     have_picture: false,
-                    gate: IdrGate::default(),
-                    policy: BitratePolicy::new(now),
                     refine: StaticRefine::new(),
                     still: StillKeyframe::new(now),
                     first_idr_sent: false,
@@ -336,6 +401,21 @@ fn start_session(
 struct Encoded {
     data: Vec<u8>,
     idr: bool,
+    /// Repaired a loss without a keyframe (NVENC's RFI / long-term reference):
+    /// wire frame type 5, as on Windows.
+    recovery: bool,
+}
+
+impl Encoded {
+    fn frame_type(&self) -> u8 {
+        if self.idr {
+            2
+        } else if self.recovery {
+            5
+        } else {
+            1
+        }
+    }
 }
 
 impl HwStream {
@@ -377,15 +457,25 @@ impl HwStream {
             return false;
         }
         self.last_seq = frame.seq;
-        let dst = Rect::fit((frame.width, frame.height), (self.enc.width, self.enc.height));
-        let result = match &frame.data {
-            FrameData::Dmabuf { modifier, planes } => self.enc.upload_dmabuf(
+        let dst = Rect::fit((frame.width, frame.height), self.enc.size());
+        let result = match (&mut self.enc, &frame.data) {
+            (HwEnc::Vaapi { enc, .. }, FrameData::Dmabuf { modifier, planes }) => enc.upload_dmabuf(
                 &DmabufRef { drm_fourcc: frame.fourcc, width: frame.width, height: frame.height, modifier: *modifier, planes },
                 dst,
             ),
-            FrameData::Shm { bytes, stride } => {
-                self.enc.upload_shm(bytes, *stride, frame.fourcc, frame.width, frame.height, dst)
+            (HwEnc::Vaapi { enc, .. }, FrameData::Shm { bytes, stride }) => {
+                enc.upload_shm(bytes, *stride, frame.fourcc, frame.width, frame.height, dst)
             }
+            (HwEnc::Nvenc(enc), FrameData::Shm { bytes, stride }) => enc.upload_rgb(
+                bytes,
+                *stride,
+                frame.width,
+                frame.height,
+                rgb_byte_order_is_rgbx(frame.fourcc),
+                (dst.x, dst.y, dst.width, dst.height),
+            ),
+            // Capture is opened shared-memory only for NVENC.
+            (HwEnc::Nvenc(_), FrameData::Dmabuf { .. }) => Err("a DMA-BUF frame reached the NVENC path".into()),
         };
         match result {
             Ok(()) => {
@@ -406,21 +496,28 @@ impl HwStream {
     fn upload_black(&mut self) {
         const W: u32 = 16;
         let black = vec![0u8; (W * W * 4) as usize];
-        let full = Rect { x: 0, y: 0, width: self.enc.width, height: self.enc.height };
-        // 'XR24'
-        match self.enc.upload_shm(&black, W * 4, 0x3432_5258, W, W, full) {
+        let (width, height) = self.enc.size();
+        let result = match &mut self.enc {
+            // 'XR24'
+            HwEnc::Vaapi { enc, .. } => {
+                enc.upload_shm(&black, W * 4, 0x3432_5258, W, W, Rect { x: 0, y: 0, width, height })
+            }
+            HwEnc::Nvenc(enc) => enc.upload_rgb(&black, W * 4, W, W, false, (0, 0, width, height)),
+        };
+        match result {
             Ok(()) => self.have_picture = true,
             Err(e) => {
                 self.encode_errors += 1;
                 if self.encode_errors == 1 {
-                    println!("❌ Worker: VA-API refused even a black frame: {e}");
+                    println!("❌ Worker: {} refused even a black frame: {e}", self.enc.name());
                 }
             }
         }
     }
 
-    /// The frame for this tick, if one is due.
-    fn tick(&mut self, now: Instant, qos: &mut QosController) -> Option<Encoded> {
+    /// The frame for this tick, if one is due. `frame_index` is the wire
+    /// index the frame will carry if one is returned.
+    fn tick(&mut self, now: Instant, qos: &mut QosController, frame_index: u32) -> Option<Encoded> {
         qos.tick(self.config.bitrate_kbps.max(0) as u32, self.config.fps.max(1) as u32);
 
         let fresh = self.upload_fresh();
@@ -450,55 +547,125 @@ impl HwStream {
             return None;
         }
 
-        if let Some(kbps) = encoder::take_pending_bitrate() {
-            self.policy.request(kbps);
+        let encoded = match &mut self.enc {
+            HwEnc::Vaapi { enc, gate, policy } => {
+                Self::encode_vaapi(enc, gate, policy, self.first_idr_sent, &mut self.encode_errors, now)?
+            }
+            HwEnc::Nvenc(enc) => {
+                Self::encode_nvenc(enc, &mut self.config, self.first_idr_sent, &mut self.encode_errors, frame_index)?
+            }
+        };
+        let budget = frame_budget_bytes(&self.config);
+        if encoded.idr {
+            self.still.idr_sent(now);
+            self.refine.restart();
+        } else if duplicate {
+            if let Some(line) = self.refine.duplicate_encoded(encoded.data.len(), budget, now) {
+                println!("{line}");
+            }
+        } else {
+            self.still.real_frame_encoded(encoded.data.len(), budget);
         }
-        let forced = encoder::take_force_idr() || !self.first_idr_sent;
-        let decision = self.gate.decide(forced, encoder::repair_pending(), now);
+        if !self.first_idr_sent && !encoded.idr {
+            // The client cannot start on a P-frame; ask again. NVENC still
+            // sends it (its index is spent; the Master drops it and asks too).
+            encoder::request_idr_global();
+            if matches!(self.enc, HwEnc::Vaapi { .. }) {
+                return None;
+            }
+        }
+        self.first_idr_sent |= encoded.idr;
+        Some(encoded)
+    }
+
+    /// VA-API: the IDR decision (forced, or a repair under the 250 ms gate)
+    /// and the bitrate policy are made here.
+    fn encode_vaapi(
+        enc: &mut vaapi::Encoder,
+        gate: &mut IdrGate,
+        policy: &mut BitratePolicy,
+        first_idr_sent: bool,
+        encode_errors: &mut u32,
+        now: Instant,
+    ) -> Option<Encoded> {
+        if let Some(kbps) = encoder::take_pending_bitrate() {
+            policy.request(kbps);
+        }
+        let forced = encoder::take_force_idr() || !first_idr_sent;
+        let decision = gate.decide(forced, encoder::repair_pending(), now);
         let mut want_idr = matches!(decision, IdrDecision::Yes { .. });
-        if let Some(kbps) = self.policy.take_due(self.enc.bitrate_kbps, want_idr, now) {
-            match self.enc.set_bitrate(kbps) {
+        if let Some(kbps) = policy.take_due(enc.bitrate_kbps, want_idr, now) {
+            match enc.set_bitrate(kbps) {
                 Ok(()) => want_idr = true, // a reopened encoder starts with an IDR
                 Err(e) => println!("⚠️  Worker: VA-API bitrate change to {kbps} Kbps failed: {e}"),
             }
         }
-
-        let (data, idr) = match self.enc.encode(want_idr) {
+        let (data, idr) = match enc.encode(want_idr) {
             Ok(Some(p)) => p,
             Ok(None) => return None,
             Err(e) => {
-                self.encode_errors += 1;
-                if self.encode_errors == 1 || self.encode_errors % 300 == 0 {
-                    println!("⚠️  Worker: VA-API encode failed ({e}) — {} so far", self.encode_errors);
+                *encode_errors += 1;
+                if *encode_errors == 1 || *encode_errors % 300 == 0 {
+                    println!("⚠️  Worker: VA-API encode failed ({e}) — {} so far", encode_errors);
                 }
                 return None;
             }
         };
-        let budget = frame_budget_bytes(&self.config);
         if idr {
-            self.gate.idr_sent(now);
+            gate.idr_sent(now);
             encoder::clear_repair();
-            self.still.idr_sent(now);
-            self.refine.restart();
             if let IdrDecision::Yes { deferred } = decision {
                 if deferred > 0 {
                     println!("🔑 VA-API: deferred repair keyframe sent after {deferred} frame(s)");
                 }
             }
-        } else if duplicate {
-            if let Some(line) = self.refine.duplicate_encoded(data.len(), budget, now) {
-                println!("{line}");
+        }
+        Some(Encoded { data, idr, recovery: false })
+    }
+
+    /// NVENC: forced IDRs and repairs were queued in the shim, which decides
+    /// on this encode; a bitrate change applies in place, with no keyframe.
+    fn encode_nvenc(
+        enc: &mut nvenc::Encoder,
+        config: &mut EncoderConfig,
+        first_idr_sent: bool,
+        encode_errors: &mut u32,
+        frame_index: u32,
+    ) -> Option<Encoded> {
+        if let Some(kbps) = encoder::take_pending_bitrate() {
+            if kbps != enc.bitrate_kbps {
+                match enc.set_bitrate(kbps) {
+                    Ok(()) => {
+                        config.bitrate_kbps = kbps as i32;
+                        encoder::set_stream_bitrate_kbps(kbps as i32);
+                    }
+                    Err(e) => println!("⚠️  Worker: NVENC bitrate change to {kbps} Kbps failed: {e}"),
+                }
             }
-        } else {
-            self.still.real_frame_encoded(data.len(), budget);
         }
-        if !self.first_idr_sent && !idr {
-            // The client cannot start on a P-frame; ask again.
-            encoder::request_idr_global();
-            return None;
+        if !first_idr_sent {
+            nvenc::request_idr();
         }
-        self.first_idr_sent = true;
-        Some(Encoded { data, idr })
+        let out = match enc.encode(frame_index) {
+            Ok(Some(out)) => out,
+            Ok(None) => return None,
+            Err(e) => {
+                *encode_errors += 1;
+                if *encode_errors == 1 || *encode_errors % 300 == 0 {
+                    println!("⚠️  Worker: NVENC encode failed ({e}) — {} so far", encode_errors);
+                }
+                // This index is never sent, and the encoder may have kept the
+                // picture as a reference: restart the chain on a keyframe.
+                nvenc::request_idr();
+                return None;
+            }
+        };
+        // A repair that could not be done without a keyframe is the
+        // congestion signal, as in Windows' Encoder::encode_frame.
+        if nvenc::take_repair_idr_fallbacks() > 0 {
+            encoder::signal_congestion_reduction();
+        }
+        Some(Encoded { data: out.data, idr: out.idr, recovery: out.recovery })
     }
 
     /// Once a second: what the link carried, for the QoS probe.
@@ -536,6 +703,12 @@ async fn serve(
             native_width: native.0,
             native_height: native.1,
             av1_encode: gpu.encodes(Codec::Av1),
+        },
+        Backend::Nvenc { codecs, native, .. } => ControlMsg::WorkerCapabilities {
+            vdd_capable: false,
+            native_width: native.0,
+            native_height: native.1,
+            av1_encode: codecs & encoder::SCM_AV1_MAIN8 != 0,
         },
     };
     ipc::send_control(&mut wr, &caps).await?;
@@ -632,8 +805,10 @@ async fn serve(
                         println!("       nova-server pin <PIN> [device name]");
                     }
                     ControlMsg::InjectInput(bytes) => crate::input::handle_input_packet(&bytes),
+                    // Echo's decoded-up-to watermark: NVENC's long-term
+                    // reference repairs use it (VA-API has none; ignored there).
+                    ControlMsg::LtrAck { frame_index } => encoder::notify_ltr_acked(u64::from(frame_index)),
                     ControlMsg::Stop => break Ok(()),
-                    // LTR acks steer long-term references; VA-API has none.
                     _ => {}
                 }
             }
@@ -651,13 +826,14 @@ async fn serve(
                 let encoded = match &mut s.session {
                     Session::Pattern(p) => {
                         let f = p.pattern.next_frame();
-                        Some(Encoded { data: f.data, idr: f.idr })
+                        Some(Encoded { data: f.data, idr: f.idr, recovery: false })
                     }
                     Session::Hw(hw) => {
                         hw.poll_source().await;
-                        // VA-API calls block for milliseconds: tell the runtime,
+                        // GPU calls block for milliseconds: tell the runtime,
                         // so the Master's tasks move to other threads meanwhile.
-                        let out = tokio::task::block_in_place(|| hw.tick(Instant::now(), &mut qos));
+                        let index = s.next_index;
+                        let out = tokio::task::block_in_place(|| hw.tick(Instant::now(), &mut qos, index));
                         hw.second(&mut s.counters, &mut qos);
                         out
                     }
@@ -666,9 +842,10 @@ async fn serve(
                 s.counters.count(frame.data.len(), frame.idr);
                 let frame_index = s.next_index;
                 s.next_index = s.next_index.wrapping_add(1).max(1);
+                let frame_type = frame.frame_type();
                 ipc::send_media(&mut media, &MediaMsg::VideoFrame {
                     frame_index,
-                    frame_type: if frame.idr { 2 } else { 1 },
+                    frame_type,
                     data: frame.data,
                 })
                 .await?;

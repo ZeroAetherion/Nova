@@ -75,6 +75,10 @@ async fn serve() -> i32 {
     };
     println!("🔌 IPC: {}", dir.display());
 
+    // Under the single-host lock: a host that died mid-stream may have left
+    // its ghost sink named as the default output.
+    let _ = tokio::task::spawn_blocking(crate::audio::heal_default_output).await;
+
     // Before the Master: the backend decides which codecs it offers.
     let backend = Arc::new(choose_backend().await);
     let handles = crate::start_master_network().await;
@@ -91,9 +95,96 @@ async fn serve() -> i32 {
     0
 }
 
-/// Hardware mode needs a VA-API GPU that encodes H.264 and a ScreenCast
-/// portal; anything less streams the test pattern, so a host always comes up.
-/// `NOVA_CAPTURE=test-pattern` forces the pattern.
+/// Which GPU encoder `[stream] encoder` lets the host use. Windows' names are
+/// accepted: "amf" and "qsv" mean VA-API here (AMD and Intel both go through
+/// it), so one nova.toml works on both systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncoderPreference {
+    Auto,
+    Nvenc,
+    Vaapi,
+}
+
+fn encoder_preference() -> EncoderPreference {
+    let configured = crate::config::NovaConfig::load().stream.encoder.to_ascii_lowercase();
+    match configured.trim() {
+        "nvenc" | "nvidia" => EncoderPreference::Nvenc,
+        "vaapi" | "va-api" | "amf" | "amd" | "qsv" | "intel" => EncoderPreference::Vaapi,
+        "auto" | "" => EncoderPreference::Auto,
+        other => {
+            println!("⚠️  [stream] encoder = \"{other}\" is not known here — using \"auto\"");
+            EncoderPreference::Auto
+        }
+    }
+}
+
+/// The encoder half of a hardware backend, before the portal is checked.
+enum GpuEncoder {
+    Nvenc { name: String, codecs: u32 },
+    Vaapi(super::vaapi::Gpu),
+}
+
+/// NVENC's codec bits, by probing a throwaway session per codec. None when
+/// NVENC cannot run here or cannot even encode H.264.
+fn nvenc_encoder() -> Result<(String, u32), String> {
+    use crate::encoder::Codec;
+    if !super::nvenc::available() {
+        return Err("no NVIDIA driver with CUDA and NVENC".into());
+    }
+    let name = super::nvenc::device_name();
+    let mut codecs = 0;
+    for (codec, bit) in [(Codec::H264, 0x0001), (Codec::Hevc, 0x0100), (Codec::Av1, crate::encoder::SCM_AV1_MAIN8)] {
+        if super::nvenc::probe(codec) {
+            codecs |= bit;
+        }
+    }
+    if codecs & 0x0001 == 0 {
+        return Err(format!("{name}: NVENC would not open an H.264 session"));
+    }
+    Ok((name, codecs))
+}
+
+/// The GPU encoder to use, by `[stream] encoder`: NVENC first under "auto"
+/// (an NVIDIA card is the faster encoder and repairs losses without a
+/// keyframe), then VA-API. A preference that cannot be met falls back to the
+/// other, as Windows' does, and says why.
+async fn choose_gpu_encoder() -> Result<GpuEncoder, String> {
+    let pref = encoder_preference();
+    let mut why_not = vec![];
+    if pref != EncoderPreference::Vaapi {
+        match tokio::task::spawn_blocking(nvenc_encoder).await {
+            Ok(Ok((name, codecs))) => return Ok(GpuEncoder::Nvenc { name, codecs }),
+            Ok(Err(e)) => why_not.push(format!("NVENC: {e}")),
+            Err(e) => why_not.push(format!("NVENC: the probe failed ({e})")),
+        }
+        if pref == EncoderPreference::Nvenc {
+            println!("⚠️  [stream] encoder = \"nvenc\", but {} — trying VA-API", why_not[0]);
+        }
+    }
+    match tokio::task::spawn_blocking(super::vaapi::best_gpu).await {
+        Ok(Ok(gpu)) => {
+            if pref == EncoderPreference::Auto && !why_not.is_empty() {
+                println!("ℹ️  {} — using VA-API", why_not[0]);
+            }
+            return Ok(GpuEncoder::Vaapi(gpu));
+        }
+        Ok(Err(e)) => why_not.push(format!("VA-API: {e}")),
+        Err(e) => why_not.push(format!("VA-API: the probe failed ({e})")),
+    }
+    if pref == EncoderPreference::Vaapi {
+        // An explicit VA-API preference still uses an NVIDIA card rather
+        // than nothing.
+        if let Ok(Ok((name, codecs))) = tokio::task::spawn_blocking(nvenc_encoder).await {
+            println!("⚠️  [stream] encoder = VA-API, but {} — using NVENC", why_not.last().unwrap());
+            return Ok(GpuEncoder::Nvenc { name, codecs });
+        }
+    }
+    Err(why_not.join("; "))
+}
+
+/// Hardware mode needs a GPU encoder (NVENC or VA-API) that encodes H.264 and
+/// a ScreenCast portal; anything less streams the test pattern, so a host
+/// always comes up. `NOVA_CAPTURE=test-pattern` forces the pattern.
 async fn choose_backend() -> Backend {
     let pattern = |why: String| {
         println!("🧪 Video: streaming the test pattern — {why}");
@@ -103,10 +194,9 @@ async fn choose_backend() -> Backend {
     if std::env::var("NOVA_CAPTURE").is_ok_and(|v| v == "test-pattern") {
         return pattern("NOVA_CAPTURE=test-pattern".into());
     }
-    let gpu = match tokio::task::spawn_blocking(super::vaapi::best_gpu).await {
-        Ok(Ok(gpu)) => gpu,
-        Ok(Err(e)) => return pattern(format!("no VA-API encoder ({e})")),
-        Err(e) => return pattern(format!("the VA-API probe failed ({e})")),
+    let gpu = match choose_gpu_encoder().await {
+        Ok(gpu) => gpu,
+        Err(e) => return pattern(format!("no GPU encoder ({e})")),
     };
     let portal = match super::portal::probe().await {
         Ok(p) => p,
@@ -134,16 +224,24 @@ async fn choose_backend() -> Backend {
     let native = native
         .map(|(w, h)| (w.max(2) as u32, h.max(2) as u32))
         .unwrap_or((1920, 1080));
-    let bits = gpu.codec_mode_bits();
+    let (bits, describe) = match &gpu {
+        GpuEncoder::Nvenc { name, codecs } => (*codecs, format!("NVENC on {name}")),
+        GpuEncoder::Vaapi(g) => (g.codec_mode_bits(), format!("VA-API on {}", g.describe())),
+    };
     crate::encoder::set_codec_mode_ceiling(bits);
-    crate::encoder::set_av1_encode_supported(gpu.encodes(crate::encoder::Codec::Av1));
+    crate::encoder::set_av1_encode_supported(bits & crate::encoder::SCM_AV1_MAIN8 != 0);
+    // Before the Master starts: it decides whether the SDP offers RFI.
+    crate::encoder::set_nvenc_backend(matches!(gpu, GpuEncoder::Nvenc { .. }));
     println!(
-        "🎥 Video: screen capture (ScreenCast portal v{}) → VA-API on {} — offering {:#06x}",
+        "🎥 Video: screen capture (ScreenCast portal v{}) → {describe} — offering {:#06x}{}",
         portal.version,
-        gpu.describe(),
         crate::encoder::codec_mode_ceiling(),
+        if crate::encoder::rfi_enabled() { ", losses repaired by reference invalidation" } else { "" },
     );
-    Backend::Vaapi { gpu, native }
+    match gpu {
+        GpuEncoder::Nvenc { name, codecs } => Backend::Nvenc { name, codecs, native },
+        GpuEncoder::Vaapi(gpu) => Backend::Vaapi { gpu, native },
+    }
 }
 
 async fn wait_for_signal() -> &'static str {
@@ -278,19 +376,30 @@ pub fn send_pin(pin: &str, device: &str) -> i32 {
 /// `nova-server probe`: what `choose_backend` would find, without starting a
 /// host or asking for screen-share permission. Exit 0 = hardware mode is
 /// available, 1 = the host would stream the test pattern, 2 = the VA-API
-/// library itself is missing or broken.
+/// library is missing or broken and there is no NVENC to use instead.
 pub fn probe() -> i32 {
-    let lib = match super::vaapi::library() {
-        Ok(lib) => lib,
+    // NVENC first: it needs no library of Nova's own, only NVIDIA's driver.
+    let nvenc = nvenc_encoder();
+    match &nvenc {
+        Ok((name, codecs)) => println!("✅ NVENC: {name} → ServerCodecModeSupport {codecs:#06x}"),
+        Err(e) => println!("➖ NVENC: {e} (fine on an AMD or Intel GPU)"),
+    }
+    let lib = super::vaapi::library();
+    match &lib {
+        Ok(lib) => println!("✅ VA-API library: {} (ABI ok)", lib.path.display()),
+        Err(e) if nvenc.is_ok() => println!("➖ VA-API library: {e} (not needed: NVENC encodes)"),
         Err(e) => {
             println!("❌ VA-API library: {e}");
             return 2;
         }
+    }
+    let gpu = match &lib {
+        Ok(_) => super::vaapi::best_gpu(),
+        Err(e) => Err(e.to_string()),
     };
-    println!("✅ VA-API library: {} (ABI ok)", lib.path.display());
-    let gpu = super::vaapi::best_gpu();
     match &gpu {
         Ok(g) => println!("✅ Encoder GPU: {} → ServerCodecModeSupport {:#06x}", g.describe(), g.codec_mode_bits()),
+        Err(_) if nvenc.is_ok() => {}
         Err(e) => println!("❌ Encoder GPU: {e}"),
     }
     let portal = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -309,7 +418,7 @@ pub fn probe() -> i32 {
         Ok(_) => println!("✅ Input: /dev/uinput is writable"),
         Err(e) => println!("❌ Input: /dev/uinput: {e} (install packaging/linux/60-nova-uinput.rules)"),
     }
-    if gpu.is_ok() && portal.is_ok() { 0 } else { 1 }
+    if (gpu.is_ok() || nvenc.is_ok()) && portal.is_ok() { 0 } else { 1 }
 }
 
 /// `nova-server browse [SECONDS]`: list the Nova hosts advertised on this

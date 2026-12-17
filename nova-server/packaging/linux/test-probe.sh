@@ -7,7 +7,7 @@
 # work and what is missing. It changes nothing on the system and needs no root.
 #
 # Exit codes (the same as `nova-server probe`):
-#   0  hardware streaming is available (VA-API encoder GPU + screen-capture portal)
+#   0  hardware streaming is available (an NVENC or VA-API encoder + the screen-capture portal)
 #   1  Nova would run, but stream its built-in test pattern (see the FAIL lines)
 #   2  Nova cannot run here yet (a missing library, or libnova_vaapi.so failed to load)
 #
@@ -93,8 +93,8 @@ else
         if [ -r "$n" ] && [ -w "$n" ]; then acc="accessible"; else acc="NOT accessible to $(id -un)"; fi
         case "$drv" in
             amdgpu|i915|xe) info "$n: $drv ($acc) — VA-API encode via Mesa / intel-media-driver";;
-            nvidia) info "$n: nvidia ($acc) — Nova's NVENC-on-Linux is not wired in yet; VA-API cannot encode here";;
-            nouveau) info "$n: nouveau ($acc) — no hardware encode on nouveau";;
+            nvidia) info "$n: nvidia ($acc) — Nova encodes here with NVENC (see the probe's NVENC line)";;
+            nouveau) info "$n: nouveau ($acc) — no hardware encode on nouveau; NVENC needs NVIDIA's own driver";;
             *) info "$n: ${drv:-unknown driver} ($acc)";;
         esac
     done
@@ -127,7 +127,8 @@ else
         *"❌ Input"*)
             info "uinput (remote mouse/keyboard) — once, as root:"
             info "  sudo cp '$HERE/60-nova-uinput.rules' /etc/udev/rules.d/ && sudo udevadm control --reload && sudo modprobe uinput && sudo udevadm trigger"
-            info "  then log out and back in (or reboot) and run this check again";;
+            info "  then log out and back in (or reboot) and run this check again"
+            info "  (or run nova-setup.sh, which does all of this for you)";;
     esac
 fi
 

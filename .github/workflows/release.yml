@@ -229,6 +229,8 @@ jobs:
       # The Linux twin of the nova_shim.dll delay-load check: a load-time
       # dependency on libnvidia-encode, libcuda or libva would stop Nova from
       # starting on any PC without that vendor's driver. They are dlopen'd.
+      # libstdc++ is linked statically (the NVENC core is C++, build.rs), so
+      # the binary does not tie itself to the system's C++ runtime either.
       - name: Check nova-server links no vendor runtime
         run: |
           set -euo pipefail
@@ -238,6 +240,11 @@ jobs:
           bad=$(echo "$needed" | grep -E '^(libnvidia-encode|libcuda|libva)([.-]|$)' || true)
           if [ -n "$bad" ]; then
             echo "::error::nova-server links vendor runtime(s) at load time: $bad"
+            exit 1
+          fi
+          cxx=$(echo "$needed" | grep -E '^libstdc\+\+' || true)
+          if [ -n "$cxx" ]; then
+            echo "::error::nova-server needs the system C++ runtime ($cxx): libstdc++ must be linked statically"
             exit 1
           fi
           "$bin" --version
@@ -303,6 +310,33 @@ jobs:
           fi
           sudo chmod 0666 /dev/uinput
           cargo test --locked -p nova-server --lib uinput -- --ignored --nocapture
+
+      # The ghost sink against a real PipeWire + WirePlumber, started for this
+      # step on a private runtime dir: a session with host_audio = false makes
+      # the ghost the default output (and WirePlumber routes playback to it),
+      # its monitor is captured into Opus, the user's output comes back at the
+      # end, and a crash leftover is healed at the next start.
+      - name: PipeWire ghost sink (live daemon)
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y --no-install-recommends pipewire wireplumber dbus-daemon
+          export XDG_RUNTIME_DIR=$(mktemp -d) NOVA_DATA_DIR=$(mktemp -d) XDG_STATE_HOME=$(mktemp -d)
+          chmod 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            pipewire > "$XDG_RUNTIME_DIR/pw.log" 2>&1 &
+            for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
+            wireplumber > "$XDG_RUNTIME_DIR/wp.log" 2>&1 &
+            for i in $(seq 50); do pw-metadata -n default 2>/dev/null | grep -q . && break; sleep 0.1; done
+            rc=0
+            cargo test --locked -p nova-server --lib ghost_sink_live -- --ignored --nocapture || rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "--- pipewire"; tail -n 30 "$XDG_RUNTIME_DIR/pw.log"
+              echo "--- wireplumber"; tail -n 30 "$XDG_RUNTIME_DIR/wp.log"
+            fi
+            kill %1 %2 2>/dev/null || true
+            exit $rc
+          '
 
       # The Linux host as a user runs it: the real Master and its Worker over
       # the Unix-socket IPC, the Worker on the test pattern (no GPU). mDNS,

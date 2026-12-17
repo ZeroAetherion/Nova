@@ -306,6 +306,14 @@ pub fn recorder_dropped_frames() -> u64 {
 /// rather than degrading it (the frame-index bijection must hold exactly).
 pub const RFI_ENABLED: bool = true;
 
+/// Whether this host repairs losses by reference-frame invalidation. Windows
+/// always does (NVENC; AMF/QSV fall back to an IDR inside the shim). The
+/// Linux twin answers per backend — NVENC yes, VA-API no — which is why the
+/// protocol code asks this function rather than reading the constant.
+pub fn rfi_enabled() -> bool {
+    RFI_ENABLED
+}
+
 /// Repair a client-reported lost range. Returns at once: the shim walks the
 /// repair ladder -- RFI, then LTR, then an IDR -- on the encode thread, right
 /// before the next frame, where the newest encoded frame is known exactly.

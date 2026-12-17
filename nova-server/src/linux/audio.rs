@@ -9,11 +9,24 @@
 //!
 //! Following the default output is PipeWire's job: an autoconnected sink
 //! capture moves with the default sink, so no routing watchdog is needed.
-//! Not yet: `host_audio = false` (silencing the host's own speakers while it
-//! streams), which needs a null sink made default for the session.
+//!
+//! **The ghost sink** (`host_audio = false`, "stream audio only to the
+//! client", the default): Linux's twin of Windows' ghost sink. For the
+//! session, Nova creates a null sink ("Nova — streaming to a client") on its
+//! own PipeWire connection, makes it the default output through the session
+//! manager's `default` metadata, and captures that sink's monitor, so the
+//! host's speakers fall silent and every app that follows the default plays
+//! into the stream. At the end the previous default is written back; the
+//! sink itself dies with the connection (`object.linger = false`), so even a
+//! crash cannot leave it behind. The previous default is also saved to disk,
+//! and [`heal_default_output`] puts it back at the next host start if Nova
+//! died mid-stream. With no session manager to ask (no `default` metadata),
+//! the host keeps playing and the default output's monitor is captured.
 
 pub use crate::audio_tx::AudioTxState;
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -27,6 +40,15 @@ use tokio::sync::mpsc::UnboundedSender;
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 
+/// The ghost sink's node name.
+const GHOST_SINK: &str = "nova_ghost_sink";
+/// Where the session manager keeps the user's chosen output (WirePlumber's
+/// `default` metadata; pavucontrol and GNOME Settings write the same key).
+const DEFAULT_SINK_KEY: &str = "default.configured.audio.sink";
+/// The output that was the default before the stream, while a ghost sink is
+/// in place: `heal_default_output` restores it after a crash.
+const SAVED_DEFAULT_FILE: &str = "audio_default_before_stream";
+
 /// Opus packets for the Worker loop.
 pub type PacketSender = UnboundedSender<Vec<u8>>;
 
@@ -37,21 +59,24 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
-    pub fn start(packet_duration_ms: u32, out: PacketSender) -> Result<Self, String> {
+    /// `host_audio = false` streams through a ghost sink (the host goes quiet);
+    /// `true` captures the default output's monitor and the host keeps playing.
+    pub fn start(packet_duration_ms: u32, host_audio: bool, out: PacketSender) -> Result<Self, String> {
         let packet_ms = packet_duration_ms.clamp(5, 60);
         let (quit, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let thread = std::thread::Builder::new()
             .name("nova-pw-audio".into())
             .spawn(move || {
-                if let Err(e) = run(packet_ms, out, quit_rx, &ready_tx) {
+                if let Err(e) = run(packet_ms, host_audio, out, quit_rx, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
                 }
             })
             .map_err(|e| e.to_string())?;
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        // A ghost sink costs up to three 2 s roundtrips before capture is ready.
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {
-                println!("🎵 Audio: capturing the default output's monitor — Opus 48kHz stereo 128kbps, {packet_ms}ms packets");
+                println!("🎵 Audio: Opus 48kHz stereo 128kbps, {packet_ms}ms packets");
                 Ok(AudioCapture { quit, thread: Some(thread) })
             }
             Ok(Err(e)) => Err(e),
@@ -101,8 +126,190 @@ impl State {
     }
 }
 
+/// Run the loop until the server has answered everything asked so far (or
+/// two seconds pass). True = answered.
+fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> bool {
+    let Ok(pending) = core.sync(0) else { return false };
+    let done = Rc::new(Cell::new(false));
+    let _listener = core
+        .add_listener_local()
+        .done({
+            let done = done.clone();
+            let ml = mainloop.downgrade();
+            move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    done.set(true);
+                    if let Some(l) = ml.upgrade() {
+                        l.quit();
+                    }
+                }
+            }
+        })
+        .register();
+    let ml = mainloop.downgrade();
+    let timer = mainloop.loop_().add_timer(move |_| {
+        if let Some(l) = ml.upgrade() {
+            l.quit();
+        }
+    });
+    let _ = timer.update_timer(Some(Duration::from_secs(2)), None);
+    mainloop.run();
+    done.get()
+}
+
+/// The session manager's `default` metadata: where the default output is
+/// chosen.
+struct DefaultOutput {
+    _registry: pw::registry::RegistryRc,
+    metadata: pw::metadata::Metadata,
+    _listener: pw::metadata::MetadataListener,
+    /// The value of [`DEFAULT_SINK_KEY`] (JSON, `{"name":"…"}`), if set.
+    configured: Rc<RefCell<Option<String>>>,
+    /// The output the session manager actually routes to
+    /// (`default.audio.sink`), which follows `configured` when it exists.
+    #[cfg_attr(not(test), allow(dead_code))]
+    effective: Rc<RefCell<Option<String>>>,
+}
+
+impl DefaultOutput {
+    fn find(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Option<DefaultOutput> {
+        let registry = core.get_registry_rc().ok()?;
+        let found: Rc<RefCell<Option<pw::registry::GlobalObject<pw::properties::PropertiesBox>>>> = Rc::default();
+        let _globals = registry
+            .add_listener_local()
+            .global({
+                let found = found.clone();
+                move |g| {
+                    let named_default = g.props.and_then(|p| p.get("metadata.name")) == Some("default");
+                    if g.type_ == pw::types::ObjectType::Metadata && named_default {
+                        *found.borrow_mut() = Some(g.to_owned());
+                    }
+                }
+            })
+            .register();
+        roundtrip(mainloop, core);
+        let global = found.borrow_mut().take()?;
+        let metadata: pw::metadata::Metadata = registry.bind(&global).ok()?;
+        let configured: Rc<RefCell<Option<String>>> = Rc::default();
+        let effective: Rc<RefCell<Option<String>>> = Rc::default();
+        let listener = metadata
+            .add_listener_local()
+            .property({
+                let configured = configured.clone();
+                let effective = effective.clone();
+                move |subject, key, _type, value| {
+                    if subject == 0 && key == Some(DEFAULT_SINK_KEY) {
+                        *configured.borrow_mut() = value.map(str::to_owned);
+                    }
+                    if subject == 0 && key == Some("default.audio.sink") {
+                        *effective.borrow_mut() = value.map(str::to_owned);
+                    }
+                    0
+                }
+            })
+            .register();
+        roundtrip(mainloop, core);
+        Some(DefaultOutput { _registry: registry, metadata, _listener: listener, configured, effective })
+    }
+
+    fn configured(&self) -> Option<String> {
+        self.configured.borrow().clone()
+    }
+
+    /// Set (or, with `None`, clear) the configured default output.
+    fn set(&self, mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc, value: Option<&str>) {
+        self.metadata.set_property(0, DEFAULT_SINK_KEY, value.map(|_| "Spa:String:JSON"), value);
+        roundtrip(mainloop, core);
+    }
+}
+
+fn is_ghost(configured: &str) -> bool {
+    configured.contains(GHOST_SINK)
+}
+
+fn saved_default_path() -> std::path::PathBuf {
+    crate::config::data_dir().join(SAVED_DEFAULT_FILE)
+}
+
+/// "-" in the file = there was no configured default (the session manager
+/// chose one itself).
+fn save_previous_default(previous: Option<&str>) {
+    let _ = std::fs::write(saved_default_path(), previous.unwrap_or("-"));
+}
+
+fn take_saved_default() -> Option<Option<String>> {
+    let path = saved_default_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let text = text.trim();
+    Some(if text == "-" || text.is_empty() { None } else { Some(text.to_owned()) })
+}
+
+/// At host start: if Nova died while its ghost sink was the default output,
+/// put the user's output back (the sink itself vanished with Nova's
+/// connection, but the session manager still names it as the choice).
+pub fn heal_default_output() {
+    let Some(saved) = take_saved_default() else { return };
+    pw::init();
+    let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else { return };
+    let Ok(context) = pw::context::ContextRc::new(&mainloop, None) else { return };
+    let Ok(core) = context.connect_rc(None) else { return };
+    let Some(default) = DefaultOutput::find(&mainloop, &core) else { return };
+    if default.configured().as_deref().is_some_and(is_ghost) {
+        default.set(&mainloop, &core, saved.as_deref());
+        println!(
+            "🔊 Audio: the last stream ended without restoring the default output — restored {}",
+            saved.as_deref().unwrap_or("the session manager's own choice"),
+        );
+    }
+}
+
+/// The ghost sink for one session; the previous default is restored by
+/// [`Ghost::restore`].
+struct Ghost {
+    _node: pw::node::Node,
+    default: DefaultOutput,
+    previous: Option<String>,
+}
+
+impl Ghost {
+    fn install(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<Ghost, String> {
+        let default = DefaultOutput::find(mainloop, core)
+            .ok_or("no session manager answers for the default output (is WirePlumber running?)")?;
+        let node: pw::node::Node = core
+            .create_object(
+                "adapter",
+                &pw::properties::properties! {
+                    *pw::keys::FACTORY_NAME => "support.null-audio-sink",
+                    *pw::keys::NODE_NAME => GHOST_SINK,
+                    *pw::keys::NODE_DESCRIPTION => "Nova — streaming to a client",
+                    *pw::keys::MEDIA_CLASS => "Audio/Sink",
+                    "audio.position" => "FL,FR",
+                    *pw::keys::OBJECT_LINGER => "false",
+                },
+            )
+            .map_err(|e| format!("could not create the ghost sink: {e}"))?;
+        if !roundtrip(mainloop, core) {
+            return Err("PipeWire did not answer while creating the ghost sink".into());
+        }
+        // A configured default that already names the ghost is a crash
+        // leftover, not the user's choice.
+        let previous = default.configured().filter(|c| !is_ghost(c));
+        save_previous_default(previous.as_deref());
+        default.set(mainloop, core, Some(&format!("{{\"name\":\"{GHOST_SINK}\"}}")));
+        Ok(Ghost { _node: node, default, previous })
+    }
+
+    fn restore(self, mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) {
+        self.default.set(mainloop, core, self.previous.as_deref());
+        let _ = std::fs::remove_file(saved_default_path());
+        println!("🔊 Audio: the host's default output is back");
+    }
+}
+
 fn run(
     packet_ms: u32,
+    host_audio: bool,
     out: PacketSender,
     quit: pw::channel::Receiver<()>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
@@ -116,7 +323,24 @@ fn run(
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("PipeWire main loop: {e}"))?;
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("PipeWire context: {e}"))?;
     let core = context.connect_rc(None).map_err(|e| format!("PipeWire is not running ({e})"))?;
-    let props = pw::properties::properties! {
+
+    let ghost = if host_audio {
+        println!("🔊 Audio: capturing the default output — the host keeps playing too ([audio] host_audio)");
+        None
+    } else {
+        match Ghost::install(&mainloop, &core) {
+            Ok(g) => {
+                println!("🔇 Audio: the host's speakers are muted for the stream — apps play into the Nova ghost sink");
+                Some(g)
+            }
+            Err(e) => {
+                println!("⚠️  Audio: no ghost sink ({e}) — capturing the default output; the host keeps playing");
+                None
+            }
+        }
+    };
+
+    let mut props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Game",
@@ -126,7 +350,12 @@ fn run(
         // of its own on top of the client's jitter buffer.
         *pw::keys::NODE_LATENCY => format!("{samples_per_packet}/{RATE}"),
     };
-    let stream = pw::stream::StreamRc::new(core, "nova-audio", props).map_err(|e| format!("PipeWire stream: {e}"))?;
+    if ghost.is_some() {
+        // The ghost's monitor by name, not "whatever is default": the capture
+        // must not wander if the user picks another output mid-stream.
+        props.insert("target.object", GHOST_SINK);
+    }
+    let stream = pw::stream::StreamRc::new(core.clone(), "nova-audio", props).map_err(|e| format!("PipeWire stream: {e}"))?;
 
     let state = State {
         encoder,
@@ -185,6 +414,8 @@ fn run(
         )
         .map_err(|e| format!("PipeWire audio connect: {e}"))?;
 
+    // Every roundtrip happened before this point, so `run` returns only on a
+    // quit request or when the Worker's receiver is gone (drain()).
     let weak_loop = mainloop.downgrade();
     let _quit = quit.attach(mainloop.loop_(), move |()| {
         if let Some(l) = weak_loop.upgrade() {
@@ -194,6 +425,9 @@ fn run(
     let _ = ready.send(Ok(()));
     mainloop.run();
     let _ = stream.disconnect();
+    if let Some(g) = ghost {
+        g.restore(&mainloop, &core);
+    }
     Ok(())
 }
 
@@ -218,5 +452,114 @@ mod tests {
         drop(rx);
         st.pcm.extend(std::iter::repeat(0.0f32).take(480));
         assert!(!st.drain(), "a closed receiver stops the capture");
+    }
+
+    /// One PipeWire connection for the test's own reads and writes.
+    struct Probe {
+        mainloop: pw::main_loop::MainLoopRc,
+        core: pw::core::CoreRc,
+        _context: pw::context::ContextRc,
+    }
+
+    impl Probe {
+        fn new() -> Probe {
+            pw::init();
+            let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
+            let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
+            let core = context.connect_rc(None).expect("no PipeWire daemon");
+            Probe { mainloop, core, _context: context }
+        }
+
+        fn configured(&self) -> Option<String> {
+            DefaultOutput::find(&self.mainloop, &self.core).expect("no `default` metadata (WirePlumber?)").configured()
+        }
+
+        /// What the session manager routes new playback to, once it has
+        /// caught up (it reacts to `configured` asynchronously).
+        fn effective_after_settling(&self, want: &str) -> Option<String> {
+            let mut last = None;
+            for _ in 0..20 {
+                last = DefaultOutput::find(&self.mainloop, &self.core).unwrap().effective.borrow().clone();
+                if last.as_deref().is_some_and(|v| v.contains(want)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            last
+        }
+
+        fn set_configured(&self, value: Option<&str>) {
+            DefaultOutput::find(&self.mainloop, &self.core).unwrap().set(&self.mainloop, &self.core, value);
+        }
+    }
+
+    /// Against a live PipeWire + WirePlumber (CI starts both): a session with
+    /// `host_audio = false` makes the ghost sink the default output, captures
+    /// it, and puts the user's output back at the end; a crash leftover is
+    /// healed at the next start. Run with `NOVA_DATA_DIR` pointing somewhere
+    /// disposable.
+    #[test]
+    #[ignore = "needs a running PipeWire daemon and session manager"]
+    fn ghost_sink_live() {
+        let probe = Probe::new();
+        // The user's "speakers", for as long as this connection lives.
+        let _speakers: pw::node::Node = probe
+            .core
+            .create_object(
+                "adapter",
+                &pw::properties::properties! {
+                    *pw::keys::FACTORY_NAME => "support.null-audio-sink",
+                    *pw::keys::NODE_NAME => "nova_test_speakers",
+                    *pw::keys::MEDIA_CLASS => "Audio/Sink",
+                    "audio.position" => "FL,FR",
+                },
+            )
+            .unwrap();
+        assert!(roundtrip(&probe.mainloop, &probe.core));
+        let speakers = r#"{"name":"nova_test_speakers"}"#;
+        probe.set_configured(Some(speakers));
+        assert_eq!(probe.configured().as_deref(), Some(speakers));
+
+        // A session: the ghost becomes the default and audio flows from it.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = AudioCapture::start(10, false, tx).expect("capture starts");
+        let during = probe.configured();
+        println!("during the stream: {during:?}");
+        assert!(during.as_deref().is_some_and(is_ghost), "the ghost sink is the default while streaming");
+        let routed = probe.effective_after_settling(GHOST_SINK);
+        println!("the session manager routes playback to: {routed:?}");
+        assert!(routed.as_deref().is_some_and(is_ghost), "new playback goes to the ghost, not the speakers");
+        assert!(saved_default_path().exists(), "the user's output is saved in case Nova dies");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut packets = 0;
+        while std::time::Instant::now() < deadline && packets < 10 {
+            while rx.try_recv().is_ok() {
+                packets += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("Opus packets from the ghost's monitor: {packets}");
+        assert!(packets > 0, "the ghost sink's monitor is captured");
+
+        // End of the session: the user's output is back.
+        drop(capture);
+        assert_eq!(probe.configured().as_deref(), Some(speakers));
+        assert!(!saved_default_path().exists());
+        let routed = probe.effective_after_settling("nova_test_speakers");
+        assert!(routed.as_deref().is_some_and(|v| v.contains("nova_test_speakers")), "playback is back on the speakers: {routed:?}");
+
+        // A host that died mid-stream: the ghost is still named, the file
+        // says what to restore, and the next start puts it back.
+        std::fs::write(saved_default_path(), speakers).unwrap();
+        probe.set_configured(Some(r#"{"name":"nova_ghost_sink"}"#));
+        heal_default_output();
+        assert_eq!(probe.configured().as_deref(), Some(speakers));
+        assert!(!saved_default_path().exists());
+
+        // host_audio = true leaves the default alone.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = AudioCapture::start(10, true, tx).expect("capture starts");
+        assert_eq!(probe.configured().as_deref(), Some(speakers));
+        drop(capture);
     }
 }
