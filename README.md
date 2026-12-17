@@ -332,7 +332,7 @@ WGC BGRA8 → typed-RTV pixel shaders (BT.709 full→limited) → NV12 → NVENC
 WGC R16G16B16A16_Float (FP16 scRGB, VDD Advanced Color) → pixel shaders (scRGB→P010 BT.2020 PQ) → NVENC HEVC Main10 + HDR10 MDCV/CLL SEI
 
 ### AV1 notes
-Confirmed working end-to-end (Moonlight Android, Pixel 9 Pro). Nova emits the low-overhead OBU bitstream Moonlight expects (`TD → SEQ_HDR → FRAME` on keyframes) — the NVIDIA SDK sample class's default IVF container wrapping is disabled, which was the root cause of AV1 being undecodable in earlier builds. Currently 8-bit SDR (Main8, `0x1000`); AV1 Main10/HDR is a planned follow-up. **NVENC AV1 encode requires an RTX 40-series (Ada) or newer GPU.**
+Confirmed working end-to-end (Moonlight Android, Pixel 9 Pro). Nova emits the low-overhead OBU bitstream Moonlight expects (`TD → SEQ_HDR → FRAME` on keyframes) — the NVIDIA SDK sample class's default IVF container wrapping is disabled, which was the root cause of AV1 being undecodable in earlier builds. Currently 8-bit SDR (Main8, `0x1000`); AV1 Main10/HDR is a planned follow-up. **NVENC AV1 encode requires an RTX 40-series (Ada) or newer GPU.** Nova checks the encoding GPU at startup and advertises AV1 only when it passes (log line `🎞️ AV1 probe`); on any other GPU, clients negotiate HEVC or H.264 instead.
 
 ---
 
@@ -417,6 +417,9 @@ height               = 1080
 bitrate_kbps         = 15000
 fps                  = 60
 codec                = "h264"  # "h264" | "hevc" | "av1"
+encoder              = "auto"  # "auto" | "nvenc" | "amf" | "qsv" — which GPU encodes.
+                               # auto = the primary GPU if its vendor runtime is
+                               # installed, else NVIDIA → AMD → Intel
 enable_hdr           = false   # force HDR10 even if VDD capability query is slow
 headless_for_all_apps = true   # route apps 2-4 through the VDD (app 5 is always
                                # headless; app 1 always mirrors the physical monitor)
@@ -522,7 +525,12 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 ## System Requirements
 
 - **OS:** Windows 10 1803+ / Windows 11
-- **GPU:** NVIDIA with NVENC — RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
+- **GPU:** one with a hardware video encoder and its vendor's driver:
+  - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
+  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *Confirmed on real hardware: a Ryzen 7 9800X3D's integrated Radeon streamed 4K HDR10 HEVC at about 50 fps with no stalls or errors. Integrated Radeon graphics suit up to 4K60 or 1440p120; that iGPU has no AV1 encoder.*
+  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+). *New in this build, still awaiting a live hardware test.*
+  - **AV1 is offered only when your GPU can encode it.** At startup Nova asks the encoding GPU whether it has an AV1 encoder (NVIDIA RTX 40-series and newer, AMD RDNA 3 and newer, Intel Arc and Core Ultra). If it does not, clients are offered H.264 and HEVC only and pick one of those automatically, so you never get a session that fails because AV1 was negotiated on hardware without it.
+  - **Recovering from packet loss:** NVENC repairs most lost frames without a keyframe. AMD and Intel have no equivalent, so a lost frame costs a keyframe. To keep that from flooding the network, a repair that arrives within 250 ms of the previous keyframe waits until 250 ms have passed (it is never dropped). Sessions from Nova's own Echo clients also get a rolling intra-refresh that gradually heals minor damage in between. *This AMD and Intel recovery behaviour is checked in the build and in code review; it has not yet been measured on AMD or Intel hardware.*
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
 - **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)
@@ -638,7 +646,8 @@ is dual licensed as above, without any additional terms or conditions.
 Nova stands on other people's work. The headless virtual monitor is the
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 by MikeTheTech and contributors (MIT). NVENC encoding uses NVIDIA's Video Codec
-SDK (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
+SDK (MIT), AMD encoding uses AMD's AMF headers (MIT) and Intel encoding uses
+Intel's libvpl dispatcher (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
 encodes the microphone with [Opus](https://opus-codec.org) (BSD). Hundreds of
 open-source Rust crates do the rest. Every component, its licence and its
 authors are listed in **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**.
@@ -663,7 +672,9 @@ Nova's service runs as SYSTEM, so please report vulnerabilities privately; see
 [SECURITY.md](SECURITY.md). Nova and Echo collect no data; see
 [PRIVACY.md](PRIVACY.md).
 
-NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; Xbox
-and Windows are trademarks of Microsoft. Nova is an independent project, not
-affiliated with or endorsed by NVIDIA, Microsoft, VirtualHere or the Moonlight
+NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; AMD,
+Radeon and Ryzen are trademarks of Advanced Micro Devices, Inc.; Intel, Arc and
+Quick Sync are trademarks of Intel Corporation; Xbox and Windows are trademarks
+of Microsoft. Nova is an independent project, not affiliated with or endorsed by
+NVIDIA, AMD, Intel, Microsoft, VirtualHere or the Moonlight
 project.

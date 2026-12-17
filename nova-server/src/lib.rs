@@ -11,6 +11,9 @@ pub mod debug; // pub so nova-server binary can call init_debug_logger() during 
 /// future CLI/diagnostic mode can drive the same surfaces in-process.
 pub mod echo;
 mod encoder;
+mod gpu;
+#[cfg(test)]
+mod hwenc_smoke;
 #[cfg(test)]
 mod encode_bench;
 mod gamepad_mouse;
@@ -499,7 +502,8 @@ pub async fn start_master_network() -> MasterHandles {
     let server_mac = "00:11:22:33:44:55";
     // See lib.rs::run()'s identical constant for the SCM bitmask rationale —
     // unchanged, just now computed Master-side since /serverinfo (pairing.rs)
-    // is Master-side.
+    // is Master-side. A ceiling: AV1 is dropped from what is served until the
+    // Worker's WorkerCapabilities reports that the encoder GPU encodes it.
     let codec_mode_support: u32 = 0x1301;
 
     let client_info = Arc::new(Mutex::new(None::<rtsp::ClientInfo>));
@@ -1347,11 +1351,15 @@ async fn control_supervisor(
                         }
                     }
                     Some(Ok(ControlMsg::WorkerError(e))) => println!("⚠️  Master: worker reported error: {e}"),
-                    Some(Ok(ControlMsg::WorkerCapabilities { vdd_capable, native_width, native_height })) => {
-                        println!("🧩 Master: worker capabilities — vdd={vdd_capable} native={native_width}x{native_height}");
+                    Some(Ok(ControlMsg::WorkerCapabilities { vdd_capable, native_width, native_height, av1_encode })) => {
+                        println!("🧩 Master: worker capabilities — vdd={vdd_capable} native={native_width}x{native_height} av1={av1_encode}");
                         *worker_caps.lock().unwrap() = Some(session_negotiate::WorkerCaps {
                             vdd_capable, native_width, native_height,
                         });
+                        // /serverinfo, RTSP DESCRIBE and Echo grants all read
+                        // this; the Worker owns the encoder GPU, the Master
+                        // only ever learns about it here.
+                        encoder::set_av1_encode_supported(av1_encode);
                     }
                     Some(Ok(ControlMsg::DisplayInventory(entries))) => {
                         // Replaces wholesale rather than merging: this is the
@@ -2716,6 +2724,9 @@ impl StaticRefine {
 /// Hand `[stream] nvenc_preset / nvenc_aq / nvenc_aq_strength` to the shim
 /// and say what was chosen. Called by both capture loops at startup.
 fn apply_encoder_tuning(stream: &config::StreamConfig) {
+    // Which GPU/encoder: must precede the first D3D11 device (both loops call
+    // this before building their capturer).
+    gpu::set_encoder_preference(&stream.encoder);
     let (preset, aq) = (stream.nvenc_preset(), stream.nvenc_aq_mode());
     encoder::set_encoder_tuning(preset, aq, i32::from(stream.nvenc_aq_strength));
     let aq_name = match aq {
@@ -3759,12 +3770,16 @@ pub async fn run_worker() -> Result<()> {
     // session_negotiate::negotiate and ControlMsg::WorkerCapabilities.
     {
         let vdd_capable = !service::is_system_fallback();
+        // The device here is the one every encoder of this Worker is built on
+        // (gpu.rs chose its adapter), so its answer is the encoder's answer.
+        let av1_encode = encoder::probe_av1_encode(capturer.device()).unwrap_or(false);
         let _ = reply_tx.send(ipc::ControlMsg::WorkerCapabilities {
             vdd_capable,
             native_width: capturer.width(),
             native_height: capturer.height(),
+            av1_encode,
         });
-        println!("🧩 Worker capabilities: vdd={vdd_capable} native={}x{}",
+        println!("🧩 Worker capabilities: vdd={vdd_capable} native={}x{} av1={av1_encode}",
             capturer.width(), capturer.height());
     }
 
@@ -4600,9 +4615,14 @@ pub async fn run() -> Result<()> {
     // packetization as H264/HEVC; only rtp::detect_frame_type is codec-specific
     // (it parses OBUs for AV1). AV1 Main10/HDR (0x2000) is not advertised yet —
     // the shim's AV1 path is 8-bit and Codec::from_video_format only maps 0x1000.
+    //
+    // 0x1301 is the CEILING: pairing.rs serves
+    // `encoder::advertised_codec_modes(0x1301)`, which drops AV1 unless the
+    // encoder GPU passed `encoder::probe_av1_encode` (run below, once the
+    // capture device exists).
     let codec_mode_support: u32 = 0x1301;
     let startup_codec = encoder::Codec::from_str(&codec);
-    println!("🎥 ServerCodecModeSupport={codec_mode_support} (H264+HEVC+AV1); startup encoder: {}", startup_codec.as_str());
+    println!("🎥 ServerCodecModeSupport ceiling={codec_mode_support:#x} (H264+HEVC+AV1, AV1 pending the GPU probe); startup encoder: {}", startup_codec.as_str());
     if cfg.stream.enable_hdr {
         println!("✨ nova.toml: enable_hdr=true — HDR10 will activate for HEVC sessions regardless of VDD capability query");
     }
@@ -4645,6 +4665,10 @@ pub async fn run() -> Result<()> {
         let (ox, oy) = capturer.origin();
         input::set_active_capture_rect(ox, oy, capturer.width(), capturer.height());
     }
+    // This process owns both the encoder device and /serverinfo, so the AV1
+    // answer goes straight into what pairing.rs/rtsp.rs advertise (the split
+    // deployment carries it over ControlMsg::WorkerCapabilities instead).
+    encoder::set_av1_encode_supported(encoder::probe_av1_encode(capturer.device()).unwrap_or(false));
 
     // The WGC frame pool captures at the monitor's native resolution, which may
     // not match nova.toml's width/height target. The encoder and D3D11 video

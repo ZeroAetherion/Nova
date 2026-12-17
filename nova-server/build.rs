@@ -57,6 +57,11 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
     println!("cargo:rerun-if-changed=shim/nvencodeapi.def");
+    println!("cargo:rerun-if-changed=shim/hwenc.h");
+    println!("cargo:rerun-if-changed=shim/amf_encoder.cpp");
+    println!("cargo:rerun-if-changed=shim/vpl_encoder.cpp");
+    // Vendored, MIT: AMD AMF headers and the Intel libvpl dispatcher.
+    println!("cargo:rerun-if-changed=shim/third_party");
     println!("cargo:rerun-if-changed=../build-support/version_rc.rs");
 
     // ── UAC manifest + app icon (nova-server binary only) ────────────────────
@@ -112,11 +117,18 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         // the encoder's link surface (developer rule #1).
         "shim/snapshot.cpp",
         "shim/recorder.cpp",
+        // AMD AMF and Intel Quick Sync backends (shim/hwenc.h). Both load their
+        // vendor runtime with LoadLibrary at session time; nothing they need is
+        // linked here, so they add no import to nova_shim.dll.
+        "shim/amf_encoder.cpp",
+        "shim/vpl_encoder.cpp",
     ];
     let includes = [
         "shim",
         "shim/NvEncoder",
         "shim/include",
+        "shim/third_party/amf/include",
+        "shim/third_party/libvpl/api",
     ];
 
     // ── Step 1: compile each .cpp → .obj ─────────────────────────────────────
@@ -149,6 +161,50 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
             .unwrap_or_else(|e| panic!("Failed to spawn cl.exe for {src}: {e}"));
         assert!(status.success(), "cl.exe failed on {src}");
 
+        objs.push(obj);
+    }
+
+    // ── Step 1b: the Intel libvpl dispatcher (vendored, MIT) ─────────────────
+    // Compiled from source into nova_shim.dll, exactly as upstream's CMake
+    // builds it on Windows (same file list, MFX_DEPRECATED_OFF). It finds the
+    // Intel GPU runtime the driver installed and loads it with LoadLibrary, so
+    // no Intel SDK is needed to build and no Intel DLL is a link dependency.
+    let vpl_srcs = [
+        "src/windows/main.cpp",
+        "src/windows/mfx_critical_section.cpp",
+        "src/windows/mfx_dispatcher.cpp",
+        "src/windows/mfx_dispatcher_log.cpp",
+        "src/windows/mfx_driver_store_loader.cpp",
+        "src/windows/mfx_dxva2_device.cpp",
+        "src/windows/mfx_function_table.cpp",
+        "src/windows/mfx_library_iterator.cpp",
+        "src/windows/mfx_load_dll.cpp",
+        "src/windows/mfx_win_reg_key.cpp",
+        "src/mfx_dispatcher_vpl.cpp",
+        "src/mfx_dispatcher_vpl_loader.cpp",
+        "src/mfx_dispatcher_vpl_config.cpp",
+        "src/mfx_dispatcher_vpl_lowlatency.cpp",
+        "src/mfx_dispatcher_vpl_log.cpp",
+        "src/mfx_dispatcher_vpl_msdk.cpp",
+        "src/mfx_config_interface/mfx_config_interface.cpp",
+        "src/mfx_config_interface/mfx_config_interface_string_api.cpp",
+    ];
+    let vpl_root = format!("{manifest_dir}/shim/third_party/libvpl");
+    for src in &vpl_srcs {
+        let stem = Path::new(src).file_stem().unwrap().to_str().unwrap();
+        let obj = out_dir.join(format!("libvpl_{stem}.obj"));
+        let mut cmd = cl.to_command();
+        cmd.arg("/nologo").arg("/c").arg("/std:c++17").arg("/EHsc").arg("/O2").arg("/MD")
+           .arg("/W0")                       // third-party code: its warnings are upstream's
+           .arg("/DWIN32").arg("/D_WINDOWS")
+           .arg("/DMFX_DEPRECATED_OFF")
+           .arg(format!("/I{vpl_root}/api"))
+           .arg(format!("/I{vpl_root}/libvpl"))
+           .arg(format!("/Fo{}", obj.display()))
+           .arg(format!("{vpl_root}/libvpl/{src}"));
+        let status = cmd.status()
+            .unwrap_or_else(|e| panic!("Failed to spawn cl.exe for libvpl {src}: {e}"));
+        assert!(status.success(), "cl.exe failed on libvpl {src}");
         objs.push(obj);
     }
 
@@ -198,6 +254,15 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
        // NVENC: import lib for nvEncodeAPI64.dll (ships with the NVIDIA
        // driver), generated above.
        .arg(&nvenc_lib)
+       // DELAY-loaded: nvEncodeAPI64.dll only exists where an NVIDIA driver
+       // is installed, and a static import would stop nova_shim.dll (and so
+       // Nova) from loading at all on an AMD- or Intel-only PC. The shim asks
+       // NvencRuntimeAvailable() before its first NVENC call; on an NVIDIA PC
+       // the DLL resolves at that first call, exactly as before.
+       .arg("/DELAYLOAD:nvEncodeAPI64.dll")
+       .arg("delayimp.lib")
+       // Registry + DXGI enumeration used by the libvpl dispatcher.
+       .arg("advapi32.lib")
        // D3D / DXGI / compiler
        .arg("d3d11.lib")
        .arg("dxgi.lib")

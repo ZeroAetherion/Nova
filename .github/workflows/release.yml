@@ -77,25 +77,13 @@ jobs:
           }
           "version=$server" >> $env:GITHUB_OUTPUT
 
-      # nova_shim.dll imports nvEncodeAPI64.dll, which only an NVIDIA display
-      # driver installs; this runner has none, so nothing linking the shim
-      # would load. A stub (.github/ci/nvenc_stub.c) answering "no encode
-      # device" stands in for the tests. It lives outside dist/, is on PATH for
-      # the test step only, and is never packaged.
-      - name: Build the test-only NVENC stand-in
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $dir = Join-Path $env:RUNNER_TEMP 'nvenc-stub'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /LD /O2 .github\ci\nvenc_stub.c /Fe:`"$dir\nvEncodeAPI64.dll`" /Fo:`"$dir\\`""
-          if ($LASTEXITCODE) { throw "Building the NVENC stand-in failed" }
-          "NVENC_STUB_DIR=$dir" >> $env:GITHUB_ENV
-
+      # No GPU and no display driver on this runner. nova_shim.dll delay-loads
+      # nvEncodeAPI64.dll and the AMD/Intel runtimes are opened with
+      # LoadLibrary, so the test executables must start with none of them
+      # present: this step is also the proof that Nova runs on a PC without an
+      # NVIDIA driver.
       - name: Test the workspace
-        run: |
-          $env:PATH = "$env:NVENC_STUB_DIR;$env:PATH"
-          cargo test --workspace --locked
+        run: cargo test --workspace --locked
 
       - name: Build release binaries
         run: cargo build --release --locked -p nova-server -p nova-relay
@@ -111,6 +99,19 @@ jobs:
             if ($v.ProductName -ne 'Nova' -or $v.ProductVersion -ne $env:VERSION -or $v.FileVersion -ne $env:VERSION) { $bad++ }
           }
           if ($bad) { throw "$bad file(s) carry the wrong product name or version" }
+
+      # nvEncodeAPI64.dll must stay a DELAY import: a static one stops Nova
+      # from starting at all on an AMD- or Intel-only PC.
+      - name: Check nova_shim.dll does not import NVENC at load time
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $imports = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /imports target\release\nova_shim.dll"
+          $delay = ($imports | Select-String -Pattern 'Section contains the following delay load imports' -SimpleMatch).LineNumber
+          if (-not $delay) { throw "nova_shim.dll has no delay-load imports: nvEncodeAPI64.dll is linked statically" }
+          $static = $imports[0..($delay - 2)] | Select-String -Pattern 'nvEncodeAPI64.dll' -SimpleMatch
+          if ($static) { throw "nova_shim.dll imports nvEncodeAPI64.dll at load time" }
+          "nvEncodeAPI64.dll is delay-loaded"
 
       # The installer ships upstream's signed driver files unmodified; a
       # checkout that altered them would produce a driver Windows refuses.

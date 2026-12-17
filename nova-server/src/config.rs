@@ -94,6 +94,10 @@ pub struct StreamConfig {
     pub nvenc_aq: String,
     /// Spatial AQ strength 1..=15; 0 lets the driver choose.
     pub nvenc_aq_strength: u8,
+    /// Hardware encoder: "auto" (default), "nvenc", "amf" or "qsv". Decides
+    /// which GPU the capture/encode device is created on; see `gpu.rs`.
+    /// The `nvenc_*` settings above apply to NVENC only.
+    pub encoder: String,
 }
 
 /// AQ bit for [`StreamConfig::nvenc_aq_mode`]; matches the shim's kAqSpatial.
@@ -424,6 +428,7 @@ impl Default for StreamConfig {
             nvenc_preset:         1,
             nvenc_aq:             "off".to_string(),
             nvenc_aq_strength:    0,
+            encoder:              "auto".to_string(),
         }
     }
 }
@@ -491,6 +496,13 @@ nvenc_aq             = "off"   # adaptive quantisation: "off" | "spatial" |
                                 # busy texture into flat areas (less banding in
                                 # skies and shadows, slightly softer foliage).
 nvenc_aq_strength    = 0       # spatial AQ strength 1..15; 0 = driver default
+encoder              = "auto"  # "auto" | "nvenc" | "amf" | "qsv". auto = the
+                                # default GPU's own encoder (NVIDIA NVENC, AMD
+                                # AMF, Intel Quick Sync), or the first GPU
+                                # whose driver has one. A named backend picks
+                                # that vendor's GPU, e.g. "amf" for a Radeon
+                                # iGPU beside an NVIDIA card. nvenc_* above
+                                # applies to NVENC only. Read at Worker start.
 
 [audio]
 endpoint_override = ""  # Windows audio endpoint friendly name or GUID;

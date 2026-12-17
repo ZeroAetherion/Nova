@@ -181,6 +181,145 @@ extern "C" {
     fn RecorderStop() -> i32;
     fn RecorderIsActive() -> i32;
     fn RecorderDroppedFrames() -> u64;
+
+    // ── AMD AMF / Intel QSV (shim/hwenc.h) ──────────────────────────────────
+    //
+    // A separate set of entry points on purpose: an NVIDIA session never calls
+    // one of these and an AMF/QSV session never calls an NVENC one, so the
+    // NVENC path above is exactly what it was.
+    fn NvencRuntimeAvailable() -> i32;
+    fn HwEncoderRuntimeAvailable(backend: i32) -> i32;
+    fn OpenHwEncoder(
+        backend: i32,
+        d3d11_device: *mut c_void,
+        codec: *const std::ffi::c_char,
+        width: i32,
+        height: i32,
+        bitrate_kbps: i32,
+        fps: i32,
+        is_hdr: i32,
+    ) -> i32;
+    fn HwEncodeFrame(d3d11_texture: *mut c_void, out_buffer: *mut u8, max_size: i32, frame_index: u64) -> i32;
+    fn HwReconfigureBitrate(bitrate_kbps: i32, fps: i32) -> i32;
+    fn CleanupHwEncoder() -> i32;
+    /// Can the device's GPU encode `codec` (0 H.264, 1 HEVC, 2 AV1) on
+    /// `backend` (0 NVENC, 1 AMF, 2 QSV)? 1 yes, 0 no, negative = could not
+    /// probe. Throwaway session; no shim encoder state is touched.
+    fn ProbeEncodeCodec(backend: i32, d3d11_device: *mut c_void, codec: i32) -> i32;
+}
+
+use crate::gpu::Backend;
+
+/// The shim's numbering for the non-NVIDIA backends (`NovaHwBackend`).
+fn hw_backend_id(backend: Backend) -> i32 {
+    match backend {
+        Backend::Nvenc => 0,
+        Backend::Amf => 1,
+        Backend::Qsv => 2,
+    }
+}
+
+/// Whether nvEncodeAPI64.dll (NVIDIA driver) is installed. The shim
+/// delay-loads it, so this is also what keeps an AMD/Intel-only PC from ever
+/// reaching an NVENC call.
+pub fn nvenc_runtime_available() -> bool {
+    unsafe { NvencRuntimeAvailable() == 1 }
+}
+
+/// Whether the AMF (amfrt64.dll) or Intel VPL runtime is installed.
+pub fn hw_runtime_available(backend: Backend) -> bool {
+    match backend {
+        Backend::Nvenc => nvenc_runtime_available(),
+        b => unsafe { HwEncoderRuntimeAvailable(hw_backend_id(b)) == 1 },
+    }
+}
+
+/// The backend of the live encoder, for the free functions below that act on
+/// "the" encoder without a handle (bitrate reconfiguration). 0 = NVENC or none.
+static ACTIVE_HW_BACKEND: AtomicI32 = AtomicI32::new(0);
+
+// ── Which codecs clients may be offered ─────────────────────────────────────
+//
+// H.264 and HEVC are offered unconditionally, as they always were. AV1 is
+// offered only when the GPU that actually encodes has been PROBED and can:
+// NVENC from Ada (RTX 40) on, AMF from RDNA 3 (the 9800X3D's RDNA 2 iGPU
+// cannot), Quick Sync from Arc / Xe-LPG. Advertising it unconditionally let a
+// client negotiate AV1 and then fail the session at encoder open.
+//
+// The probe runs in whichever process owns the encoder device: the Worker
+// (which reports it to the Master in `ControlMsg::WorkerCapabilities`, because
+// the Master in Session 0 owns /serverinfo, RTSP and Echo negotiation) or the
+// monolithic host. Until a result is known, AV1 is NOT offered: a client that
+// asks in that window negotiates HEVC, which is always safe, and the next
+// /serverinfo after the report offers AV1.
+
+/// GameStream `ServerCodecModeSupport` bit for AV1 Main8 (moonlight-common-c
+/// `SCM_AV1_MAIN8`).
+pub const SCM_AV1_MAIN8: u32 = 0x1000;
+
+const AV1_UNKNOWN: u8 = 0;
+const AV1_NO: u8 = 1;
+const AV1_YES: u8 = 2;
+static AV1_ENCODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AV1_UNKNOWN);
+
+/// Record the encoder GPU's AV1 capability (from a local probe or a Worker's
+/// report). Logs only when the answer changes.
+pub fn set_av1_encode_supported(supported: bool) {
+    let new = if supported { AV1_YES } else { AV1_NO };
+    if AV1_ENCODE.swap(new, Ordering::Relaxed) != new {
+        println!(
+            "🎞️  AV1 is {} to clients (ServerCodecModeSupport {:#x})",
+            if supported { "now offered" } else { "NOT offered — the encoder GPU cannot encode it" },
+            advertised_codec_modes(0x1301)
+        );
+    }
+}
+
+/// Whether the encoder GPU is known to encode AV1. False while unknown.
+pub fn av1_encode_supported() -> bool {
+    AV1_ENCODE.load(Ordering::Relaxed) == AV1_YES
+}
+
+/// `ceiling` (the codecs Nova implements) minus whatever this GPU cannot
+/// encode. What /serverinfo puts in `ServerCodecModeSupport`.
+pub fn advertised_codec_modes(ceiling: u32) -> u32 {
+    codec_modes_for(ceiling, av1_encode_supported())
+}
+
+fn codec_modes_for(ceiling: u32, av1: bool) -> u32 {
+    if av1 { ceiling } else { ceiling & !SCM_AV1_MAIN8 }
+}
+
+/// Probe the GPU behind `device` for AV1 encode with the backend that will
+/// encode on it (the device's vendor, as `Encoder::new` decides). `None` =
+/// the probe could not run (no runtime, unknown vendor); callers treat that
+/// as "not supported" — offering a codec that then fails is worse than
+/// negotiating HEVC.
+pub fn probe_av1_encode(device: &ID3D11Device) -> Option<bool> {
+    let vendor = crate::gpu::device_vendor(device);
+    let Some(backend) = vendor.and_then(Backend::for_vendor) else {
+        println!("🎞️  AV1 probe: encoder GPU vendor {vendor:#06x?} has no known encoder — AV1 not offered");
+        return None;
+    };
+    let r = unsafe {
+        let ptr = std::mem::transmute_copy::<ID3D11Device, *mut c_void>(device);
+        ProbeEncodeCodec(hw_backend_id(backend), ptr, 2)
+    };
+    let answer = match r {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    println!(
+        "🎞️  AV1 probe ({}): {}",
+        backend.name(),
+        match answer {
+            Some(true) => "the encoder GPU encodes AV1".to_string(),
+            Some(false) => "the encoder GPU has NO AV1 encoder — clients will negotiate HEVC/H.264".to_string(),
+            None => format!("probe could not run (code {r}) — AV1 not offered"),
+        }
+    );
+    answer
 }
 
 /// Ask the encode loop to keep its next frame for the bug reporter.
@@ -457,7 +596,10 @@ pub fn encode_request_pending() -> bool {
 /// constantly — exceeding what the client asked for makes Moonlight abort
 /// with "lower your bitrate" warnings. Pass fps <= 0 to keep the current rate.
 pub fn reconfigure_bitrate(bitrate_kbps: u32, fps: u32) {
-    let ret = unsafe { ReconfigureBitrate(bitrate_kbps as i32, fps as i32) };
+    let ret = match ACTIVE_HW_BACKEND.load(Ordering::Relaxed) {
+        0 => unsafe { ReconfigureBitrate(bitrate_kbps as i32, fps as i32) },
+        _ => unsafe { HwReconfigureBitrate(bitrate_kbps as i32, fps as i32) },
+    };
     if ret < 0 {
         eprintln!("❌ ReconfigureBitrate({} Kbps) failed: {}", bitrate_kbps, ret);
     }
@@ -529,6 +671,9 @@ pub struct Encoder {
     handle: *mut c_void,
     device_ptr: *mut c_void,
     pub config: EncoderConfig,
+    /// Which hardware encoder this session runs on: the vendor of the
+    /// device's adapter (see `gpu.rs`, which put the device there).
+    backend: Backend,
 }
 
 // The encoder is only driven from the single capture loop thread.
@@ -536,6 +681,12 @@ unsafe impl Send for Encoder {}
 
 impl Encoder {
     pub fn new(device: &ID3D11Device, config: EncoderConfig) -> Result<Self, String> {
+        let backend = crate::gpu::device_vendor(device)
+            .and_then(Backend::for_vendor)
+            .unwrap_or(Backend::Nvenc);
+        if backend != Backend::Nvenc {
+            return Self::new_hw(device, config, backend);
+        }
         unsafe {
             // ID3D11Device is #[repr(transparent)] over a single COM raw pointer;
             // transmute_copy gives us that pointer without consuming the smart wrapper.
@@ -573,8 +724,40 @@ impl Encoder {
                 return Err(format!("InitColorConversion returned {}", ret));
             }
 
-            Ok(Self { handle, device_ptr, config })
+            ACTIVE_HW_BACKEND.store(0, Ordering::Relaxed);
+            Ok(Self { handle, device_ptr, config, backend: Backend::Nvenc })
         }
+    }
+
+    /// AMF or QSV: one shim call opens the runtime on this device, configures
+    /// the session and builds the shared conversion pipeline onto it.
+    fn new_hw(device: &ID3D11Device, config: EncoderConfig, backend: Backend) -> Result<Self, String> {
+        unsafe {
+            let device_ptr = std::mem::transmute_copy::<ID3D11Device, *mut c_void>(device);
+            let codec_cstr = CString::new(config.codec.as_str()).expect("codec name is ASCII");
+            let ret = OpenHwEncoder(
+                hw_backend_id(backend),
+                device_ptr,
+                codec_cstr.as_ptr(),
+                config.width,
+                config.height,
+                config.bitrate_kbps,
+                config.fps,
+                config.is_hdr as i32,
+            );
+            if ret != 0 {
+                return Err(format!("{} encoder open returned {ret} (see the shim lines above)", backend.name()));
+            }
+            ACTIVE_HW_BACKEND.store(hw_backend_id(backend), Ordering::Relaxed);
+            // The handle is only ever tested for null; the shim keeps its own state.
+            Ok(Self { handle: device_ptr, device_ptr, config, backend })
+        }
+    }
+
+    /// Which hardware encoder this session uses.
+    #[allow(dead_code)]
+    pub fn backend(&self) -> Backend {
+        self.backend
     }
 
     /// Feed one captured D3D11 texture through the VP→NVENC pipeline.
@@ -591,6 +774,15 @@ impl Encoder {
         unsafe {
             // T is ID3D11Texture2D — same repr(transparent) COM wrapper trick.
             let tex_ptr = std::mem::transmute_copy::<T, *mut c_void>(texture);
+            if self.backend != Backend::Nvenc {
+                let n = HwEncodeFrame(tex_ptr, out.as_mut_ptr(), out.len() as i32, frame_index);
+                // Every repair on these backends is an IDR, so a charged one
+                // is congestion exactly as for NVENC's fallback IDRs.
+                if TakeRepairIdrFallbacks() > 0 {
+                    signal_congestion_reduction();
+                }
+                return n;
+            }
             let n = EncodeFrame(
                 self.handle,
                 tex_ptr,
@@ -639,7 +831,12 @@ impl Encoder {
     /// `ReconfigureBitrate` call failing.
     pub fn cleanup(&mut self) {
         if !self.handle.is_null() {
-            unsafe { CleanupEncoder(self.handle); }
+            if self.backend != Backend::Nvenc {
+                unsafe { CleanupHwEncoder(); }
+                ACTIVE_HW_BACKEND.store(0, Ordering::Relaxed);
+            } else {
+                unsafe { CleanupEncoder(self.handle); }
+            }
             self.handle = std::ptr::null_mut();
             self.device_ptr = std::ptr::null_mut();
         }
@@ -655,6 +852,14 @@ impl Drop for Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn av1_is_withheld_from_the_codec_mask_without_an_av1_encoder() {
+        // 0x1301 = H.264 | HEVC Main8 | HEVC Main10 | AV1 Main8.
+        assert_eq!(codec_modes_for(0x1301, true), 0x1301);
+        assert_eq!(codec_modes_for(0x1301, false), 0x0301, "H.264 + HEVC (incl. Main10/HDR) stay");
+        assert_eq!(codec_modes_for(0x0301, true), 0x0301, "never ADDS a codec the ceiling lacks");
+    }
 
     /// Locks the congestion-signal arithmetic. Every assertion lives in ONE
     /// test on purpose: `STREAM_BITRATE_KBPS`/`CONGESTION_BITRATE_KBPS` are
