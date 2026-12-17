@@ -1,0 +1,7 @@
+# Nova: let the logged-in user create virtual keyboards and mice through
+# /dev/uinput, for remote input. The same rule Steam and Sunshine install.
+#
+#   sudo cp 60-nova-uinput.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+#   echo uinput | sudo tee /etc/modules-load.d/nova-uinput.conf   # load it at boot
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"

@@ -1,12 +1,15 @@
 //! The Linux host.
 //!
-//! **Phase 1 (2026-12-17): the real Master runs on Linux, fed by a test
-//! pattern.** Pairing, mDNS, RTSP, ENet control, RTP + FEC, QoS, Echo (RPC,
-//! sealing, the WAN path layer) and UPnP are the same code as on Windows and
-//! run in this process; the Worker is [`fake_worker`], which speaks the real
-//! IPC over the real Unix sockets and encodes [`test_pattern`] — a hand-written
-//! H.264 bitstream — instead of a captured desktop. Capture, hardware encode,
-//! input injection, audio and the tray are the next phases.
+//! **Phase 2 (2026-12-17): a real desktop host.** The Master is the same code
+//! as on Windows (pairing, mDNS, RTSP, ENet control, RTP + FEC, QoS, Echo,
+//! UPnP) and runs in this process beside the [`worker`], which in hardware
+//! mode captures the screen through the ScreenCast portal and PipeWire
+//! ([`portal`], [`capture`]), encodes on the GPU through the `dlopen`'d
+//! `libnova_vaapi.so` ([`vaapi`]), captures the default output's monitor into
+//! Opus (`crate::audio`), and injects keyboard and mouse through `/dev/uinput`
+//! (`crate::input`, [`uinput`], [`keymap`]). With no usable GPU or portal it
+//! streams [`test_pattern`] instead — a hand-written H.264 bitstream, and what
+//! CI runs end to end. Gamepads, the tray and systemd are the next phases.
 //!
 //! ## How the platform split is laid out
 //!
@@ -16,9 +19,9 @@
 //!   `crate::tray::X` path is unchanged on Windows.
 //! - **Platform modules the protocol code calls** have a Linux twin in this
 //!   directory, mounted at the SAME crate path with `#[path]` in `lib.rs`:
-//!   `encoder.rs`, `input.rs`, `tray.rs`, `wol.rs`, `mic.rs`. Each starts as a
-//!   stub and becomes the real backend (VA-API/NVENC, uinput, a
-//!   StatusNotifierItem, sysfs, a PipeWire source) without a call site moving.
+//!   `encoder.rs`, `input.rs`, `audio.rs`, `tray.rs`, `wol.rs`, `mic.rs`. Each
+//!   started as a stub and becomes the real backend (VA-API, uinput, PipeWire,
+//!   a StatusNotifierItem, …) without a call site moving.
 //!   They are deliberately NOT children of this module.
 //! - **Mostly-neutral modules** with a little Windows in them are gated item by
 //!   item in place (`app_launcher.rs`, `rtp.rs`, `ipc.rs`).
@@ -26,21 +29,27 @@
 //!   are simply not compiled here.
 //!
 //! The process model this is heading for is ONE process — Master tasks plus a
-//! Worker thread joined by `tokio::io::duplex` (or `ipc`'s Unix sockets) —
+//! Worker task joined by `ipc`'s Unix sockets —
 //! because none of the three Windows boundaries (WGC vs SYSTEM, the Winlogon
 //! ACL, UIPI) exists on Linux. The only planned exception is a tiny
 //! `CAP_SYS_ADMIN` helper for KMS capture that hands DMA-BUF descriptors over
 //! `SCM_RIGHTS`, so the host itself never holds the privilege.
 
-mod fake_worker;
+mod capture;
 mod host;
+pub(crate) mod keymap;
+mod portal;
 mod test_pattern;
+pub(crate) mod uinput;
+mod vaapi;
+mod worker;
 
 const USAGE: &str = "\
 Usage:
   nova-server                     run the host (until Ctrl-C or SIGTERM)
   nova-server pin <PIN> [NAME]    answer a pairing request with the PIN the client shows
   nova-server browse [SECONDS]    list the Nova hosts advertised on this network
+  nova-server probe               report the GPU encoders and screen capture Nova would use
   nova-server --version";
 
 /// The Linux binary's entry point. Returns the process exit code.
@@ -58,6 +67,7 @@ pub fn main() -> i32 {
         }
         ["pin", pin, name @ ..] => host::send_pin(pin, &name.join(" ")),
         ["browse"] => host::browse(5),
+        ["probe"] => host::probe(),
         ["browse", secs] => match secs.parse() {
             Ok(secs) => host::browse(secs),
             Err(_) => {

@@ -1,0 +1,681 @@
+//! The Linux Worker: speaks the real Master↔Worker protocol over the real
+//! Unix-socket IPC, and streams either a captured desktop or a test pattern.
+//!
+//! **Hardware mode** (a VA-API GPU and a ScreenCast portal were found at
+//! start-up, see `host.rs`): each session opens a portal screen cast (no
+//! dialog once a restore token is saved), streams its PipeWire node through
+//! [`super::capture`], converts and encodes on the GPU with
+//! [`super::vaapi`], captures the default output's monitor with
+//! [`crate::audio`], and injects input through uinput ([`crate::input`]).
+//! Until the first captured frame arrives the session streams black, so a
+//! client never times out waiting for a permission dialog.
+//!
+//! **Test-pattern mode** (no usable GPU or portal, or `NOVA_CAPTURE=test-pattern`):
+//! the Phase 1 hand-written H.264 [`TestPattern`], unchanged — still what CI
+//! runs end to end.
+//!
+//! The pacing and repair rules are the Windows Worker's, shared code:
+//! [`crate::StaticRefine`] (duplicates refine a still picture, then drop to a
+//! keep-alive), [`crate::StillKeyframe`] (Echo's still-screen keyframe),
+//! [`crate::qos::QosController`] (congestion cuts and ramps), and the
+//! AMF/QSV repair rule — every repair is an IDR, at most one per 250 ms —
+//! in [`crate::encoder::IdrGate`].
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::{Interval, MissedTickBehavior};
+
+use super::capture::{Capture, FrameData};
+use super::portal::ScreenCast;
+use super::test_pattern::TestPattern;
+use super::vaapi::{self, DmabufRef, Gpu, Rect};
+use crate::encoder::{self, BitratePolicy, Codec, EncoderConfig, IdrDecision, IdrGate};
+use crate::ipc::{self, ControlMsg, MediaMsg, WireCodec};
+use crate::qos::QosController;
+use crate::{frame_budget_bytes, StaticRefine, StillKeyframe, STILL_KEYFRAME_SESSION};
+
+/// A PIN and device name from `nova-server pin`.
+pub type PinEntry = (String, String);
+
+/// What the Worker streams. Decided once, before the Master starts, because
+/// it decides the codecs the Master offers.
+pub enum Backend {
+    TestPattern,
+    Vaapi { gpu: Gpu, native: (u32, u32) },
+}
+
+impl Backend {
+    fn describe(&self) -> String {
+        match self {
+            Backend::TestPattern => "test pattern, H.264".into(),
+            Backend::Vaapi { gpu, .. } => format!("screen capture → VA-API on {}", gpu.describe()),
+        }
+    }
+}
+
+/// What the test pattern claims as its "native" display. It can draw any
+/// size, so it also reports `vdd_capable`: the Master may negotiate whatever
+/// the client asks for.
+const PATTERN_NATIVE: (u32, u32) = (1920, 1080);
+
+/// How often the Worker prints its frame counters while streaming.
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+/// Run the Worker for the life of the process, reconnecting whenever the
+/// Master drops it (as the Windows service respawns a Worker).
+pub async fn run(dir: PathBuf, mut pins: mpsc::UnboundedReceiver<PinEntry>, backend: Arc<Backend>) {
+    loop {
+        match serve(&dir, &mut pins, &backend).await {
+            Ok(()) => {
+                println!("🛑 Worker: the Master asked the Worker to stop");
+                return;
+            }
+            Err(e) => {
+                println!("⚠️  Worker: lost the Master ({e}) — reconnecting");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+fn frame_ticker(fps: u32) -> Interval {
+    let mut t = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(fps.max(1))));
+    // A late tick is a late frame, not a reason to send a burst of them.
+    t.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    t
+}
+
+fn wire_codec(c: Codec) -> WireCodec {
+    match c {
+        Codec::H264 => WireCodec::H264,
+        Codec::Hevc => WireCodec::Hevc,
+        Codec::Av1 => WireCodec::Av1,
+    }
+}
+
+fn codec_of(c: WireCodec) -> Codec {
+    match c {
+        WireCodec::H264 => Codec::H264,
+        WireCodec::Hevc => Codec::Hevc,
+        WireCodec::Av1 => Codec::Av1,
+    }
+}
+
+/// Counters behind the periodic `🎞 Worker:` line.
+struct Counters {
+    frames: u64,
+    idrs: u64,
+    bytes: u64,
+    since: Instant,
+    /// Encoded bytes this second, for the QoS probe.
+    second_bytes: u64,
+    second_since: Instant,
+}
+
+impl Counters {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { frames: 0, idrs: 0, bytes: 0, since: now, second_bytes: 0, second_since: now }
+    }
+
+    fn count(&mut self, bytes: usize, idr: bool) {
+        self.frames += 1;
+        self.idrs += u64::from(idr);
+        self.bytes += bytes as u64;
+        self.second_bytes += bytes as u64;
+    }
+
+    fn maybe_log(&mut self, last_index: u32) {
+        if self.since.elapsed() >= STATS_EVERY {
+            println!(
+                "🎞 Worker: {} frame(s) ({} IDR), {:.1} Kbps, last #{last_index}",
+                self.frames,
+                self.idrs,
+                self.bytes as f64 * 8.0 / self.since.elapsed().as_secs_f64() / 1000.0,
+            );
+            (self.frames, self.idrs, self.bytes, self.since) = (0, 0, 0, Instant::now());
+        }
+    }
+}
+
+/// The test-pattern session (Phase 1, unchanged behaviour).
+struct PatternStream {
+    pattern: TestPattern,
+}
+
+/// Where a hardware session's pictures come from right now.
+enum Source {
+    /// The portal session is being opened (maybe waiting on its dialog).
+    Starting(JoinHandle<Result<(ScreenCast, Capture), String>>),
+    Live { _cast: ScreenCast, capture: Capture },
+    /// Capture could not start, or stopped; the session streams black.
+    Down,
+}
+
+/// A captured-desktop session.
+struct HwStream {
+    enc: vaapi::Encoder,
+    config: EncoderConfig,
+    source: Source,
+    last_seq: u64,
+    /// The encoder holds a picture (black or captured) to re-encode.
+    have_picture: bool,
+    gate: IdrGate,
+    policy: BitratePolicy,
+    refine: StaticRefine,
+    still: StillKeyframe,
+    first_idr_sent: bool,
+    encode_errors: u32,
+    _audio: Option<crate::audio::AudioCapture>,
+}
+
+enum Session {
+    Pattern(PatternStream),
+    Hw(Box<HwStream>),
+}
+
+struct Stream {
+    session: Session,
+    fps: u32,
+    width: u32,
+    height: u32,
+    codec: Codec,
+    next_index: u32,
+    paused: bool,
+    counters: Counters,
+}
+
+impl Stream {
+    fn configured(&self) -> ControlMsg {
+        let c = match &self.session {
+            // What the encoder was actually opened with.
+            Session::Hw(hw) => ipc::WorkerConfigured {
+                width: hw.config.width as u32,
+                height: hw.config.height as u32,
+                fps: hw.config.fps as u32,
+                codec: wire_codec(hw.config.codec),
+                is_hdr: hw.config.is_hdr,
+            },
+            Session::Pattern(_) => ipc::WorkerConfigured {
+                width: self.width,
+                height: self.height,
+                fps: self.fps,
+                codec: wire_codec(self.codec),
+                is_hdr: false,
+            },
+        };
+        ControlMsg::WorkerConfigured(c)
+    }
+
+    fn request_idr(&mut self) {
+        match &mut self.session {
+            Session::Pattern(p) => p.pattern.request_idr(),
+            Session::Hw(_) => encoder::request_idr_global(),
+        }
+    }
+
+    fn repair(&mut self, first: u32, last: u32, local: bool) {
+        match &mut self.session {
+            Session::Pattern(p) => p.pattern.request_idr(),
+            Session::Hw(_) => encoder::queue_repair(u64::from(first), u64::from(last), local),
+        }
+    }
+}
+
+/// Open the portal session and its PipeWire stream (interactive: the share
+/// dialog may be shown on the host when no restore token is saved).
+async fn start_capture() -> Result<(ScreenCast, Capture), String> {
+    let cast = ScreenCast::start(true).await?;
+    let remote = cast.open_pipewire_remote().await?;
+    let node = cast.node_id;
+    let capture = tokio::task::spawn_blocking(move || Capture::start(remote, node))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok((cast, capture))
+}
+
+fn start_session(
+    backend: &Backend,
+    cs: &ipc::ConfigureStart,
+    audio_tx: &mpsc::UnboundedSender<Vec<u8>>,
+) -> Result<Stream, String> {
+    let fps = cs.fps.clamp(1, 240);
+    let start_index = cs.start_frame_index.max(1); // the client discards index 0
+    let kind = if cs.echo_session { "Echo" } else { "GameStream" };
+    match backend {
+        Backend::TestPattern => {
+            if cs.codec != WireCodec::H264 {
+                println!("⚠️  Worker: the Master negotiated {:?}, but the test pattern is H.264 only — sending H.264", cs.codec);
+            }
+            let pattern = TestPattern::new(cs.width, cs.height, fps);
+            let (width, height) = (pattern.width(), pattern.height());
+            println!(
+                "🎬 Worker: streaming a {width}x{height}@{fps} H.264 test pattern to \"{}\" ({kind} session, frames from #{start_index})",
+                cs.device_name
+            );
+            Ok(Stream {
+                session: Session::Pattern(PatternStream { pattern }),
+                fps,
+                width,
+                height,
+                codec: Codec::H264,
+                next_index: start_index,
+                paused: false,
+                counters: Counters::new(),
+            })
+        }
+        Backend::Vaapi { gpu, .. } => {
+            let codec = codec_of(cs.codec);
+            // 4:2:0 needs even dimensions.
+            let (width, height) = (cs.width.max(2) & !1, cs.height.max(2) & !1);
+            let kbps = cs.bitrate_kbps.max(500);
+            let enc = vaapi::Encoder::open(gpu, codec, width, height, fps, kbps)
+                .map_err(|e| format!("VA-API could not open {} {width}x{height}@{fps}: {e}", codec.as_str()))?;
+            encoder::reset_requests();
+            encoder::set_stream_bitrate_kbps(kbps as i32);
+            let cfg = crate::config::NovaConfig::load();
+            STILL_KEYFRAME_SESSION.store(cs.echo_session && cfg.echo.still_keyframe, Ordering::Relaxed);
+            if !cs.host_audio {
+                println!("🎵 Audio: \"stream audio only to the client\" is not supported on Linux yet — the host keeps playing it");
+            }
+            let audio = match crate::audio::AudioCapture::start(cs.audio_packet_duration_ms, audio_tx.clone()) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    println!("⚠️  Audio: no capture this session: {e}");
+                    None
+                }
+            };
+            println!(
+                "🎬 Worker: streaming the desktop as {width}x{height}@{fps} {} at {kbps} Kbps (VA-API) to \"{}\" \
+                 ({kind} session, frames from #{start_index})",
+                codec.as_str(),
+                cs.device_name,
+            );
+            let now = Instant::now();
+            Ok(Stream {
+                session: Session::Hw(Box::new(HwStream {
+                    enc,
+                    config: EncoderConfig {
+                        width: width as i32,
+                        height: height as i32,
+                        fps: fps as i32,
+                        bitrate_kbps: kbps as i32,
+                        codec,
+                        is_hdr: false,
+                    },
+                    source: Source::Starting(tokio::spawn(start_capture())),
+                    last_seq: 0,
+                    have_picture: false,
+                    gate: IdrGate::default(),
+                    policy: BitratePolicy::new(now),
+                    refine: StaticRefine::new(),
+                    still: StillKeyframe::new(now),
+                    first_idr_sent: false,
+                    encode_errors: 0,
+                    _audio: audio,
+                })),
+                fps,
+                width,
+                height,
+                codec,
+                next_index: start_index,
+                paused: false,
+                counters: Counters::new(),
+            })
+        }
+    }
+}
+
+/// One encoded frame for the Master.
+struct Encoded {
+    data: Vec<u8>,
+    idr: bool,
+}
+
+impl HwStream {
+    /// Move the capture along: adopt a finished start, notice a stopped stream.
+    async fn poll_source(&mut self) {
+        if let Source::Starting(h) = &mut self.source {
+            if !h.is_finished() {
+                return;
+            }
+            self.source = match h.await {
+                Ok(Ok((cast, capture))) => {
+                    println!("✅ Worker: screen capture is live (portal node {})", cast.node_id);
+                    Source::Live { _cast: cast, capture }
+                }
+                Ok(Err(e)) => {
+                    println!("❌ Worker: screen capture did not start: {e} — streaming black");
+                    Source::Down
+                }
+                Err(e) => {
+                    println!("❌ Worker: screen capture task failed: {e} — streaming black");
+                    Source::Down
+                }
+            };
+            return;
+        }
+        if let Source::Live { capture, .. } = &self.source {
+            if let Some(why) = capture.failure() {
+                println!("❌ Worker: screen capture stopped: {why} — streaming black");
+                self.source = Source::Down;
+            }
+        }
+    }
+
+    /// Upload the newest captured frame if there is one. True = new content.
+    fn upload_fresh(&mut self) -> bool {
+        let Source::Live { capture, .. } = &self.source else { return false };
+        let Some(frame) = capture.latest() else { return false };
+        if frame.seq == self.last_seq {
+            return false;
+        }
+        self.last_seq = frame.seq;
+        let dst = Rect::fit((frame.width, frame.height), (self.enc.width, self.enc.height));
+        let result = match &frame.data {
+            FrameData::Dmabuf { modifier, planes } => self.enc.upload_dmabuf(
+                &DmabufRef { drm_fourcc: frame.fourcc, width: frame.width, height: frame.height, modifier: *modifier, planes },
+                dst,
+            ),
+            FrameData::Shm { bytes, stride } => {
+                self.enc.upload_shm(bytes, *stride, frame.fourcc, frame.width, frame.height, dst)
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.have_picture = true;
+                true
+            }
+            Err(e) => {
+                self.encode_errors += 1;
+                if self.encode_errors == 1 || self.encode_errors % 300 == 0 {
+                    println!("⚠️  Worker: could not upload a captured frame ({e}) — {} so far", self.encode_errors);
+                }
+                false
+            }
+        }
+    }
+
+    /// Give the encoder a black picture to stream while capture is not live.
+    fn upload_black(&mut self) {
+        const W: u32 = 16;
+        let black = vec![0u8; (W * W * 4) as usize];
+        let full = Rect { x: 0, y: 0, width: self.enc.width, height: self.enc.height };
+        // 'XR24'
+        match self.enc.upload_shm(&black, W * 4, 0x3432_5258, W, W, full) {
+            Ok(()) => self.have_picture = true,
+            Err(e) => {
+                self.encode_errors += 1;
+                if self.encode_errors == 1 {
+                    println!("❌ Worker: VA-API refused even a black frame: {e}");
+                }
+            }
+        }
+    }
+
+    /// The frame for this tick, if one is due.
+    fn tick(&mut self, now: Instant, qos: &mut QosController) -> Option<Encoded> {
+        qos.tick(self.config.bitrate_kbps.max(0) as u32, self.config.fps.max(1) as u32);
+
+        let fresh = self.upload_fresh();
+        if fresh {
+            self.refine.restart();
+            self.still.content_changed(now);
+        } else if !self.have_picture && !matches!(self.source, Source::Live { .. }) {
+            self.upload_black();
+        }
+        if !self.have_picture {
+            return None;
+        }
+        let still_due = STILL_KEYFRAME_SESSION.load(Ordering::Relaxed) && self.still.take_due(now);
+        if still_due {
+            println!(
+                "🧊 Echo: picture still for {} s — keyframe to reset any silent client-side reference drift",
+                StillKeyframe::STILL_FOR.as_secs()
+            );
+            encoder::request_idr_global();
+        }
+        let duplicate = !fresh;
+        if duplicate
+            && self.first_idr_sent
+            && !still_due
+            && !self.refine.is_due(now, encoder::encode_request_pending())
+        {
+            return None;
+        }
+
+        if let Some(kbps) = encoder::take_pending_bitrate() {
+            self.policy.request(kbps);
+        }
+        let forced = encoder::take_force_idr() || !self.first_idr_sent;
+        let decision = self.gate.decide(forced, encoder::repair_pending(), now);
+        let mut want_idr = matches!(decision, IdrDecision::Yes { .. });
+        if let Some(kbps) = self.policy.take_due(self.enc.bitrate_kbps, want_idr, now) {
+            match self.enc.set_bitrate(kbps) {
+                Ok(()) => want_idr = true, // a reopened encoder starts with an IDR
+                Err(e) => println!("⚠️  Worker: VA-API bitrate change to {kbps} Kbps failed: {e}"),
+            }
+        }
+
+        let (data, idr) = match self.enc.encode(want_idr) {
+            Ok(Some(p)) => p,
+            Ok(None) => return None,
+            Err(e) => {
+                self.encode_errors += 1;
+                if self.encode_errors == 1 || self.encode_errors % 300 == 0 {
+                    println!("⚠️  Worker: VA-API encode failed ({e}) — {} so far", self.encode_errors);
+                }
+                return None;
+            }
+        };
+        let budget = frame_budget_bytes(&self.config);
+        if idr {
+            self.gate.idr_sent(now);
+            encoder::clear_repair();
+            self.still.idr_sent(now);
+            self.refine.restart();
+            if let IdrDecision::Yes { deferred } = decision {
+                if deferred > 0 {
+                    println!("🔑 VA-API: deferred repair keyframe sent after {deferred} frame(s)");
+                }
+            }
+        } else if duplicate {
+            if let Some(line) = self.refine.duplicate_encoded(data.len(), budget, now) {
+                println!("{line}");
+            }
+        } else {
+            self.still.real_frame_encoded(data.len(), budget);
+        }
+        if !self.first_idr_sent && !idr {
+            // The client cannot start on a P-frame; ask again.
+            encoder::request_idr_global();
+            return None;
+        }
+        self.first_idr_sent = true;
+        Some(Encoded { data, idr })
+    }
+
+    /// Once a second: what the link carried, for the QoS probe.
+    fn second(&mut self, counters: &mut Counters, qos: &mut QosController) {
+        let elapsed = counters.second_since.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let output_kbps = (counters.second_bytes * 8 / (elapsed.as_millis() as u64).max(1)) as u32;
+            let applied_kbps = encoder::get_stream_bitrate_kbps().max(0) as u32;
+            qos.note_output(output_kbps, applied_kbps);
+            counters.second_bytes = 0;
+            counters.second_since = Instant::now();
+        }
+    }
+}
+
+async fn serve(
+    dir: &std::path::Path,
+    pins: &mut mpsc::UnboundedReceiver<PinEntry>,
+    backend: &Arc<Backend>,
+) -> io::Result<()> {
+    let (control, mut media) = ipc::connect_to_master_in(dir).await?;
+    let (mut rd, mut wr) = tokio::io::split(control);
+    ipc::send_control(&mut wr, &ControlMsg::WorkerReady).await?;
+    let caps = match &**backend {
+        Backend::TestPattern => ControlMsg::WorkerCapabilities {
+            vdd_capable: true,
+            native_width: PATTERN_NATIVE.0,
+            native_height: PATTERN_NATIVE.1,
+            av1_encode: false,
+        },
+        // A real desktop has one size; the encoder scales it into whatever the
+        // client negotiated, so there is no display to re-mode.
+        Backend::Vaapi { gpu, native } => ControlMsg::WorkerCapabilities {
+            vdd_capable: false,
+            native_width: native.0,
+            native_height: native.1,
+            av1_encode: gpu.encodes(Codec::Av1),
+        },
+    };
+    ipc::send_control(&mut wr, &caps).await?;
+    println!("✅ Worker: connected to the Master ({})", backend.describe());
+
+    // `recv_control` is not cancel-safe (a partly read frame would be lost if
+    // a `select!` dropped it), so it runs on its own task, as on Windows.
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel();
+    let reader = tokio::spawn(async move {
+        loop {
+            let msg = ipc::recv_control(&mut rd).await;
+            let failed = msg.is_err();
+            if in_tx.send(msg).is_err() || failed {
+                return;
+            }
+        }
+    });
+    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    let mut stream: Option<Stream> = None;
+    // One per Worker connection, reset per session (the Windows Worker's model).
+    let mut qos = QosController::new();
+    let mut ticker = frame_ticker(1);
+    let result = loop {
+        tokio::select! {
+            msg = in_rx.recv() => {
+                let msg = match msg {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => break Err(e),
+                    None => break Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                };
+                match msg {
+                    ControlMsg::ConfigureStart(cs) => {
+                        stream = None; // the previous session's capture and audio stop first
+                        qos.reset();
+                        match start_session(backend, &cs, &audio_tx) {
+                            Ok(s) => {
+                                ticker = frame_ticker(s.fps);
+                                ipc::send_control(&mut wr, &s.configured()).await?;
+                                stream = Some(s);
+                            }
+                            Err(e) => {
+                                println!("❌ Worker: {e}");
+                                ipc::send_control(&mut wr, &ControlMsg::WorkerError(e)).await?;
+                            }
+                        }
+                    }
+                    ControlMsg::RequestIdr => {
+                        if let Some(s) = stream.as_mut() {
+                            s.request_idr();
+                        }
+                    }
+                    ControlMsg::InvalidateRefFrames { first, last, local } => {
+                        if let Some(s) = stream.as_mut() {
+                            s.repair(first, last, local);
+                        }
+                    }
+                    ControlMsg::CongestionReduce => encoder::signal_congestion_reduction(),
+                    ControlMsg::KeyframeStorm { active } => encoder::note_keyframe_storm(active),
+                    ControlMsg::SetDisplayMode { width, height, refresh_hz, .. } => {
+                        // Only the test pattern can re-mode (it reports
+                        // `vdd_capable`; a captured desktop does not, so the
+                        // Master refuses these before they get here).
+                        if let Some(s) = stream.as_mut() {
+                            if let Session::Pattern(_) = s.session {
+                                let fps = if refresh_hz > 0 { refresh_hz.clamp(1, 240) } else { s.fps };
+                                println!("🖥️  Worker: display mode → {width}x{height}@{fps}");
+                                let pattern = TestPattern::new(width, height, fps);
+                                (s.width, s.height, s.fps) = (pattern.width(), pattern.height(), fps);
+                                s.session = Session::Pattern(PatternStream { pattern });
+                                ticker = frame_ticker(fps);
+                                ipc::send_control(&mut wr, &s.configured()).await?;
+                            }
+                        }
+                    }
+                    ControlMsg::PauseEncode { paused } => {
+                        if let Some(s) = stream.as_mut() {
+                            s.paused = paused;
+                            if !paused {
+                                s.request_idr();
+                            }
+                        }
+                    }
+                    ControlMsg::Deactivate { cancelled } => {
+                        if stream.take().is_some() {
+                            crate::input::release_all();
+                            encoder::reset_requests();
+                            encoder::set_stream_bitrate_kbps(0);
+                            println!("⏹️  Worker: session {}", if cancelled { "ended" } else { "suspended" });
+                        }
+                    }
+                    ControlMsg::OpenPairDialog => {
+                        println!("🔑 A device wants to pair. Enter the PIN it shows with:");
+                        println!("       nova-server pin <PIN> [device name]");
+                    }
+                    ControlMsg::InjectInput(bytes) => crate::input::handle_input_packet(&bytes),
+                    ControlMsg::Stop => break Ok(()),
+                    // LTR acks steer long-term references; VA-API has none.
+                    _ => {}
+                }
+            }
+            Some((pin, device)) = pins.recv() => {
+                println!("🔑 Worker: PIN entered for \"{device}\" — relaying to the Master");
+                ipc::send_control(&mut wr, &ControlMsg::PinRelay { pin, device }).await?;
+            }
+            Some(data) = audio_rx.recv() => {
+                if stream.as_ref().is_some_and(|s| !s.paused) {
+                    ipc::send_media(&mut media, &MediaMsg::AudioFrame { data }).await?;
+                }
+            }
+            _ = ticker.tick(), if stream.as_ref().is_some_and(|s| !s.paused) => {
+                let Some(s) = stream.as_mut() else { continue };
+                let encoded = match &mut s.session {
+                    Session::Pattern(p) => {
+                        let f = p.pattern.next_frame();
+                        Some(Encoded { data: f.data, idr: f.idr })
+                    }
+                    Session::Hw(hw) => {
+                        hw.poll_source().await;
+                        // VA-API calls block for milliseconds: tell the runtime,
+                        // so the Master's tasks move to other threads meanwhile.
+                        let out = tokio::task::block_in_place(|| hw.tick(Instant::now(), &mut qos));
+                        hw.second(&mut s.counters, &mut qos);
+                        out
+                    }
+                };
+                let Some(frame) = encoded else { continue };
+                s.counters.count(frame.data.len(), frame.idr);
+                let frame_index = s.next_index;
+                s.next_index = s.next_index.wrapping_add(1).max(1);
+                ipc::send_media(&mut media, &MediaMsg::VideoFrame {
+                    frame_index,
+                    frame_type: if frame.idr { 2 } else { 1 },
+                    data: frame.data,
+                })
+                .await?;
+                s.counters.maybe_log(frame_index);
+            }
+        }
+    };
+    reader.abort();
+    result
+}
