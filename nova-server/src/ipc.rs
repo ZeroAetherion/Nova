@@ -43,6 +43,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions};
 
+/// The Master's end of one Worker connection (control or media): a named-pipe
+/// server instance on Windows, an accepted Unix stream on Linux. The Master's
+/// supervisors are written against this, so they are the same code on both.
+#[cfg(windows)]
+pub type WorkerStream = NamedPipeServer;
+#[cfg(target_os = "linux")]
+pub type WorkerStream = tokio::net::UnixStream;
+
 #[cfg(windows)]
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\NovaControl";
 #[cfg(windows)]
@@ -1090,8 +1098,9 @@ mod unix {
         })
     }
 
-    /// Accept one connection and refuse it unless it comes from our own UID.
-    async fn accept_own_uid(listener: &UnixListener) -> io::Result<UnixStream> {
+    /// Accept one connection, refusing any peer that is not this user. Also
+    /// guards the Linux host's PIN socket.
+    pub async fn accept_own_uid(listener: &UnixListener) -> io::Result<UnixStream> {
         let (stream, _) = listener.accept().await?;
         let peer = stream.peer_cred()?.uid();
         if peer != our_uid() {

@@ -22,10 +22,12 @@ static STREAM_BITRATE_KBPS: AtomicI32 = AtomicI32::new(0);
 // to claim it and then applies the reconfigure.
 static CONGESTION_BITRATE_KBPS: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn set_stream_bitrate_kbps(kbps: i32) {
     STREAM_BITRATE_KBPS.store(kbps, Ordering::Relaxed);
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn get_stream_bitrate_kbps() -> i32 {
     STREAM_BITRATE_KBPS.load(Ordering::Relaxed)
 }
@@ -44,6 +46,7 @@ pub fn signal_congestion_reduction() {
 
 /// Main loop: atomically claim and return any pending congestion bitrate (Kbps).
 /// Returns None when no signal is pending; clears the signal on return.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn take_congestion_bitrate() -> Option<u32> {
     let v = CONGESTION_BITRATE_KBPS.swap(-1, Ordering::Relaxed);
     if v >= 0 { Some(v as u32) } else { None }
@@ -62,6 +65,7 @@ pub fn note_keyframe_storm(active: bool) {
 }
 
 /// QoS claims the pending storm edge, if any.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn take_keyframe_storm_event() -> Option<bool> {
     match KEYFRAME_STORM_EVENT.swap(-1, Ordering::Relaxed) {
         -1 => None,
@@ -88,6 +92,15 @@ pub fn take_keyframe_storm_event() -> Option<bool> {
 /// `SCM_AV1_MAIN8`).
 pub const SCM_AV1_MAIN8: u32 = 0x1000;
 
+/// The most `/serverinfo` ever advertises (ServerCodecModeSupport), before
+/// [`advertised_codec_modes`] drops what the encoder cannot do. Windows:
+/// H.264 | HEVC Main8 | HEVC Main10 | AV1 Main8. Linux, Phase 1: H.264 only —
+/// the test-pattern Worker emits nothing else. Widened when VA-API lands.
+#[cfg(windows)]
+pub const CODEC_MODE_CEILING: u32 = 0x1301;
+#[cfg(target_os = "linux")]
+pub const CODEC_MODE_CEILING: u32 = 0x0001;
+
 const AV1_UNKNOWN: u8 = 0;
 const AV1_NO: u8 = 1;
 const AV1_YES: u8 = 2;
@@ -101,7 +114,7 @@ pub fn set_av1_encode_supported(supported: bool) {
         println!(
             "🎞️  AV1 is {} to clients (ServerCodecModeSupport {:#x})",
             if supported { "now offered" } else { "NOT offered — the encoder GPU cannot encode it" },
-            advertised_codec_modes(0x1301)
+            advertised_codec_modes(CODEC_MODE_CEILING)
         );
     }
 }
@@ -170,6 +183,7 @@ impl Codec {
     }
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub struct EncoderConfig {
     pub width: i32,
     pub height: i32,

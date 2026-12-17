@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETMOUSESPEED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, XBUTTON1, XBUTTON2,
 };
 
-const MULTI_CONTROLLER_MAGIC_GEN5: u32 = 0x0000_000C;
+use crate::input_types::MULTI_CONTROLLER_MAGIC_GEN5;
 const PACKET_LEN: usize = 34;
 const MAX_PADS: usize = 4;
 
@@ -122,7 +122,7 @@ const MODIFIER_META: u8 = 0x08;
 // `ControllerInput` and `MouseButton` live in `input_types.rs` (Linux Phase 0)
 // so `gamepad_mouse` and the Linux input backend share them; re-exported so
 // every `crate::input::X` path is unchanged.
-pub use crate::input_types::{ControllerInput, MouseButton};
+pub use crate::input_types::{is_gamepad_packet, ControllerInput, MouseButton};
 
 /// Parse the payload of a 0x0206 INPUT_DATA message (i.e. everything after
 /// the `[u16 type][u16 len]` control envelope header) as a
@@ -865,21 +865,6 @@ fn send_input_synced(input: INPUT) {
 /// Count of injections the OS refused even after a desktop re-sync — drives
 /// the rate-limited diagnostic in [`send_input_synced`].
 static INPUT_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// True if this INPUT_DATA payload is a gamepad packet (dispatched to
-/// ViGEmBus rather than `SendInput`).
-///
-/// Master uses this to keep gamepad traffic on the Worker even while
-/// mouse/keyboard is detoured to the SYSTEM input helper: ViGEmBus is a kernel
-/// bus device and was never subject to the UIPI swallow (gamepad input was
-/// never among the symptoms), and routing it to the helper would have the
-/// helper connect its OWN ViGEm client — a second virtual pad appearing, and
-/// the Worker's going idle, every time the screen locked.
-pub fn is_gamepad_packet(payload: &[u8]) -> bool {
-    payload.len() >= 8
-        && u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
-            == MULTI_CONTROLLER_MAGIC_GEN5
-}
 
 /// Handle a decrypted 0x0206 INPUT_DATA payload (control.rs): dispatches on
 /// the NV_INPUT_HEADER magic (offset 4, LE u32) to gamepad passthrough

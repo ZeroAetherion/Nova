@@ -138,6 +138,10 @@ enum Command {
         /// 5 Virtual Desktop. Anything but 1 makes the host launch a process.
         #[arg(long, default_value_t = 1)]
         app_id: u32,
+        /// Append every received frame's bitstream to this file, to check it
+        /// with a decoder (e.g. `ffmpeg -i stream.h264`).
+        #[arg(long)]
+        dump: Option<std::path::PathBuf>,
     },
 }
 
@@ -245,6 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             codec,
             bitrate_kbps,
             app_id,
+            dump,
         } => {
             let connect = ConnectOptions {
                 relay_url: relay,
@@ -273,6 +278,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let opts =
                 StreamOptions { res, fps, codec, bitrate_kbps, app_id, control, ..Default::default() };
             let mut sink = LoggingSink::default();
+            if let Some(path) = dump {
+                let file = std::fs::File::create(&path)
+                    .map_err(|e| format!("--dump {}: {e}", path.display()))?;
+                sink.dump = Some(std::io::BufWriter::new(file));
+            }
             let stats = session::stream(
                 &identity,
                 &host,

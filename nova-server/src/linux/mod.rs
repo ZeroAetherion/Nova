@@ -1,10 +1,12 @@
 //! The Linux host.
 //!
-//! **Phase 0 (2026-12-16): the protocol core builds and tests on Linux; there
-//! is no Linux backend yet.** Pairing, RTSP, ENet control, RTP + FEC, QoS,
-//! Echo, UPnP and the Master↔Worker IPC compile here unchanged; capture,
-//! encode, input injection, audio and the tray do not exist yet, so the binary
-//! has nothing to host and says so.
+//! **Phase 1 (2026-12-17): the real Master runs on Linux, fed by a test
+//! pattern.** Pairing, mDNS, RTSP, ENet control, RTP + FEC, QoS, Echo (RPC,
+//! sealing, the WAN path layer) and UPnP are the same code as on Windows and
+//! run in this process; the Worker is [`fake_worker`], which speaks the real
+//! IPC over the real Unix sockets and encodes [`test_pattern`] — a hand-written
+//! H.264 bitstream — instead of a captured desktop. Capture, hardware encode,
+//! input injection, audio and the tray are the next phases.
 //!
 //! ## How the platform split is laid out
 //!
@@ -30,16 +32,42 @@
 //! `CAP_SYS_ADMIN` helper for KMS capture that hands DMA-BUF descriptors over
 //! `SCM_RIGHTS`, so the host itself never holds the privilege.
 
+mod fake_worker;
+mod host;
+mod test_pattern;
+
+const USAGE: &str = "\
+Usage:
+  nova-server                     run the host (until Ctrl-C or SIGTERM)
+  nova-server pin <PIN> [NAME]    answer a pairing request with the PIN the client shows
+  nova-server browse [SECONDS]    list the Nova hosts advertised on this network
+  nova-server --version";
+
 /// The Linux binary's entry point. Returns the process exit code.
 pub fn main() -> i32 {
-    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
-        println!("nova-server {}", env!("CARGO_PKG_VERSION"));
-        return 0;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => host::run(),
+        ["--version" | "-V"] => {
+            println!("nova-server {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        ["--help" | "-h" | "help"] => {
+            println!("{USAGE}");
+            0
+        }
+        ["pin", pin, name @ ..] => host::send_pin(pin, &name.join(" ")),
+        ["browse"] => host::browse(5),
+        ["browse", secs] => match secs.parse() {
+            Ok(secs) => host::browse(secs),
+            Err(_) => {
+                eprintln!("{USAGE}");
+                2
+            }
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
     }
-    eprintln!(
-        "Nova {} for Linux is a Phase 0 build: the protocol core is here, but there is no \
-         capture, encoder, input or audio backend yet, so there is nothing to host.",
-        env!("CARGO_PKG_VERSION")
-    );
-    1
 }

@@ -329,6 +329,18 @@ impl SessionRequest {
             self.codec
         };
 
+        // Linux, Phase 1: the only encoder is the test-pattern Worker, which
+        // emits H.264. Grant what will actually be encoded (and so SDR, since
+        // HDR10 is HEVC Main10 only). Widened when VA-API lands.
+        #[cfg(target_os = "linux")]
+        let (codec, hdr) = {
+            if codec != Codec::H264 {
+                println!("🎞️  Echo: {} requested — this Linux host encodes H.264 only so far; granting H.264",
+                    codec.as_str());
+            }
+            (Codec::H264, false)
+        };
+
         Ok(StreamParams {
             width,
             height,
@@ -1802,6 +1814,7 @@ mod tests {
     /// open would fail. Nothing in the unit tests may call
     /// `encoder::set_av1_encode_supported`, or this stops meaning anything.
     #[test]
+    #[cfg(windows)]
     fn av1_request_is_granted_hevc_without_a_probed_av1_encoder() {
         assert!(!crate::encoder::av1_encode_supported());
         let req = SessionRequest { codec: Codec::Av1, hdr: false, ..SessionRequest::default() };
@@ -1811,12 +1824,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn hdr_is_granted_for_hevc_only() {
         let with = |codec| SessionRequest { hdr: true, codec, ..SessionRequest::default() };
         assert!(with(Codec::Hevc).validate(512).unwrap().hdr);
         assert!(!with(Codec::Av1).validate(512).unwrap().hdr);
         assert!(!with(Codec::H264).validate(512).unwrap().hdr);
         assert!(!SessionRequest::default().validate(512).unwrap().hdr);
+    }
+
+    /// Linux, Phase 1: the test-pattern Worker encodes H.264 SDR and nothing
+    /// else, so that is what every request is granted.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_grants_h264_sdr_whatever_is_requested() {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let grant = SessionRequest { hdr: true, codec, ..SessionRequest::default() }
+                .validate(512)
+                .unwrap();
+            assert_eq!(grant.codec, Codec::H264);
+            assert!(!grant.hdr);
+        }
     }
 
     #[test]

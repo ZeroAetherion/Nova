@@ -104,6 +104,57 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
+## 2026-12-17: **Linux port, Phase 1 — the real Master runs on Linux, fed by a test-pattern Worker** (branch `feat/linux-phase1`)
+
+Phase 0 (below) merged as PR #10. Phase 1 runs the **same Master code** the
+Windows service runs — `start_master_network`, `session_watcher`,
+`control_supervisor`, `media_supervisor`, pairing, RTSP, ENet control, RTP,
+mDNS, Echo RPC — in one Linux process, joined to an in-process **fake Worker**
+over the real Unix-socket IPC (not `tokio::io::duplex`: the point was to prove
+the transport too). **Windows behaviour is unchanged**: the Master items were
+un-gated, not rewritten, and every Windows test and the delay-load check pass.
+
+- **The crate-wide Linux `allow(dead_code)` is gone.** What the Linux Worker
+  still owes is marked item by item with
+  `#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: …` —
+  **grep that string for the Linux Worker's to-do list**, and delete each
+  marker as the real capture/encode Worker starts calling the item. The
+  `readelf -d` CI gate now checks a ~10 MB binary that links the whole
+  protocol core (NEEDED: libgcc_s, libm, libc only).
+- **`src/linux/host.rs`** (Master + PIN socket + Worker adoption),
+  **`src/linux/fake_worker.rs`** (`WorkerReady` → `WorkerCapabilities`,
+  honours `ConfigureStart`/`RequestIdr`/`InvalidateRefFrames`/
+  `SetDisplayMode`/`Deactivate`, injects input through the Linux input twin),
+  **`src/linux/test_pattern.rs`** (a hand-written H.264 Constrained Baseline
+  encoder: grey I_16x16 background + a bouncing block of I_PCM tiles, P_Skip
+  elsewhere — no codec library, decodes in FFmpeg with `-xerror`).
+- **Shared pieces moved, re-exported in place:** `audio_tx.rs`
+  (`AudioTxState`, AES-CBC), `input_types::is_gamepad_packet`,
+  `ipc::WorkerStream` (NamedPipeServer / UnixStream), `config::data_dir()`
+  (Windows: exe dir, unchanged; Linux: `$NOVA_DATA_DIR` → `$XDG_CONFIG_HOME/nova`
+  → `~/.config/nova`, mode 0700 — pairing's store lives there too).
+- **Linux offers H.264 SDR only** until a real encoder exists:
+  `encoder::CODEC_MODE_CEILING` is `0x1301` on Windows, `0x0001` on Linux, and
+  `echo/session.rs validate` grants H.264 SDR whatever an Echo client asks.
+  Linux drops the input-helper channel (no secure desktop) and has no mic
+  passthrough yet.
+- **CLI:** `nova-server` (host), `nova-server pin <PIN> [NAME]` (answers a
+  pairing request through `$XDG_RUNTIME_DIR/nova/pin.sock`, peer-UID checked —
+  the Linux stand-in for the tray PIN dialog), `nova-server browse [secs]`
+  (mDNS check for `_nvstream` + `_echo`), `--version`, `--help`. SIGINT/SIGTERM
+  stop cleanly and release UPnP mappings.
+- **CI end to end** (`.github/scripts/linux_e2e.sh`, Linux job): starts the
+  host, sees both mDNS records, pairs `echo-client` through the PIN socket,
+  streams an Echo session (`echo-client stream --dump`), runs a stdlib-only
+  Moonlight-protocol client (`gamestream_smoke.py`: HTTPS serverinfo, launch,
+  full RTSP, RTP reassembly — first frame IDR with index 1, ≥80% of frames),
+  decodes both dumps with `ffmpeg -xerror` (`check_test_pattern.py`: the block
+  is there and moves), then SIGTERM. `echo-client stream` gained `--dump`.
+
+**Next (Phase 2):** the real Worker — portal/PipeWire capture into the VA-API
+(`libnova_vaapi.so`, dlopen'd) encoder, removing the `Worker-side` markers as
+it goes; then uinput, PipeWire audio, tray/systemd.
+
 ## 2026-12-16 (late): **Linux port, Phase 0 — the protocol core builds and tests on Linux** (branch `feat/linux-phase0`)
 
 **Decisions (operator, 2026-12-16):** VA-API through a minimal FFmpeg

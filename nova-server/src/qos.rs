@@ -259,6 +259,7 @@ pub fn video_budget(
 /// would have tripled the number of 4K IDRs -- the opposite of the intent.
 /// Do not re-introduce `forceIDR` on the rate path without also reverting
 /// this pair of constants.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn qos_ramp_step(cur: u32, target: u32) -> u32 {
     cur.saturating_add((cur / 33).max(1)).min(target)
 }
@@ -314,6 +315,7 @@ fn qos_ramp_step(cur: u32, target: u32) -> u32 {
 /// The `ceiling_kbps` every method takes is [`VideoBudget::video_kbps`], not the
 /// client's raw request — see this module's header for why that matters to the
 /// probe.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub struct QosController {
     /// Ceiling this state belongs to; a change means a new session and stale
     /// memory (see [`Self::tick`]).
@@ -339,6 +341,7 @@ pub struct QosController {
     storm_snapshot: Option<(u32, Option<u32>)>,
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 impl QosController {
     /// Minimum gap between two reductions.
     const REDUCE_COOLDOWN: Duration = Duration::from_secs(2);

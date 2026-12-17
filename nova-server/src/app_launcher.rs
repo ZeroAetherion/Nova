@@ -53,6 +53,7 @@ pub const APP_ID_VIRTUAL_DESKTOP: u32 = 5;
 /// The one thing this gives up: there is no longer any setting that runs
 /// Desktop headless. Nothing asked for one, and the app whose name is the
 /// physical screen is the wrong place to discover you had enabled it.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn uses_virtual_display(app_id: u32, headless_for_all: bool) -> bool {
     if app_id == APP_ID_DESKTOP {
         return false;

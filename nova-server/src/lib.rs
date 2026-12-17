@@ -1,4 +1,4 @@
-// ── Platform split (Linux Phase 0, 2026-12-16) ──────────────────────────────
+// ── Platform split (Linux Phase 0 2026-12-16, Phase 1 2026-12-17) ──────────────────────────────
 //
 // The protocol core — pairing, RTSP, ENet control, RTP + FEC, QoS, Echo, UPnP,
 // IPC — compiles on Windows and Linux alike. Windows-only modules are gated
@@ -6,15 +6,18 @@
 // Linux twin under `src/linux/` mounted at the same crate path. The full
 // layout is in `src/linux/mod.rs`.
 //
-// On Linux nothing drives the protocol core yet (the Linux Master lands in
-// Phase 1), so most of it is dead code there by construction. Allowed for that
-// reason, and on Linux only, so Windows keeps its zero-warning build. Remove
-// once the Linux host calls into it.
-#![cfg_attr(target_os = "linux", allow(dead_code))]
+// Since Phase 1 (2026-12-17) the Linux binary runs the real Master
+// (`start_master_network` and its supervisors), so the core is live code on
+// both platforms and both build without a dead-code allowance.
 
 mod app_launcher;
 #[cfg(windows)]
 mod audio;
+#[cfg(target_os = "linux")]
+#[path = "linux/audio.rs"]
+mod audio;
+/// The Master's audio send (RTP + AES-CBC + UDP), re-exported by both `audio`s.
+mod audio_tx;
 #[cfg(windows)]
 mod bugreport;
 #[cfg(windows)]
@@ -42,6 +45,7 @@ mod gpu;
 mod hwenc_smoke;
 #[cfg(all(test, windows))]
 mod encode_bench;
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 mod gamepad_mouse;
 #[cfg(windows)]
 mod input;
@@ -74,6 +78,9 @@ mod pairing;
 /// capture loops share the controller; both negotiators share the budget.
 #[cfg(windows)]
 mod priority;
+#[cfg(target_os = "linux")]
+#[path = "linux/priority.rs"]
+mod priority;
 mod qos;
 #[cfg(windows)]
 mod recording;
@@ -95,6 +102,7 @@ mod shutdown;
 /// Live session telemetry (resolution / fps / codec / bitrate) published by
 /// whichever capture loop is running and read by the tray's Server Stats
 /// window. Lock-free atomics — see the module docs for why it is not a channel.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 mod stats;
 /// Absolute touch injection (synthetic POINTER_TOUCH_INFO contacts) for Echo.
 #[cfg(windows)]
@@ -154,7 +162,6 @@ use capture::DesktopCapture;
 use encoder::{Encoder, EncoderConfig};
 #[cfg(windows)]
 use qos::QosController;
-#[cfg(windows)]
 use socket2;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -166,7 +173,6 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE,
 };
-#[cfg(windows)]
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 #[cfg(windows)]
 use tokio::signal;
@@ -499,11 +505,9 @@ fn rebind_capture_and_encoder(
 // spawns everything and returns immediately — the spawned tasks/threads keep
 // running on the runtime's own worker threads for the service's lifetime.
 
-#[cfg(windows)]
 use ipc::{ControlMsg, WireCodec, WorkerLink};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeServer;
-#[cfg(windows)]
 use tokio::sync::mpsc;
 
 /// Handles `service.rs`'s reconcile loop needs: `client_info`/`worker_link`
@@ -511,32 +515,28 @@ use tokio::sync::mpsc;
 /// `control::start_control_server`), plus the two channels for adopting a
 /// freshly-handshaked Worker's pipes into the long-lived supervisor tasks.
 #[derive(Clone)]
-#[cfg(windows)]
 pub struct MasterHandles {
     pub client_info: Arc<Mutex<Option<rtsp::ClientInfo>>>,
     pub worker_link: WorkerLink,
-    control_pipe_tx: mpsc::UnboundedSender<NamedPipeServer>,
-    media_pipe_tx: mpsc::UnboundedSender<NamedPipeServer>,
+    control_pipe_tx: mpsc::UnboundedSender<ipc::WorkerStream>,
+    media_pipe_tx: mpsc::UnboundedSender<ipc::WorkerStream>,
 }
 
-#[cfg(windows)]
 impl MasterHandles {
     /// (service.rs side) Hand a freshly-handshaked Worker's pipes to the
     /// control/media supervisor tasks. Call AFTER `spawn_host_with_ipc`'s own
     /// accept+`WorkerReady` handshake succeeds — these channels are for
     /// ONGOING traffic, not the initial handshake.
-    pub fn adopt_worker_pipes(&self, control: NamedPipeServer, media: NamedPipeServer) {
+    pub fn adopt_worker_pipes(&self, control: ipc::WorkerStream, media: ipc::WorkerStream) {
         let _ = self.control_pipe_tx.send(control);
         let _ = self.media_pipe_tx.send(media);
     }
 }
 
-#[cfg(windows)]
 fn to_wire_codec(c: encoder::Codec) -> WireCodec {
     WireCodec::from(c)
 }
 
-#[cfg(windows)]
 fn negotiated_to_configure_start(n: &session_negotiate::NegotiatedParams) -> ipc::ConfigureStart {
     ipc::ConfigureStart {
         width: n.width,
@@ -568,7 +568,6 @@ fn negotiated_to_configure_start(n: &session_negotiate::NegotiatedParams) -> ipc
 /// tasks (`session_watcher`, `control_supervisor`, `media_supervisor`) that
 /// replace what used to be inline logic in `run()`'s main loop. Must be
 /// called from within a tokio runtime.
-#[cfg(windows)]
 pub async fn start_master_network() -> MasterHandles {
     let local_ip = get_local_ip();
     println!("🌐 LAN IP: {local_ip}");
@@ -585,7 +584,8 @@ pub async fn start_master_network() -> MasterHandles {
     // unchanged, just now computed Master-side since /serverinfo (pairing.rs)
     // is Master-side. A ceiling: AV1 is dropped from what is served until the
     // Worker's WorkerCapabilities reports that the encoder GPU encodes it.
-    let codec_mode_support: u32 = 0x1301;
+    // 0x1301 on Windows; H.264 only on Linux for now (see the constant).
+    let codec_mode_support: u32 = encoder::CODEC_MODE_CEILING;
 
     let client_info = Arc::new(Mutex::new(None::<rtsp::ClientInfo>));
 
@@ -750,7 +750,13 @@ pub async fn start_master_network() -> MasterHandles {
     // the lock-free flag control_supervisor checks per input packet.
     let (helper_tx, helper_rx) = mpsc::unbounded_channel::<HelperCmd>();
     let helper_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(windows)]
     tokio::spawn(input_helper_supervisor(helper_rx, helper_ready.clone()));
+    // Linux needs no helper: uinput reaches the greeter and every session. The
+    // receiver is dropped, so `helper_ready` stays false and every input packet
+    // takes the ordinary Worker path below.
+    #[cfg(target_os = "linux")]
+    drop(helper_rx);
 
     // What the live Worker can physically stream (ControlMsg::
     // WorkerCapabilities). session_watcher negotiates against it so a session
@@ -894,6 +900,8 @@ pub async fn start_master_network() -> MasterHandles {
             sessions.clone(),
             latched_path,
         );
+        // Linux: no microphone sink yet (a PipeWire virtual source, later).
+        #[cfg(windows)]
         spawn_mic_passthrough(&cfg.audio.endpoint_override, rtp_sender.clone(), sessions);
     }
 
@@ -1052,7 +1060,6 @@ fn detach_grace_expired(grace_secs: u32, elapsed: Duration) -> bool {
 /// "session ended, tear down THIS worker in place and wait for the next
 /// session" (Phase 4 scope) — a Worker in this Phase 2 cut runs exactly one
 /// `ConfigureStart` per process lifetime.
-#[cfg(windows)]
 async fn session_watcher(
     client_info: Arc<Mutex<Option<rtsp::ClientInfo>>>,
     worker_link: WorkerLink,
@@ -1298,9 +1305,8 @@ async fn session_watcher(
 /// stream. `mpsc::Sender::send` never awaits mid-message, so this loop can
 /// only ever be cancelled between whole messages (by `abort()`, when the
 /// supervisor adopts a replacement pipe), never mid-`read_exact`.
-#[cfg(windows)]
 async fn control_reader_loop(
-    mut read_half: tokio::io::ReadHalf<NamedPipeServer>,
+    mut read_half: tokio::io::ReadHalf<ipc::WorkerStream>,
     tx: mpsc::UnboundedSender<std::io::Result<ControlMsg>>,
 ) {
     loop {
@@ -1334,9 +1340,8 @@ async fn control_reader_loop(
 /// a previous frame as a fresh tag byte. `mpsc::Receiver::recv` (what this
 /// function races instead) IS cancellation-safe, so this split is required,
 /// not just tidier.
-#[cfg(windows)]
 async fn control_supervisor(
-    mut pipe_rx: mpsc::UnboundedReceiver<NamedPipeServer>,
+    mut pipe_rx: mpsc::UnboundedReceiver<ipc::WorkerStream>,
     mut outbound_rx: mpsc::UnboundedReceiver<ControlMsg>,
     rtp_sender: Arc<Mutex<rtp::RtpSender>>,
     global_pin: Arc<Mutex<(String, String)>>,
@@ -1358,7 +1363,7 @@ async fn control_supervisor(
     // SecureDesktopChanged). While true AND a helper is live, input routes to
     // the SYSTEM helper instead of the Worker.
     let mut secure_desktop = false;
-    let mut write_half: Option<tokio::io::WriteHalf<NamedPipeServer>> = None;
+    let mut write_half: Option<tokio::io::WriteHalf<ipc::WorkerStream>> = None;
     let mut reader_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut incoming_rx: Option<mpsc::UnboundedReceiver<std::io::Result<ControlMsg>>> = None;
     // The last ConfigureStart session_watcher asked for, replayed to every
@@ -1754,9 +1759,8 @@ impl SendDropLog {
 /// `learn_ticker.tick()` — easily often enough to land mid-frame on a
 /// multi-packet HEVC IDR and desync the stream permanently, and now that the
 /// ticker runs at 2 ms rather than 500 ms, essentially guaranteed to).
-#[cfg(windows)]
 async fn media_reader_loop(
-    mut pipe: NamedPipeServer,
+    mut pipe: ipc::WorkerStream,
     tx: mpsc::UnboundedSender<std::io::Result<ipc::MediaMsg>>,
 ) {
     loop {
@@ -1789,9 +1793,8 @@ async fn media_reader_loop(
 /// framing directly inside this function's `select!` corrupted every stream
 /// (confirmed live 2026-07-20: "unknown MediaMsg tag 0" on literally the
 /// first frame of the first session, every time).
-#[cfg(windows)]
 async fn media_supervisor(
-    mut pipe_rx: mpsc::UnboundedReceiver<NamedPipeServer>,
+    mut pipe_rx: mpsc::UnboundedReceiver<ipc::WorkerStream>,
     rtp_sender: Arc<Mutex<rtp::RtpSender>>,
     audio_tx: Arc<Mutex<audio::AudioTxState>>,
     // Always present now that a relay-less install can still hold an Echo
@@ -2640,6 +2643,7 @@ fn deactivate_worker(
 /// when that would still be in the past — a real stall — does it re-base on
 /// `now`, discarding the accumulated debt so it can never build up across
 /// repeated stalls.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn advance_frame_deadline(deadline: Instant, interval: Duration, now: Instant) -> Instant {
     let next = deadline + interval;
     if next < now {
@@ -2736,6 +2740,7 @@ fn log_static_desktop(
 ///   the synthetic card in `encode_bench` needs. 60 = half a second at 120
 ///   fps. Spatial AQ (`nvenc_aq`) never converges at all (duplicates sit at
 ///   ~5 KB), so with it on every episode ends here.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 struct StaticRefine {
     /// Duplicates sent at full rate since the last real frame or keyframe.
     full_rate_sent: u32,
@@ -2746,6 +2751,7 @@ struct StaticRefine {
     last_cap_log: Option<Instant>,
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 impl StaticRefine {
     const MAX_FULL_RATE: u32 = 60;
     const CONVERGED_RUN: u32 = 3;
@@ -2836,6 +2842,7 @@ fn apply_encoder_tuning(stream: &config::StreamConfig) {
 
 /// The encoder's per-frame byte budget right now: the live CBR target (QoS
 /// moves it) over the frame rate, falling back to the negotiated bitrate.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn frame_budget_bytes(config: &encoder::EncoderConfig) -> usize {
     let live = encoder::get_stream_bitrate_kbps();
     let kbps = if live > 0 { live } else { config.bitrate_kbps };
@@ -2844,6 +2851,7 @@ fn frame_budget_bytes(config: &encoder::EncoderConfig) -> usize {
 
 /// Set per session by `apply_configure_start`: an Echo session with `[echo]
 /// still_keyframe` on. Read by the Worker's capture loop.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 static STILL_KEYFRAME_SESSION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2874,6 +2882,7 @@ static STILL_KEYFRAME_SESSION: std::sync::atomic::AtomicBool =
 /// scene. A clock tick, a caret or a cursor wiggle costs a few KB a frame and
 /// would take hundreds of them; the drift this guards against lives in exactly
 /// that bulk of inter-predicted content, so the threshold costs no protection.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 struct StillKeyframe {
     last_change: Instant,
     /// Encoded bytes of REAL (non-duplicate) frames since the last keyframe.
@@ -2882,6 +2891,7 @@ struct StillKeyframe {
     last_idr: Option<Instant>,
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 impl StillKeyframe {
     const STILL_FOR: Duration = Duration::from_secs(1);
     const MIN_GAP: Duration = Duration::from_secs(10);
@@ -3089,8 +3099,9 @@ pub async fn run_input_helper() -> Result<()> {
     }
 }
 
-/// Commands for [`input_helper_supervisor`].
-#[cfg(windows)]
+/// Commands for [`input_helper_supervisor`]. Linux has no input helper (uinput
+/// reaches the greeter itself), so it drops the receiver and never reads these.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 enum HelperCmd {
     /// Secure desktop is up — create the pipe and spawn the SYSTEM helper.
     Start,

@@ -699,12 +699,22 @@ pub trait FrameSink {
 pub struct LoggingSink {
     pub frames: u64,
     pub bytes: u64,
+    /// When set, every frame's bitstream is appended here as received, so a
+    /// decoder (`ffmpeg -i`) can check what the host actually sent.
+    pub dump: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl FrameSink for LoggingSink {
     fn on_frame(&mut self, frame: DecodedFrame) {
         self.frames += 1;
         self.bytes += frame.data.len() as u64;
+        if let Some(dump) = self.dump.as_mut() {
+            use std::io::Write;
+            if let Err(e) = dump.write_all(&frame.data) {
+                println!("⚠️  --dump: {e} — no longer writing frames");
+                self.dump = None;
+            }
+        }
         // The first frames tell you the stream is alive and correctly keyed;
         // after that, per-frame logging at 120 fps is noise.
         if self.frames <= 5 || frame.is_keyframe() {
