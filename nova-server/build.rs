@@ -64,6 +64,16 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.cpp");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoder.h");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.h");
+    // The NVENC session core (Linux port, Phase 3): shared by the D3D11 and CUDA
+    // input adapters. nvcuda is loaded at run time by cuda_driver.cpp, never linked.
+    println!("cargo:rerun-if-changed=shim/nvenc_session.cpp");
+    println!("cargo:rerun-if-changed=shim/nvenc_session.h");
+    println!("cargo:rerun-if-changed=shim/encode_requests.cpp");
+    println!("cargo:rerun-if-changed=shim/encode_requests.h");
+    println!("cargo:rerun-if-changed=shim/cuda_driver.cpp");
+    println!("cargo:rerun-if-changed=shim/cuda_driver.h");
+    println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.cpp");
+    println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
     println!("cargo:rerun-if-changed=shim/nvencodeapi.def");
     println!("cargo:rerun-if-changed=shim/hwenc.h");
@@ -119,6 +129,10 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         "shim/shim.cpp",
         "shim/NvEncoder/NvEncoder.cpp",
         "shim/NvEncoder/NvEncoderD3D11.cpp",
+        "shim/NvEncoder/NvEncoderCuda.cpp",
+        "shim/nvenc_session.cpp",
+        "shim/encode_requests.cpp",
+        "shim/cuda_driver.cpp",
         "shim/audio_shim.cpp",
         // Bug-reporter frame capture and local recording. Both are teed off the
         // existing encode path rather than duplicating it — see each file's

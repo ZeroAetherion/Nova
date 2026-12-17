@@ -408,6 +408,47 @@ On first run Nova creates `nova.toml` in the exe directory. Edit it to change bi
 
 ---
 
+## Linux (preview)
+
+The Linux host is the same protocol core as the Windows one (pairing, RTSP, control, RTP + FEC, QoS, Echo) running in **one process**, with Linux capture, encoding, input and audio underneath. **It has streamed on real hardware**: Ubuntu 24.04.5 LTS Desktop (GNOME), booted from a live USB on a Ryzen 7 9800X3D using its integrated Radeon GPU.
+
+| Piece | Linux backend | State |
+|---|---|---|
+| Video encoding | VA-API through `libnova_vaapi.so` (a minimal FFmpeg, loaded at run time) | ✅ **Confirmed on hardware**: AMD `radeonsi`, H.264 + HEVC |
+| Screen capture | `xdg-desktop-portal` ScreenCast + PipeWire, permission remembered after the first approval | ✅ **Confirmed on hardware**: ScreenCast portal v5 (GNOME) |
+| Audio capture | PipeWire monitor of the default output → Opus | ✅ **Confirmed on hardware** |
+| Keyboard + mouse | `/dev/uinput` virtual devices | ✅ **Confirmed on hardware** (needs the bundled udev rule) |
+| Pairing | `nova-server pin <PIN>` in a terminal (no tray yet) | ✅ **Confirmed on hardware** |
+| Intel GPUs (`iHD`), KDE Plasma, AV1 | same backends | ⚠️ Built, not yet tested on hardware |
+| NVIDIA (NVENC on Linux) | CUDA input path exists in the shim, Linux Worker not wired yet | 🔜 An NVIDIA-only PC streams a test pattern for now |
+| Gamepads, HDR, a ghost audio sink, tray icon, `systemd` unit | — | 🔜 Not started (audio currently also plays on the host's speakers) |
+
+**Getting it.** Each CI run on GitHub Actions uploads a `nova-linux-test` artifact containing `nova-linux-test.tar.gz`: `nova-server`, `libnova_vaapi.so`, `test-probe.sh`, a udev rule, a README and checksums. It is built on Ubuntu 24.04 and needs glibc 2.38 or newer plus standard desktop libraries: `libpipewire-0.3`, `libopus`, `libva` + `libva-drm`, and a VA-API driver (`mesa-va-drivers` for AMD, `intel-media-va-driver` for Intel). No NVIDIA library is needed to start.
+
+```bash
+tar xzf nova-linux-test.tar.gz && cd nova-linux-test   # in your home folder, not on a FAT/NTFS stick
+./test-probe.sh            # PASS/FAIL per check; READY (0), PARTIAL = test pattern only (1), NOT READY (2)
+./nova-server              # first start asks for screen-share permission on the desktop
+./nova-server pin 1234     # in a second terminal, with the PIN the client shows
+```
+
+**On an Ubuntu 24.04 live USB** ("Try Ubuntu"), the image leaves out three packages a normal install usually has. `test-probe.sh` reports them; install them and run it again:
+
+```bash
+sudo apt update && sudo apt install libva2 libva-drm2 mesa-va-drivers
+```
+
+**Remote keyboard and mouse** need the bundled udev rule, once:
+
+```bash
+sudo cp 60-nova-uinput.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo modprobe uinput && sudo udevadm trigger
+```
+
+A PC with both an NVIDIA card and integrated Radeon graphics (such as the Ryzen 7000/9000 desktops) needs the **integrated GPU enabled in the BIOS** for now, because that is the encoder Linux can use until NVENC on Linux lands.
+
+---
+
 ## Configuration — `nova.toml`
 
 Auto-generated on first run alongside `nova-server.exe`:
@@ -526,7 +567,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 
 ## System Requirements
 
-- **OS:** Windows 10 1803+ / Windows 11
+- **OS:** Windows 10 1803+ / Windows 11, or Linux as a preview (see [Linux (preview)](#linux-preview))
 - **GPU:** one with a hardware video encoder and its vendor's driver:
   - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
   - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *A Ryzen 7 9800X3D's integrated Radeon streams 4K HDR10 HEVC at about 50 fps; integrated Radeon graphics suit up to 4K60 or 1440p120.*
@@ -577,6 +618,8 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | 17.x | Stream integrity (filler off, repair ladder, keyframe-storm gate), 4K120 HDR10 at ~84 Mbps, controller rumble, duplicate input filtering, Wake-on-LAN, boot monitor-wake fix, non-blocking logger, scheduling priority | ✅ Shipped |
 | 17.x | 4K120 HDR still screens stay sharp: the still-screen keyframe fires only after real motion, not every 10 s on a ticking clock | ✅ Shipped |
 | 17.x | **Beta 3:** AMD AMF and Intel Quick Sync encoders beside NVENC with automatic GPU choice, AV1 capability detection, rate-limited repair keyframes and an H.264 intra-refresh fix on AMD | ✅ Shipped |
+| Linux 0–3 | **Linux host**: protocol core on Linux, PipeWire/portal capture, VA-API encoding, uinput, PipeWire audio; NVENC session split for CUDA input. **Streamed on real hardware** (AMD `radeonsi`, Ubuntu 24.04) | ✅ Preview |
+| Linux 4 | NVENC on Linux, ghost audio sink, gamepads, `systemd` user unit, tray | 🔜 Next |
 | **Split** | **Echo (Xbox + Android clients) moves to its own repository**, so the Store package builds from client-only code and the host can move toward 2.0 independently | 🔜 Next |
 | **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
 | Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |

@@ -1,0 +1,63 @@
+// The handful of CUDA driver API entry points the NVENC CUDA input adapter
+// needs, loaded at run time: nvcuda.dll from System32 on Windows,
+// libcuda.so.1 on Linux. Nothing here is linked — the same rule as NVENC's
+// delay-load (Windows) and dlopen (Linux): Nova must start on a PC with no
+// NVIDIA driver, and a static import of a vendor runtime breaks that.
+//
+// The declarations are the driver API's own (cuda.h, CUDA 12), restricted to
+// what is used; the _v2 entry points are the ones cuda.h maps the plain names
+// to on every 64-bit platform.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace cuda {
+
+typedef int                      CUresult;     // CUDA_SUCCESS = 0
+typedef int                      CUdevice;
+typedef struct CUctx_st*         CUcontext;
+typedef unsigned long long       CUdeviceptr;  // 64-bit builds only
+typedef struct CUarray_st*       CUarray;
+
+enum CUmemorytype { CU_MEMORYTYPE_HOST = 1, CU_MEMORYTYPE_DEVICE = 2, CU_MEMORYTYPE_ARRAY = 3 };
+
+struct CUDA_MEMCPY2D {
+    size_t srcXInBytes, srcY;
+    CUmemorytype srcMemoryType;
+    const void*  srcHost;
+    CUdeviceptr  srcDevice;
+    CUarray      srcArray;
+    size_t       srcPitch;
+    size_t dstXInBytes, dstY;
+    CUmemorytype dstMemoryType;
+    void*        dstHost;
+    CUdeviceptr  dstDevice;
+    CUarray      dstArray;
+    size_t       dstPitch;
+    size_t WidthInBytes, Height;
+};
+
+struct Api {
+    CUresult (*cuInit)(unsigned int);
+    CUresult (*cuDeviceGetCount)(int*);
+    CUresult (*cuDeviceGet)(CUdevice*, int);
+    CUresult (*cuDeviceGetName)(char*, int, CUdevice);
+    CUresult (*cuCtxCreate)(CUcontext*, unsigned int, CUdevice);          // cuCtxCreate_v2
+    CUresult (*cuCtxDestroy)(CUcontext);                                   // cuCtxDestroy_v2
+    CUresult (*cuCtxPushCurrent)(CUcontext);                               // cuCtxPushCurrent_v2
+    CUresult (*cuCtxPopCurrent)(CUcontext*);                               // cuCtxPopCurrent_v2
+    CUresult (*cuMemAllocPitch)(CUdeviceptr*, size_t*, size_t, size_t, unsigned int); // _v2
+    CUresult (*cuMemFree)(CUdeviceptr);                                    // cuMemFree_v2
+    CUresult (*cuMemcpy2D)(const CUDA_MEMCPY2D*);                          // cuMemcpy2D_v2
+    CUresult (*cuGetErrorName)(CUresult, const char**);
+};
+
+// The loaded API, or null when the driver is absent or too old (logged once).
+// cuInit(0) has succeeded on whatever this returns.
+const Api* Driver();
+
+// "CUDA_ERROR_xxx (n)" for logs.
+const char* ErrorName(CUresult r);
+
+} // namespace cuda

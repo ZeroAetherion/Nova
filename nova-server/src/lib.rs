@@ -45,6 +45,8 @@ mod gpu;
 mod hwenc_smoke;
 #[cfg(all(test, windows))]
 mod encode_bench;
+#[cfg(all(test, windows))]
+mod nvenc_cuda_smoke;
 #[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 mod gamepad_mouse;
 #[cfg(windows)]
@@ -850,6 +852,7 @@ pub async fn start_master_network() -> MasterHandles {
         audio_tx.clone(),
         echo_sessions.clone(),
         client_info.clone(),
+        worker_link.clone(),
     ));
 
     // Echo's command surface. Master-side because the Worker owns no sockets
@@ -1674,6 +1677,50 @@ const SEND_DROP_QUIET: Duration = Duration::from_secs(2);
 /// heartbeat cadence.
 const SEND_DROP_HEARTBEAT: Duration = Duration::from_secs(30);
 
+/// The stream to a new client opens on an IDR: the Master drops frames until
+/// it has learned the client's video target, and then refuses to forward a
+/// P-frame until one IDR has gone out. Both of the session's opening IDRs (the
+/// encoder's first frame, and the one requested when the configuration hold
+/// releases) are produced within a frame or two of configuration — so a client
+/// whose first ping lands after them had both dropped, and with an infinite
+/// GOP every later frame was a P-frame that could never open the stream.
+/// A client that re-requests keyframes hid it; `echo-client stream` does not,
+/// and CI caught it (2026-12-17: an Echo session granted, the path open, zero
+/// frames delivered).
+///
+/// So while the Master is discarding P-frames for want of an opening IDR, it
+/// asks the Worker for one -- at most every [`OpeningIdr::RETRY`], since the
+/// answer takes a frame or two to arrive.
+#[derive(Default)]
+struct OpeningIdr {
+    asked_at: Option<Instant>,
+    asks: u32,
+}
+
+impl OpeningIdr {
+    const RETRY: Duration = Duration::from_millis(250);
+
+    /// A P-frame was dropped because no IDR has opened the stream. True when
+    /// a keyframe should be requested now.
+    fn p_frame_dropped(&mut self, now: Instant) -> bool {
+        if self.asked_at.is_some_and(|t| now.duration_since(t) < Self::RETRY) {
+            return false;
+        }
+        self.asked_at = Some(now);
+        self.asks += 1;
+        if self.asks == 1 {
+            println!("🔑 Master: the client's stream has no opening IDR yet — asking the Worker for one");
+        }
+        true
+    }
+
+    /// An IDR is going out; the next opening starts afresh.
+    fn reset(&mut self) {
+        self.asked_at = None;
+        self.asks = 0;
+    }
+}
+
 /// Frames the Master discarded because `RtpSender`'s send thread was
 /// [`rtp::MAX_FRAMES_IN_FLIGHT`] frames behind.
 ///
@@ -1805,6 +1852,9 @@ async fn media_supervisor(
     // Read once a second by the keepalive tick, to answer "is anyone still
     // watching?" — see `session_is_live`. Not on the frame path.
     client_info: Arc<Mutex<Option<rtsp::ClientInfo>>>,
+    // Asks the Worker for a keyframe when the stream cannot open without one
+    // — see `OpeningIdr`.
+    worker_link: WorkerLink,
 ) {
     // 2 ms, not the 500 ms this ran at for Moonlight's sake.
     //
@@ -1858,6 +1908,7 @@ async fn media_supervisor(
     // amplifier rather than a diagnostic.
     let mut audio_send_failed_at: Option<Instant> = None;
     let mut send_drops = SendDropLog::default();
+    let mut opening_idr = OpeningIdr::default();
     loop {
         tokio::select! {
             maybe_pipe = pipe_rx.recv() => {
@@ -1896,8 +1947,14 @@ async fn media_supervisor(
                         }
                         let is_idr = frame_type == 2;
                         if !first_idr_forwarded && !is_idr {
-                            continue; // don't open the stream with a P-frame
+                            // Don't open the stream with a P-frame -- and don't
+                            // wait for an IDR nobody is going to send.
+                            if opening_idr.p_frame_dropped(Instant::now()) {
+                                worker_link.send(ControlMsg::RequestIdr);
+                            }
+                            continue;
                         }
+                        opening_idr.reset();
                         // Encrypt for an Echo session, pass through for
                         // Moonlight. This is the ONLY correct place for the
                         // seal: after the Worker's encoder, before RtpSender
@@ -6284,6 +6341,22 @@ mod tests {
             r.is_due(t0, false);
             assert!(r.duplicate_encoded(60_000, BUDGET, t0 + Duration::from_secs(5)).is_none());
         }
+    }
+
+    #[test]
+    fn a_stream_without_an_opening_idr_asks_for_one_at_a_bounded_rate() {
+        let t0 = Instant::now();
+        let mut o = OpeningIdr::default();
+        // The first dropped P-frame asks at once.
+        assert!(o.p_frame_dropped(t0));
+        // The answer takes a frame or two: no second ask inside RETRY.
+        assert!(!o.p_frame_dropped(t0 + Duration::from_millis(8)));
+        assert!(!o.p_frame_dropped(t0 + Duration::from_millis(249)));
+        // An IDR that never came is asked for again.
+        assert!(o.p_frame_dropped(t0 + Duration::from_millis(250)));
+        // Once an IDR goes out, the next opening (a new Worker) asks at once.
+        o.reset();
+        assert!(o.p_frame_dropped(t0 + Duration::from_millis(260)));
     }
 
     #[test]
