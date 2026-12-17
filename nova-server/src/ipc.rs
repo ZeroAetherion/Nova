@@ -28,19 +28,30 @@
 //! too) is real hardening work still owed — tracked for Phase 4, not done
 //! here. Phase 1's job is proving the transport; don't let that scope creep
 //! into ACL design before the message protocol itself is even validated.
+//!
+//! **Linux (Phase 0, 2026-12-16)** carries the same framing over two Unix
+//! sockets in an owner-only directory — see the `unix` section below. The
+//! message protocol is the platform seam: `send_*`/`recv_*` take any async
+//! stream, so only the lifecycle half (create/accept/connect) is per-platform.
+//! A one-process Linux host can equally join Master and Worker with
+//! `tokio::io::duplex`, which needs nothing from this module at all.
 
 use std::io;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions};
 
+#[cfg(windows)]
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\NovaControl";
+#[cfg(windows)]
 pub const MEDIA_PIPE_NAME: &str = r"\\.\pipe\NovaMedia";
 /// Master → **SYSTEM input helper** (`--system-input-helper`), created only
 /// while the secure desktop is up. Separate from the control pipe because the
 /// peer is a different, short-lived process with a different token — see
 /// `input.rs`'s UIPI note for why that process has to exist at all.
+#[cfg(windows)]
 pub const INPUT_PIPE_NAME: &str = r"\\.\pipe\NovaInput";
 
 /// How long the Worker retries connecting before giving up. Generous: right
@@ -55,6 +66,7 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long Master waits for the SYSTEM input helper — see
 /// [`accept_input_helper`] for why this is far shorter than [`ACCEPT_TIMEOUT`].
+#[cfg(windows)]
 const INPUT_HELPER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 // ── Wire format ─────────────────────────────────────────────────────────────
@@ -860,6 +872,7 @@ pub async fn recv_media(io: &mut (impl AsyncRead + Unpin)) -> io::Result<MediaMs
 
 // ── Pipe lifecycle ──────────────────────────────────────────────────────────
 
+#[cfg(windows)]
 fn server_options() -> ServerOptions {
     let mut opts = ServerOptions::new();
     opts.pipe_mode(PipeMode::Byte).reject_remote_clients(true);
@@ -870,6 +883,7 @@ fn server_options() -> ServerOptions {
 /// Worker process — the child's connect attempt races pipe creation
 /// otherwise (mitigated further by the Worker's own retry loop, but starting
 /// the server first avoids relying on that retry in the common case).
+#[cfg(windows)]
 pub fn create_master_pipes() -> io::Result<(NamedPipeServer, NamedPipeServer)> {
     let control = server_options().create(CONTROL_PIPE_NAME)?;
     let media = server_options().create(MEDIA_PIPE_NAME)?;
@@ -877,6 +891,7 @@ pub fn create_master_pipes() -> io::Result<(NamedPipeServer, NamedPipeServer)> {
 }
 
 /// (Master side) Block until the Worker connects to both pipes, or time out.
+#[cfg(windows)]
 pub async fn accept_worker(control: &NamedPipeServer, media: &NamedPipeServer) -> io::Result<()> {
     tokio::time::timeout(ACCEPT_TIMEOUT, async {
         control.connect().await?;
@@ -889,6 +904,7 @@ pub async fn accept_worker(control: &NamedPipeServer, media: &NamedPipeServer) -
 /// (Master side) Create the input-helper pipe server. Created fresh for each
 /// secure-desktop interlude and dropped when it ends, so a stale helper can
 /// never hold the name — the same create-per-peer model as the Worker pipes.
+#[cfg(windows)]
 pub fn create_input_pipe() -> io::Result<NamedPipeServer> {
     server_options().create(INPUT_PIPE_NAME)
 }
@@ -897,6 +913,7 @@ pub fn create_input_pipe() -> io::Result<NamedPipeServer> {
 /// than [`ACCEPT_TIMEOUT`]: the helper is a bare process with no VDD/capture
 /// bring-up, and a user is waiting to type their PIN — if it hasn't connected
 /// by now, fall back to Worker-side injection rather than stalling input.
+#[cfg(windows)]
 pub async fn accept_input_helper(server: &NamedPipeServer) -> io::Result<()> {
     tokio::time::timeout(INPUT_HELPER_ACCEPT_TIMEOUT, server.connect())
         .await
@@ -909,18 +926,21 @@ pub async fn accept_input_helper(server: &NamedPipeServer) -> io::Result<()> {
 }
 
 /// (Input-helper side) Connect to Master's input pipe.
+#[cfg(windows)]
 pub async fn connect_to_master_input() -> io::Result<NamedPipeClient> {
     open_with_retry(INPUT_PIPE_NAME).await
 }
 
 /// (Worker side) Connect to both pipes Master has already created, retrying
 /// briefly if Master hasn't finished creating them yet.
+#[cfg(windows)]
 pub async fn connect_to_master() -> io::Result<(NamedPipeClient, NamedPipeClient)> {
     let control = open_with_retry(CONTROL_PIPE_NAME).await?;
     let media = open_with_retry(MEDIA_PIPE_NAME).await?;
     Ok((control, media))
 }
 
+#[cfg(windows)]
 async fn open_with_retry(name: &str) -> io::Result<NamedPipeClient> {
     let deadline = Instant::now() + CONNECT_RETRY_TIMEOUT;
     let mut client_opts = ClientOptions::new();
@@ -933,6 +953,191 @@ async fn open_with_retry(name: &str) -> io::Result<NamedPipeClient> {
                 let _ = e; // transient (pipe not created yet / busy) — keep retrying
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+// ── Socket lifecycle (Linux) ────────────────────────────────────────────────
+//
+// Same contract as the pipes above: the Master creates, the Worker connects
+// with a short retry, and the framing is the shared `send_*`/`recv_*`.
+//
+// **Security is the directory, checked rather than assumed.** The sockets live
+// in `$XDG_RUNTIME_DIR/nova` — logind's per-user tmpfs, 0700 — and
+// `prepare_socket_dir` refuses a directory owned by anyone else or open to
+// group/other, so a pre-created `/tmp/nova-<uid>` cannot be used to squat on
+// the name. Every accepted connection's peer UID is then checked against our
+// own (`SO_PEERCRED`) as a second, independent fence. This is the hardening
+// the Windows pipes still owe (their DACL note above).
+//
+// **One Master per directory, by `flock`.** A crashed Master leaves socket
+// files behind, so binding must remove them first — and removing them is only
+// safe when nobody is listening. The lock answers that without connecting to
+// the socket (a probe connection would land in a live Master's accept loop as
+// a bogus Worker). The kernel drops the lock when its holder dies, so a stale
+// file never blocks a restart and a live Master can never be stolen from.
+
+#[cfg(target_os = "linux")]
+pub use unix::*;
+
+#[cfg(target_os = "linux")]
+mod unix {
+    use super::{io, Instant, ACCEPT_TIMEOUT, CONNECT_RETRY_INTERVAL, CONNECT_RETRY_TIMEOUT};
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::{Path, PathBuf};
+    use tokio::net::{UnixListener, UnixStream};
+
+    pub const CONTROL_SOCKET_NAME: &str = "control.sock";
+    pub const MEDIA_SOCKET_NAME: &str = "media.sock";
+    const MASTER_LOCK_NAME: &str = "master.lock";
+
+    fn our_uid() -> u32 {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    /// Where the sockets live: `$XDG_RUNTIME_DIR/nova`, or `<tmp>/nova-<uid>`
+    /// when there is no runtime dir (a system service outside a login
+    /// session). The fallback is only safe because `prepare_socket_dir`
+    /// verifies ownership and mode before anything is bound in it.
+    pub fn socket_dir() -> PathBuf {
+        match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(d) if !d.is_empty() => PathBuf::from(d).join("nova"),
+            _ => std::env::temp_dir().join(format!("nova-{}", our_uid())),
+        }
+    }
+
+    /// Create `dir` owner-only (0700), or adopt an existing one only if it is
+    /// a real directory (not a symlink), owned by us, with no group/other bits.
+    pub fn prepare_socket_dir(dir: &Path) -> io::Result<()> {
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+        if meta.uid() != our_uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is owned by uid {}, not us ({})", dir.display(), meta.uid(), our_uid()),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is open to other users (mode {:o}) — refusing to put IPC sockets in it", dir.display(), meta.mode() & 0o777),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The Master's listening sockets, plus the lock that makes it the only
+    /// Master for this directory. Dropping it releases the lock.
+    pub struct MasterSockets {
+        control: UnixListener,
+        media: UnixListener,
+        _lock: File,
+    }
+
+    /// (Master side) Bind both sockets in [`socket_dir`].
+    pub fn create_master_sockets() -> io::Result<MasterSockets> {
+        create_master_sockets_in(&socket_dir())
+    }
+
+    /// (Master side) Bind both sockets in `dir`. Fails with `AddrInUse` while
+    /// another Master holds the directory.
+    pub fn create_master_sockets_in(dir: &Path) -> io::Result<MasterSockets> {
+        prepare_socket_dir(dir)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(MASTER_LOCK_NAME))?;
+        // SAFETY: a valid, open descriptor; LOCK_NB makes this non-blocking.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("another Nova Master owns {}", dir.display()),
+                )
+            } else {
+                err
+            });
+        }
+        // Holding the lock: any socket file here belongs to a dead Master.
+        let bind = |name: &str| -> io::Result<UnixListener> {
+            let path = dir.join(name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            UnixListener::bind(&path)
+        };
+        Ok(MasterSockets {
+            control: bind(CONTROL_SOCKET_NAME)?,
+            media: bind(MEDIA_SOCKET_NAME)?,
+            _lock: lock,
+        })
+    }
+
+    /// Accept one connection and refuse it unless it comes from our own UID.
+    async fn accept_own_uid(listener: &UnixListener) -> io::Result<UnixStream> {
+        let (stream, _) = listener.accept().await?;
+        let peer = stream.peer_cred()?.uid();
+        if peer != our_uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("IPC peer is uid {peer}, not us ({}) — dropped", our_uid()),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// (Master side) Wait for the Worker on both sockets, or time out.
+    /// Returns `(control, media)`; the listeners stay bound for the next
+    /// Worker, as the Windows Master re-creates its pipes per Worker.
+    pub async fn accept_worker(sockets: &MasterSockets) -> io::Result<(UnixStream, UnixStream)> {
+        tokio::time::timeout(ACCEPT_TIMEOUT, async {
+            let control = accept_own_uid(&sockets.control).await?;
+            let media = accept_own_uid(&sockets.media).await?;
+            Ok((control, media))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "worker did not connect to both IPC sockets in time"))?
+    }
+
+    /// (Worker side) Connect to both of the Master's sockets in [`socket_dir`].
+    pub async fn connect_to_master() -> io::Result<(UnixStream, UnixStream)> {
+        connect_to_master_in(&socket_dir()).await
+    }
+
+    /// (Worker side) Connect to both sockets in `dir`, retrying briefly while
+    /// the Master is still binding them.
+    pub async fn connect_to_master_in(dir: &Path) -> io::Result<(UnixStream, UnixStream)> {
+        let control = connect_with_retry(&dir.join(CONTROL_SOCKET_NAME)).await?;
+        let media = connect_with_retry(&dir.join(MEDIA_SOCKET_NAME)).await?;
+        Ok((control, media))
+    }
+
+    async fn connect_with_retry(path: &Path) -> io::Result<UnixStream> {
+        let deadline = Instant::now() + CONNECT_RETRY_TIMEOUT;
+        loop {
+            match UnixStream::connect(path).await {
+                Ok(s) => return Ok(s),
+                // Not bound yet / stale file from a dead Master: keep retrying.
+                Err(_) if Instant::now() < deadline => tokio::time::sleep(CONNECT_RETRY_INTERVAL).await,
+                Err(e) => return Err(e),
+            }
         }
     }
 }
@@ -981,7 +1186,9 @@ mod tests {
     // Distinct pipe names per test so `cargo test`'s parallel test threads
     // don't fight over the same real pipe names this module also exports as
     // the production constants.
+    #[cfg(windows)]
     const TEST_CONTROL: &str = r"\\.\pipe\NovaControlTest-round-trip";
+    #[cfg(windows)]
     const TEST_MEDIA: &str = r"\\.\pipe\NovaMediaTest-round-trip";
 
     /// End-to-end proof of the transport this module is for: a server task
@@ -992,6 +1199,7 @@ mod tests {
     /// descriptor, `CreateProcessAsUserW`) — those are proven by live
     /// deployment once the Worker actually does something (Phase 2+); this
     /// proves the framing/message logic can't be the thing that's wrong.
+    #[cfg(windows)]
     #[tokio::test]
     async fn control_pipe_round_trip() {
         let control_server = server_options().create(TEST_CONTROL).expect("create control pipe");
@@ -1012,6 +1220,80 @@ mod tests {
         assert_eq!(reply, ControlMsg::Stop);
 
         server_task.await.expect("server task panicked");
+    }
+
+    // ── Unix sockets (Linux) ────────────────────────────────────────────────
+
+    /// A fresh, not-yet-existing directory per test, so parallel tests never
+    /// share sockets or a lock.
+    #[cfg(target_os = "linux")]
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        std::env::temp_dir().join(format!(
+            "nova-ipc-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            N.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// The Linux twin of `control_pipe_round_trip`: the same create → accept /
+    /// connect / send / recv path, plus a media frame on the second socket.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unix_socket_round_trip() {
+        let dir = unique_test_dir("round-trip");
+        let sockets = create_master_sockets_in(&dir).expect("bind sockets");
+
+        let server_task = tokio::spawn(async move {
+            let (mut control, mut media) = accept_worker(&sockets).await.expect("accept worker");
+            let msg = recv_control(&mut control).await.expect("recv WorkerReady");
+            assert_eq!(msg, ControlMsg::WorkerReady);
+            let frame = recv_media(&mut media).await.expect("recv frame");
+            assert_eq!(frame, MediaMsg::VideoFrame { frame_index: 1, frame_type: 2, data: vec![1, 2, 3] });
+            send_control(&mut control, &ControlMsg::Stop).await.expect("send Stop");
+        });
+
+        let (mut control, mut media) = connect_to_master_in(&dir).await.expect("connect");
+        send_control(&mut control, &ControlMsg::WorkerReady).await.expect("send WorkerReady");
+        send_media(&mut media, &MediaMsg::VideoFrame { frame_index: 1, frame_type: 2, data: vec![1, 2, 3] })
+            .await
+            .expect("send frame");
+        assert_eq!(recv_control(&mut control).await.expect("recv Stop"), ControlMsg::Stop);
+
+        server_task.await.expect("server task panicked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second Master is refused while the first lives, and the first one's
+    /// leftover socket files do not block the next Master once it is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_one_master_owns_a_socket_dir() {
+        let dir = unique_test_dir("single");
+        let first = create_master_sockets_in(&dir).expect("first master");
+        let err = create_master_sockets_in(&dir).err().expect("second master must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        drop(first); // socket files stay behind, as after a crash
+        assert!(dir.join(CONTROL_SOCKET_NAME).exists());
+        let _third = create_master_sockets_in(&dir).expect("stale files are reclaimed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory other users can reach is refused rather than adopted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_world_readable_socket_dir_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("perms");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = prepare_socket_dir(&dir).err().expect("0755 must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_socket_dir(&dir).expect("0700 is accepted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

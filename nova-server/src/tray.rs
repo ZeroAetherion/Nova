@@ -65,41 +65,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
 
-/// Commands the rest of the process can send to the tray thread.
-pub enum TrayCmd {
-    /// Update the tray tooltip to show a status string (e.g., "Pairing…").
-    Notify(String, String),
-    /// Immediately open the PIN + device-name dialog (triggered by getservercert
-    /// so the dialog is already showing before clientchallenge arrives — avoids
-    /// any client-side HTTP response timeout).  No-op if a PIN is already waiting.
-    OpenPairDialog,
-    /// Force the tray thread to exit.
-    Quit,
-}
-
-/// A user-initiated action from the tray menu, for the owning process to carry
-/// out — see this module's header for why the tray never performs these itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    /// "End Stream": end the live session — whichever kind it is — and put the
-    /// desktop back on the physical monitor. One press, the whole way down.
-    /// Already confirmed with the user by the time this is sent.
-    EndStream,
-    /// "Release Display" — the same menu item, relabelled for the state where
-    /// there is no session left but the virtual display is still held.
-    ///
-    /// That state is not reached by ending a stream deliberately (which now
-    /// tears down in one press); it is what a client that vanishes leaves
-    /// behind. A client that disconnects without a `/cancel` — the ordinary
-    /// "just close the app" flow — suspends the display rather than releasing
-    /// it, so a fast reconnect stays fast. Without this entry the only ways
-    /// back were to wait out `[stream] idle_teardown_secs` or connect another
-    /// client.
-    ReleaseDisplay,
-    /// "Clear Paired Devices": drop every entry from the trust store, on disk
-    /// and in memory. Already confirmed with the user by the time this is sent.
-    ClearPairedDevices,
-}
+// `TrayCmd` and `TrayAction` live in `tray_types.rs` (Linux Phase 0): pairing
+// sends `TrayCmd`s and the host loops consume `TrayAction`s on both platforms,
+// whatever draws the icon. Re-exported so `crate::tray::X` paths are unchanged.
+pub use crate::tray_types::{TrayAction, TrayCmd};
 
 /// How long a pairing status message owns the tooltip before the live
 /// stream summary takes it back. Long enough to read; short enough that a

@@ -37,13 +37,33 @@ url = "2"
 rusty_enet = "0.4"
 socket2 = "0.5"
 reed-solomon-erasure = "6"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml  = "0.8"
+# Echo side-channel wire format (echo_rpc.rs). Pure Rust, no native linkage —
+# it does not touch the NVENC/DXGI link line. Used ONLY on the control channel
+# (human/UI cadence), never on the frame path; see echo_rpc's module docs for
+# why the RPC gets a real parser while the media paths stay hand-rolled.
+serde_json = "1"
+rsa = "0.9.10"
+rustls = "0.23.40"
+tokio-rustls = "0.26.4"
+rustls-pki-types = "1.14.1"
+# Already in the tree via rustls — direct dep only for EndEntityCert::verify_signature,
+# which checks the client's RSA signature over the pairing secret (Apollo crypto::verify256).
+rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
+igd-next = { version = "0.17.1", default-features = false, features = ["aio_tokio"] }
+
+# ── Windows host ─────────────────────────────────────────────────────────────
+# Everything the Windows backends link against: capture, the NVENC/AMF/QSV
+# shim's device, ViGEm, the tray, WASAPI + Opus. Gated so a Linux build of the
+# protocol core compiles none of it (see src/linux/mod.rs).
+[target.'cfg(windows)'.dependencies]
 # Opus encoder for the GameStream audio stream (builds bundled libopus via cmake)
 audiopus = "0.2"
-clap = { version = "4", features = ["derive"] }
 # Virtual Xbox 360 controller via ViGEmBus, for split-seat gamepad passthrough
 # (input.rs). Requires the ViGEmBus driver to be installed on the host.
 vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
-
 # Windows DXGI + NVENC + WGC
 windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
@@ -121,21 +141,14 @@ windows = { version = "0.58", features = [
 # System tray icon + native right-click context menu (handles all Win32 quirks
 # — message pump, SetForegroundWindow, NOTIFYICON_VERSION_4 — internally).
 tray-icon = "0.14"
-serde = { version = "1", features = ["derive"] }
-toml  = "0.8"
-# Echo side-channel wire format (echo_rpc.rs). Pure Rust, no native linkage —
-# it does not touch the NVENC/DXGI link line. Used ONLY on the control channel
-# (human/UI cadence), never on the frame path; see echo_rpc's module docs for
-# why the RPC gets a real parser while the media paths stay hand-rolled.
-serde_json = "1"
-rsa = "0.9.10"
-rustls = "0.23.40"
-tokio-rustls = "0.26.4"
-rustls-pki-types = "1.14.1"
-# Already in the tree via rustls — direct dep only for EndEntityCert::verify_signature,
-# which checks the client's RSA signature over the pairing secret (Apollo crypto::verify256).
-rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
-igd-next = { version = "0.17.1", default-features = false, features = ["aio_tokio"] }
+
+# ── Linux host ───────────────────────────────────────────────────────────────
+# Phase 0 needs only libc (getuid for the IPC socket directory's ownership
+# check). Already in the lockfile via tokio/mio, so this adds an edge, not a
+# crate. PipeWire, zbus, ksni and the VA-API/NVENC shim arrive with the
+# backends that use them; every vendor runtime is dlopen'd, never linked.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 cc = "1.0"

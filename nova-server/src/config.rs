@@ -369,10 +369,18 @@ impl Default for NovaConfig {
     }
 }
 
+/// The project's issue tracker.
+///
+/// A constant rather than only a config default, so a `nova.toml` that predates
+/// `[bugreport]` — or one where the field was blanked — still files against
+/// somewhere real instead of building a URL with an empty owner. (Moved here
+/// from `bugreport.rs`, which re-exports it as `DEFAULT_REPOSITORY`.)
+pub const DEFAULT_BUG_REPOSITORY: &str = "Zero19-85/Nova";
+
 impl Default for BugReportConfig {
     fn default() -> Self {
         Self {
-            repository: crate::bugreport::DEFAULT_REPOSITORY.into(),
+            repository: DEFAULT_BUG_REPOSITORY.into(),
             // Empty = the user's Desktop, resolved at report time. Not resolved
             // here: a Worker respawned under the SYSTEM fallback has no user
             // profile, and a path baked in at startup would point at whichever

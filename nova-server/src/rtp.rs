@@ -4,6 +4,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use reed_solomon_erasure::galois_8::ReedSolomon;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
@@ -712,9 +713,12 @@ fn tx_worker(socket: UdpSocket, rx: Receiver<TxCmd>, buf_tx: SyncSender<Vec<u8>>
     // HIGHEST (one notch below the capture thread's TIME_CRITICAL): the
     // pacing spins must not be preempted by background threads, but must
     // never starve capture/encode either.
+    #[cfg(windows)]
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    // Linux: left at the default policy until the host's scheduling work
+    // (rtkit / RLIMIT_NICE) lands with the rest of `priority.rs`'s equivalent.
 
     let mut eng = TxEngine::new(socket);
     while let Ok(cmd) = rx.recv() {

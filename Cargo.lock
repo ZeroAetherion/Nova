@@ -1859,6 +1859,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "igd-next",
+ "libc",
  "mdns-sd",
  "nova-core",
  "rand 0.8.6",

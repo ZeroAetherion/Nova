@@ -104,6 +104,57 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
+## 2026-12-16 (late): **Linux port, Phase 0 — the protocol core builds and tests on Linux** (branch `feat/linux-phase0`)
+
+**Decisions (operator, 2026-12-16):** VA-API through a minimal FFmpeg
+(VA-API encoders only) inside a `dlopen`'d `libnova_vaapi.so`, behind the
+shim's `NovaHwEncoder` seam (IDR-only repairs under the existing 250 ms gate);
+NVENC on Linux via CUDA after the `shim.cpp` NVENC split is done **on Windows
+first**; KDE Plasma + GNOME (Wayland, portal capture) first, gamescope/SteamOS
+later via KMS; ONE process on Linux (Master tasks + Worker thread), with only a
+small `CAP_SYS_ADMIN` `nova-kms` helper passing DMA-BUFs over `SCM_RIGHTS`.
+No Linux test box yet, so **the bar is CI on `ubuntu-24.04`**.
+
+**What Phase 0 did:** pairing, RTSP, ENet control, RTP + FEC, QoS, Echo, UPnP
+and IPC now compile and pass their tests on Linux (190 tests). Windows
+behaviour is unchanged (same 267 test functions, delay-load check intact). The layout, which
+`nova-server/src/linux/mod.rs` documents in full:
+- **Neutral types moved out, re-exported in place:** `encoder_state.rs`
+  (Codec, EncoderConfig, bitrate/congestion/storm atomics, AV1 offer),
+  `input_types.rs` (ControllerInput, MouseButton), `tray_types.rs` (TrayCmd,
+  TrayAction); `DEFAULT_BUG_REPOSITORY` now lives in `config.rs`. Every
+  `crate::encoder::X` / `input::X` / `tray::X` path is unchanged on Windows.
+- **Linux twins at the same crate path** (`#[path]` in `lib.rs`):
+  `src/linux/{encoder,input,tray,wol,mic}.rs`, stubs today. **Linux
+  `RFI_ENABLED` is `false`** (VA-API has none; must become per-backend when
+  NVENC-on-CUDA arrives).
+- **Mostly-neutral files gated item by item:** `app_launcher.rs`, `rtp.rs`
+  (send-thread priority), `ipc.rs`, `lib.rs` (the Master/Worker/`run()` loops
+  are `#[cfg(windows)]`; StaticRefine, StillKeyframe, SendDropLog,
+  detach-grace, frame-deadline logic and their tests stay portable). Linux has
+  a crate-level `allow(dead_code)` **until the Linux Master calls the core —
+  remove it then.**
+- **`ipc.rs` Unix transport:** sockets in `$XDG_RUNTIME_DIR/nova`
+  (fallback `<tmp>/nova-<uid>`), adopted only if a real dir, owned by us,
+  mode `0700`; peer UID checked on every accept (`SO_PEERCRED`); one Master
+  per dir by `flock` (stale sockets reclaimed safely, a live Master never
+  stolen — no probe connection). `send_*`/`recv_*` were already generic.
+- **Build:** `windows`, `vigem-client`, `tray-icon`, `audiopus` are
+  `cfg(windows)` deps; Linux adds only `libc` (already in the lockfile).
+  `build.rs` builds nothing off Windows. The Linux binary prints that it has
+  nothing to host and exits 1 (`--version` exits 0).
+- **CI `linux` job** (independent of the release): installs the PipeWire, DRM,
+  VA-API, libclang and cmake headers for later phases, runs
+  `cargo test -p nova-core -p nova-server`, builds release, and **fails if
+  `readelf -d` shows `libnvidia-encode`, `libcuda` or `libva*` as NEEDED**:
+  the Linux twin of the NVENC delay-load rule. Vendor runtimes are `dlopen`'d.
+- **Local Linux checks:** WSL Ubuntu on the dev box has rustup (no sudo); use
+  `CARGO_TARGET_DIR=$HOME/nova-linux-target` and `cargo +1.96.0` against the
+  `/mnt/c` checkout.
+
+**Next (Phase 1):** run the Master on Linux with a fake test-pattern Worker
+joined by `tokio::io::duplex`, to prove pairing/mDNS/RTSP/Echo end to end.
+
 ## 2026-12-16 (later): **AMD AMF + Intel VPL encoders** (AMF CONFIRMED on hardware, VPL awaiting hardware) + **Nova 2.0 is back on**
 
 **Status first.** Nova 2.0 (multi-seat concurrent Windows sessions with

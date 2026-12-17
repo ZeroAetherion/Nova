@@ -119,20 +119,10 @@ const MODIFIER_CTRL: u8 = 0x02;
 const MODIFIER_ALT: u8 = 0x04;
 const MODIFIER_META: u8 = 0x08;
 
-/// Public so `gamepad_mouse` can inspect a pad frame before it reaches the
-/// virtual controller, and synthesise a neutral one to replace it.
-#[derive(Debug, Clone, Copy)]
-pub struct ControllerInput {
-    pub controller_number: u8,
-    pub active_gamepad_mask: u16,
-    pub button_flags: u16,
-    pub left_trigger: u8,
-    pub right_trigger: u8,
-    pub left_stick_x: i16,
-    pub left_stick_y: i16,
-    pub right_stick_x: i16,
-    pub right_stick_y: i16,
-}
+// `ControllerInput` and `MouseButton` live in `input_types.rs` (Linux Phase 0)
+// so `gamepad_mouse` and the Linux input backend share them; re-exported so
+// every `crate::input::X` path is unchanged.
+pub use crate::input_types::{ControllerInput, MouseButton};
 
 /// Parse the payload of a 0x0206 INPUT_DATA message (i.e. everything after
 /// the `[u16 type][u16 len]` control envelope header) as a
@@ -1746,13 +1736,6 @@ mod tests {
 // than duplicated there because every one of these has an invariant attached to
 // it — the desktop resync in `send_mouse_input`, the relative-motion rule below
 // — and a second copy is a second place for those to drift.
-
-/// Which mouse button a controller trigger stands in for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MouseButton {
-    Left,
-    Right,
-}
 
 /// Press or release a mouse button, addressed by name rather than by an
 /// NV_MOUSE_BUTTON_PACKET. Same injection path as a real client click,
