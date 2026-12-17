@@ -29,8 +29,21 @@ const PIN_SOCKET_NAME: &str = "pin.sock";
 /// How long a connecting Worker has to say `WorkerReady`.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run the host until SIGINT or SIGTERM. Returns the exit code.
+/// Run the host until SIGINT, SIGTERM or the tray's Quit. Returns the exit
+/// code: 0, 1 when it could not start, or
+/// [`super::service::EXIT_ALREADY_RUNNING`].
 pub fn run() -> i32 {
+    // Before the log opens: a second start must not write its banner into
+    // the running host's log. (The socket lock in `serve` is the real guard.)
+    if is_running() {
+        eprintln!(
+            "ℹ️  A Nova host is already running for this user — look for its icon by the clock. Its log: {}",
+            crate::debug::log_path().display()
+        );
+        return super::service::EXIT_ALREADY_RUNNING;
+    }
+    // First: everything after this line also lands in nova.log.
+    crate::debug::init_debug_logger();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -56,8 +69,12 @@ async fn serve() -> i32 {
     let sockets = match ipc::create_master_sockets_in(&dir) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-            eprintln!("❌ A Nova host is already running for this user ({}).", dir.display());
-            return 1;
+            eprintln!(
+                "ℹ️  A Nova host is already running for this user ({}) — look for its icon by the \
+                 clock, or run `nova-server service status`.",
+                dir.display()
+            );
+            return super::service::EXIT_ALREADY_RUNNING;
         }
         Err(e) => {
             eprintln!("❌ Could not create the IPC sockets in {}: {e}", dir.display());
@@ -84,15 +101,39 @@ async fn serve() -> i32 {
     let handles = crate::start_master_network().await;
 
     let (pin_tx, pin_rx) = mpsc::unbounded_channel();
+    // The tray's pairing dialog answers through the same channel as
+    // `nova-server pin`.
+    crate::tray::set_pin_sender(pin_tx.clone());
     tokio::spawn(serve_pins(pin_listener, pin_tx));
     tokio::spawn(adopt_workers(sockets, handles));
-    let worker = tokio::spawn(worker::run(dir, pin_rx, backend));
+    let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
+    tokio::spawn(crate::tray::run(tray_tx));
+    let (action_tx, action_rx) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(worker::run(dir, pin_rx, action_rx, backend));
+    let quit = async move {
+        while let Some(request) = tray_rx.recv().await {
+            match request {
+                crate::tray::Request::Quit => return,
+                crate::tray::Request::Master(action) => {
+                    let _ = action_tx.send(action);
+                }
+            }
+        }
+        // No tray (no session bus): never quits from here.
+        std::future::pending::<()>().await
+    };
 
     tokio::select! {
         signal = wait_for_signal() => println!("🛑 {signal} — stopping"),
         _ = worker => println!("🛑 The Worker stopped — stopping"),
+        _ = quit => println!("🛑 Quit from the tray — stopping"),
     }
     0
+}
+
+/// A host answers on its PIN socket while it runs.
+pub(super) fn is_running() -> bool {
+    std::os::unix::net::UnixStream::connect(ipc::socket_dir().join(PIN_SOCKET_NAME)).is_ok()
 }
 
 /// Which GPU encoder `[stream] encoder` lets the host use. Windows' names are

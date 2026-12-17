@@ -20,10 +20,12 @@ mkdir -p "$stage"
 
 install -m 0755 "$bin_dir/nova-server"       "$stage/nova-server"
 install -m 0755 "$bin_dir/libnova_vaapi.so"  "$stage/libnova_vaapi.so"
+# The launcher icon (binary: copied as is, unlike the text below).
+install -m 0644 "$repo/nova-server/packaging/linux/nova.png" "$stage/nova.png"
 # A Windows checkout may carry CRLF text; the bundle never does. The nova-*.sh
 # helpers and "Nova Setup.desktop" are the click-to-run versions of what the
 # README says to type (see nova-setup.sh).
-scripts="test-probe.sh nova-setup.sh nova-host.sh nova-pair.sh nova-probe.sh"
+scripts="test-probe.sh nova-setup.sh nova-host.sh nova-pair.sh nova-probe.sh nova-log.sh nova-uninstall.sh"
 for f in $scripts nova-term.sh 60-nova-uinput.rules README-test.txt "Nova Setup.desktop"; do
     case "$f" in
         README-test.txt) dst=README.txt ;;
@@ -49,7 +51,7 @@ os=$( . /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s)
 } > "$stage/BUILD-INFO.txt"
 
 (cd "$stage" && sha256sum nova-server libnova_vaapi.so $scripts nova-term.sh "Nova Setup.desktop" \
-    60-nova-uinput.rules README.txt BUILD-INFO.txt > SHA256SUMS)
+    60-nova-uinput.rules nova.png README.txt BUILD-INFO.txt > SHA256SUMS)
 
 tar -C "$out_dir" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out_dir/$name.tar.gz" "$name"
 cat "$stage/BUILD-INFO.txt"

@@ -79,6 +79,13 @@ kill -TERM "$HOST"
 wait "$HOST"
 trap dump_host_log EXIT
 grep -q "SIGTERM — stopping" "$WORK/host.log"
+# The same run, in the host's own log file (each line time-stamped there).
+LOG=$("$BIN/nova-server" log-path)
+[ "$LOG" = "$NOVA_DATA_DIR/nova.log" ] || { echo "::error::log-path says $LOG"; exit 1; }
+for want in "Video: streaming the test pattern" "Worker: streaming" "SIGTERM — stopping"; do
+  grep -q "$want" "$LOG" || { echo "::error::nova.log lacks: $want"; tail -n 40 "$LOG"; exit 1; }
+done
+echo "nova.log: $(wc -l < "$LOG") lines, all of the run"
 cp "$WORK/echo.h264" "$WORK/gamestream.h264" "${E2E_KEEP:-$WORK}/" 2>/dev/null || true
 echo
 echo "✅ Linux end-to-end passed"

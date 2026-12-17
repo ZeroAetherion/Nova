@@ -79,9 +79,14 @@ const STATS_EVERY: Duration = Duration::from_secs(10);
 
 /// Run the Worker for the life of the process, reconnecting whenever the
 /// Master drops it (as the Windows service respawns a Worker).
-pub async fn run(dir: PathBuf, mut pins: mpsc::UnboundedReceiver<PinEntry>, backend: Arc<Backend>) {
+pub async fn run(
+    dir: PathBuf,
+    mut pins: mpsc::UnboundedReceiver<PinEntry>,
+    mut tray: mpsc::UnboundedReceiver<crate::tray::TrayAction>,
+    backend: Arc<Backend>,
+) {
     loop {
-        match serve(&dir, &mut pins, &backend).await {
+        match serve(&dir, &mut pins, &mut tray, &backend).await {
             Ok(()) => {
                 println!("🛑 Worker: the Master asked the Worker to stop");
                 return;
@@ -126,12 +131,26 @@ struct Counters {
     /// Encoded bytes this second, for the QoS probe.
     second_bytes: u64,
     second_since: Instant,
+    /// Frames and bytes since the last `crate::stats` sample (the tray).
+    stat_frames: u32,
+    stat_bytes: u64,
+    stat_since: Instant,
 }
 
 impl Counters {
     fn new() -> Self {
         let now = Instant::now();
-        Self { frames: 0, idrs: 0, bytes: 0, since: now, second_bytes: 0, second_since: now }
+        Self {
+            frames: 0,
+            idrs: 0,
+            bytes: 0,
+            since: now,
+            second_bytes: 0,
+            second_since: now,
+            stat_frames: 0,
+            stat_bytes: 0,
+            stat_since: now,
+        }
     }
 
     fn count(&mut self, bytes: usize, idr: bool) {
@@ -139,6 +158,14 @@ impl Counters {
         self.idrs += u64::from(idr);
         self.bytes += bytes as u64;
         self.second_bytes += bytes as u64;
+        self.stat_frames += 1;
+        self.stat_bytes += bytes as u64;
+        let elapsed = self.stat_since.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let target = encoder::get_stream_bitrate_kbps().max(0) as u32;
+            crate::stats::sample(self.stat_frames, self.stat_bytes, elapsed.as_millis() as u64, target);
+            (self.stat_frames, self.stat_bytes, self.stat_since) = (0, 0, Instant::now());
+        }
     }
 
     fn maybe_log(&mut self, last_index: u32) {
@@ -684,6 +711,7 @@ impl HwStream {
 async fn serve(
     dir: &std::path::Path,
     pins: &mut mpsc::UnboundedReceiver<PinEntry>,
+    tray: &mut mpsc::UnboundedReceiver<crate::tray::TrayAction>,
     backend: &Arc<Backend>,
 ) -> io::Result<()> {
     let (control, mut media) = ipc::connect_to_master_in(dir).await?;
@@ -746,6 +774,17 @@ async fn serve(
                         qos.reset();
                         match start_session(backend, &cs, &audio_tx) {
                             Ok(s) => {
+                                // The tray's state and menu.
+                                if let ControlMsg::WorkerConfigured(c) = s.configured() {
+                                    crate::stats::session_started(
+                                        c.width,
+                                        c.height,
+                                        c.fps,
+                                        codec_of(c.codec),
+                                        c.is_hdr,
+                                        cs.bitrate_kbps,
+                                    );
+                                }
                                 ticker = frame_ticker(s.fps);
                                 ipc::send_control(&mut wr, &s.configured()).await?;
                                 stream = Some(s);
@@ -793,6 +832,7 @@ async fn serve(
                         }
                     }
                     ControlMsg::Deactivate { cancelled } => {
+                        crate::stats::session_ended();
                         if stream.take().is_some() {
                             crate::input::release_all();
                             encoder::reset_requests();
@@ -800,10 +840,9 @@ async fn serve(
                             println!("⏹️  Worker: session {}", if cancelled { "ended" } else { "suspended" });
                         }
                     }
-                    ControlMsg::OpenPairDialog => {
-                        println!("🔑 A device wants to pair. Enter the PIN it shows with:");
-                        println!("       nova-server pin <PIN> [device name]");
-                    }
+                    // A client asked to pair: the PIN dialog (the tray's), or
+                    // the command to type when there is no desktop to show it.
+                    ControlMsg::OpenPairDialog => crate::tray::open_pair_dialog(),
                     ControlMsg::InjectInput(bytes) => crate::input::handle_input_packet(&bytes),
                     // Echo's decoded-up-to watermark: NVENC's long-term
                     // reference repairs use it (VA-API has none; ignored there).
@@ -811,6 +850,14 @@ async fn serve(
                     ControlMsg::Stop => break Ok(()),
                     _ => {}
                 }
+            }
+            Some(action) = tray.recv() => {
+                use crate::tray::TrayAction;
+                let msg = match action {
+                    TrayAction::EndStream | TrayAction::ReleaseDisplay => ControlMsg::EndSession,
+                    TrayAction::ClearPairedDevices => ControlMsg::ClearPaired,
+                };
+                ipc::send_control(&mut wr, &msg).await?;
             }
             Some((pin, device)) = pins.recv() => {
                 println!("🔑 Worker: PIN entered for \"{device}\" — relaying to the Master");
@@ -854,5 +901,6 @@ async fn serve(
         }
     };
     reader.abort();
+    crate::stats::session_ended();
     result
 }

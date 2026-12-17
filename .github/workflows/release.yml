@@ -338,6 +338,17 @@ jobs:
             exit $rc
           '
 
+      # The tray icon on a private session bus with a stand-in tray host
+      # (StatusNotifierWatcher): it registers, its properties and its dbusmenu
+      # layout read back, and a click reaches the host. Then systemd itself
+      # checks the start-at-sign-in unit Nova writes.
+      - name: Tray icon and sign-in unit
+        timeout-minutes: 5
+        run: |
+          export NOVA_DATA_DIR=$(mktemp -d) XDG_CONFIG_HOME=$(mktemp -d)
+          dbus-run-session -- cargo test --locked -p nova-server --lib tray_live -- --ignored --nocapture
+          cargo test --locked -p nova-server --lib systemd_accepts_the_unit -- --ignored --nocapture
+
       # The Linux host as a user runs it: the real Master and its Worker over
       # the Unix-socket IPC, the Worker on the test pattern (no GPU). mDNS,
       # pairing (PIN via `nova-server pin`), an Echo session and a GameStream
@@ -354,6 +365,7 @@ jobs:
       - name: Package the Linux test bundle
         run: |
           bash .github/scripts/package_linux_test.sh target/release dist/linux
+          for f in dist/linux/nova-linux-test/*.sh; do bash -n "$f"; done
           sh dist/linux/nova-linux-test/test-probe.sh || [ $? -eq 1 ]
 
       - name: Upload the Linux test bundle

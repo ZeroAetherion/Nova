@@ -26,6 +26,9 @@ mod config;
 mod control;
 #[cfg(windows)]
 pub mod debug; // pub so nova-server binary can call init_debug_logger() during --install/--uninstall
+#[cfg(target_os = "linux")]
+#[path = "linux/log.rs"]
+pub mod debug;
 /// Everything built for Echo, Nova's own native client: the control/telemetry
 /// RPC on port 48011 (`echo::rpc`) and WAN/NAT-traversal primitives
 /// (`echo::wan`). Master-side by necessity — see the module docs. Public so a

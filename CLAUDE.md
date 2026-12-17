@@ -104,7 +104,80 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-17 (latest): **Linux port, Phase 4 — NVENC on Linux, the ghost sink, click-to-run helpers** (branch `feat/linux-phase4`)
+## 2026-12-17 (latest): **Linux port, Phase 5 — nova.log, the tray icon, start at sign-in, a per-user install** (branch `feat/linux-phase5`)
+
+Phase 4 merged as PR #14 (`71b9bc7`). **Phase 4 streamed on real hardware the
+same day:** the operator booted the Ubuntu 24.04 live USB with **Secure Boot
+off and NVIDIA's proprietary driver installed** and the screen streamed
+cleanly. Not captured: the log (so which encoder `auto` chose is inferred —
+it probes NVENC first — not read), the ghost sink, and audio. That is why
+this phase starts with a log file.
+
+- **`nova.log` (`src/linux/log.rs`, mounted as `crate::debug`).** The host
+  writes `data_dir()/nova.log` (`~/.config/nova/nova.log`; `nova-server
+  log-path` prints it). Windows' design, for Windows' reason: fds 1 and 2 are
+  `dup2`'d onto a pipe (`O_CLOEXEC`, 1 MiB), `nova-log-drain` fills an 8 MB
+  backlog, `nova-log-writer` alone touches the file — **no printing thread
+  ever waits on the disk**. Redirecting the fds, not `println!`, also catches
+  the C++ NVENC shim and FFmpeg in `libnova_vaapi.so`. Differences from
+  Windows: every line in the file starts with local `HH:MM:SS.mmm`; output is
+  still copied to the old stdout (Nova Host's terminal, or the journal under
+  systemd); `flush_log` may ask the pipe `FIONREAD` (Linux does not serialise
+  it behind the blocked read, unlike the 2026-11-15 Windows hang). 16 MB
+  rotation, 2 generations, file mode 0600. Only the host logs to the file;
+  `pin`/`probe`/`browse` print. `linux::main` flushes before exit.
+- **Tray (`src/linux/tray.rs`).** A StatusNotifierItem +
+  `com.canonical.dbusmenu`, **hand-written on the `zbus` 6 already linked**
+  (feature `service` added) — **not `ksni`**: ksni 0.3.9, the newest, is built
+  on zbus 5, so it would have compiled a second D-Bus stack. Icon = `nova.ico`'s
+  BMP entries decoded at run time (no image crate), a green dot while
+  streaming. Menu (ids stable, `Entry`): status line, End Stream (→
+  `ControlMsg::EndSession`), Pair Device…, View Log, Open Log Folder, **Start
+  Nova When I Sign In** (checkbox = the unit's enable link), Clear Paired
+  Devices… (→ `ClearPaired`; refused without a dialog to confirm), Quit
+  (`tray::Request::Quit` ends `host::serve`'s select, exit 0). Dialogs:
+  zenity, else kdialog. **A client's pairing request opens a PIN dialog**
+  (`ControlMsg::OpenPairDialog` → `tray::open_pair_dialog`, one at a time,
+  the PIN goes down the same channel as `nova-server pin`); with no display
+  or dialog tool it prints the `pin` command, as before. Registers with
+  `org.kde.StatusNotifierWatcher` and **re-registers on its NameOwnerChanged**
+  (GNOME restarts extensions at every lock). No watcher / no session bus = a
+  log line, never a failure. `crate::stats` is now fed by the Linux Worker
+  (`session_started` on configure, `sample` once a second, `session_ended`).
+- **systemd user unit (`src/linux/service.rs`).** `nova-server service
+  install|uninstall|status`; `~/.config/systemd/user/nova.service`,
+  `Type=exec`, `ExecStart=` this binary (systemd-quoted), `After=`/`PartOf=`/
+  `WantedBy=graphical-session.target`, `Restart=on-failure`,
+  **`RestartPreventExitStatus=3`**. **Exit 3 = a host already runs for this
+  user** (`service::EXIT_ALREADY_RUNNING`): checked by connecting to
+  `pin.sock` *before* the log opens (so a second start never writes into the
+  running host's log), with the socket lock as the backstop. The tray toggles
+  `enable`/`disable` only — unticking never stops the running host.
+- **Per-user install (`packaging/linux/`).** `nova-setup.sh` now also copies
+  the bundle to `~/.local/lib/nova` (copy + rename, so a running binary is not
+  overwritten in place), links `~/.local/bin/nova-server`, writes **Nova Host,
+  Nova Pair, Nova Log, Nova Probe** launchers there (desktop too, except the
+  probe) each with `[Desktop Action]`s **View Log** / **Open Log Folder**,
+  and asks (default yes) to `service install`, then `try-restart`s the unit
+  so re-running setup from a newer bundle **is** the update. New:
+  `nova-log.sh` (`--folder`, `--follow`), `nova-uninstall.sh` (keeps
+  `~/.config/nova` and the system changes), `nova.png` (the 48 px ICO entry).
+  `nova-host.sh`: unit installed ⇒ `systemctl --user start` + `tail -F` the
+  log (closing the window leaves Nova running); else foreground, and exit 3 ⇒
+  follow the running host's log. No more `nova-host.log` beside the bundle.
+- **Tested:** Linux release build warning-free; nova-server 229 unit tests
+  (+ the logger's child-process test of fds 1/2 and raw-fd stderr reaching
+  the file); `tray_live` on a private `dbus-run-session` bus with a stand-in
+  watcher (registration, `IconPixmap`/`ToolTip`/`Menu`, `GetLayout(0,-1,[])`
+  children decode as `(ia{sv}av)`, `GetGroupProperties`, a Quit click reaches
+  the host); `systemd-analyze verify --user` on the unit; the e2e script now
+  checks `nova.log` too; setup → service → uninstall in a scratch `$HOME` with
+  stubbed `sudo`/`systemctl`. CI runs `tray_live` + the unit check (new step
+  "Tray icon and sign-in unit") and `bash -n` on every bundled script.
+- **Not yet seen on a desktop:** the icon in GNOME's AppIndicator extension
+  or Plasma, the zenity PIN dialog, the unit starting at a real sign-in.
+
+## 2026-12-17: **Linux port, Phase 4 — NVENC on Linux, the ghost sink, click-to-run helpers** (branch `feat/linux-phase4`, PR #14)
 
 Phase 3 merged as PR #13 (`c540d37`). Three pieces, each tested as far as
 this box allows; **none has run on a native Linux desktop yet.**

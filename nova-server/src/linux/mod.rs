@@ -19,6 +19,11 @@
 //! invalidation (`crate::encoder::rfi_enabled`). Audio streams through a
 //! ghost sink so the host's speakers go quiet (`crate::audio`).
 //!
+//! **Phase 5:** the host behaves like an installed app. It logs to
+//! `nova.log` in its data folder (`crate::debug`, the non-blocking pipe design
+//! of Windows'), shows a StatusNotifierItem tray icon (`crate::tray`), and can
+//! start at sign-in through a `systemd --user` unit ([`service`]).
+//!
 //! ## How the platform split is laid out
 //!
 //! - **Shared types** that protocol code needs moved into small neutral
@@ -48,6 +53,7 @@ mod host;
 pub(crate) mod keymap;
 pub(crate) mod nvenc;
 mod portal;
+pub(crate) mod service;
 mod test_pattern;
 pub(crate) mod uinput;
 mod vaapi;
@@ -59,13 +65,29 @@ Usage:
   nova-server pin <PIN> [NAME]    answer a pairing request with the PIN the client shows
   nova-server browse [SECONDS]    list the Nova hosts advertised on this network
   nova-server probe               report the GPU encoders and screen capture Nova would use
-  nova-server --version";
+  nova-server log-path            print where the host's log file is (nova.log)
+  nova-server service install     start Nova when you sign in (a systemd user unit), and now
+  nova-server service uninstall   stop starting it at sign-in, and remove the unit
+  nova-server service status      say whether the unit is installed, enabled and running
+  nova-server --version
+
+The host logs to nova.log in its data folder (~/.config/nova unless
+$NOVA_DATA_DIR or $XDG_CONFIG_HOME say otherwise) and to the terminal.";
 
 /// The Linux binary's entry point. Returns the process exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] => host::run(),
+        [] => {
+            let code = host::run();
+            crate::debug::flush_log(std::time::Duration::from_secs(2));
+            code
+        }
+        ["log-path"] => {
+            println!("{}", crate::debug::log_path().display());
+            0
+        }
+        ["service", action] => service::command(action),
         ["--version" | "-V"] => {
             println!("nova-server {}", env!("CARGO_PKG_VERSION"));
             0

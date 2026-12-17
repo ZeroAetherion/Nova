@@ -410,29 +410,34 @@ On first run Nova creates `nova.toml` in the exe directory. Edit it to change bi
 
 ## Linux (preview)
 
-The Linux host is the same protocol core as the Windows one (pairing, RTSP, control, RTP + FEC, QoS, Echo) running in **one process**, with Linux capture, encoding, input and audio underneath. **It has streamed on real hardware**: Ubuntu 24.04.5 LTS Desktop (GNOME), booted from a live USB on a Ryzen 7 9800X3D using its integrated Radeon GPU.
+The Linux host is the same protocol core as the Windows one (pairing, RTSP, control, RTP + FEC, QoS, Echo) running in **one process**, with Linux capture, encoding, input and audio underneath. **It has streamed on real hardware**: Ubuntu 24.04.5 LTS Desktop (GNOME), booted from a live USB on a Ryzen 7 9800X3D — first through its integrated Radeon GPU, then with Secure Boot off and NVIDIA's own driver installed for the RTX 5070.
 
 | Piece | Linux backend | State |
 |---|---|---|
 | Video encoding | VA-API through `libnova_vaapi.so` (a minimal FFmpeg, loaded at run time) | ✅ **Confirmed on hardware**: AMD `radeonsi`, H.264 + HEVC |
-| Video encoding, NVIDIA | NVENC through CUDA, compiled into `nova-server`; the NVIDIA driver's libraries are loaded at run time | ✅ H.264, HEVC and AV1 on an RTX 5070 (through WSL's GPU passthrough), with lost-frame repair by reference invalidation. ⚠️ Not yet run on a native Linux desktop |
+| Video encoding, NVIDIA | NVENC through CUDA, compiled into `nova-server`; the NVIDIA driver's libraries are loaded at run time | ✅ **Streamed on hardware** (RTX 5070, Ubuntu 24.04 live USB with NVIDIA's driver); H.264, HEVC and AV1 with lost-frame repair by reference invalidation tested through WSL's GPU passthrough |
 | Screen capture | `xdg-desktop-portal` ScreenCast + PipeWire, permission remembered after the first approval | ✅ **Confirmed on hardware**: ScreenCast portal v5 (GNOME) |
 | Audio capture | PipeWire monitor of the default output → Opus | ✅ **Confirmed on hardware** |
-| Host speakers muted while streaming | a PipeWire "ghost" null sink made the default output for the session, then the user's output put back | ✅ Tested against a live PipeWire + WirePlumber (CI runs it); ⚠️ not yet on a desktop |
+| Host speakers muted while streaming | a PipeWire "ghost" null sink made the default output for the session, then the user's output put back | ✅ Tested against a live PipeWire + WirePlumber (CI runs it); ⚠️ not yet checked on a desktop |
 | Keyboard + mouse | `/dev/uinput` virtual devices | ✅ **Confirmed on hardware** (needs the bundled udev rule) |
-| Pairing | `nova-server pin <PIN>` in a terminal (no tray yet) | ✅ **Confirmed on hardware** |
+| Pairing | a PIN dialog that opens when a client pairs (zenity or kdialog), or `nova-server pin <PIN>` | ✅ `pin` **confirmed on hardware**; the dialog is new |
+| Log file | `~/.config/nova/nova.log`, every line time-stamped, rotated at 16 MB; also copied to the terminal or the journal | ✅ Tested in CI (the end-to-end run checks it); ⚠️ new |
+| Tray icon | a StatusNotifierItem with a dbusmenu menu: stream state, End Stream, Pair Device, View Log, Open Log Folder, Start Nova When I Sign In, Clear Paired Devices, Quit | ✅ Tested in CI against a stand-in tray host; ⚠️ not yet seen on a desktop. GNOME needs the AppIndicator extension (on by default in Ubuntu) |
+| Start at sign-in | a `systemd --user` unit, bound to `graphical-session.target` | ✅ `systemd-analyze` accepts it (CI); ⚠️ new |
 | Intel GPUs (`iHD`), KDE Plasma, AV1 | same backends | ⚠️ Built, not yet tested on hardware |
-| Gamepads, HDR, tray icon, `systemd` unit | — | 🔜 Not started |
+| Gamepads, HDR | — | 🔜 Not started |
 
 **Getting it.** Each CI run on GitHub Actions uploads a `nova-linux-test` artifact containing `nova-linux-test.tar.gz`: `nova-server`, `libnova_vaapi.so`, `test-probe.sh`, a udev rule, click-to-run helpers, a README and checksums. It is built on Ubuntu 24.04 and needs glibc 2.38 or newer plus standard desktop libraries: `libpipewire-0.3`, `libopus`, `libva` + `libva-drm`, and a VA-API driver (`mesa-va-drivers` for AMD, `intel-media-va-driver` for Intel). NVENC needs NVIDIA's own driver (not nouveau), but no NVIDIA library is needed to start: the same binary runs on every GPU.
 
-**Without a terminal:** extract the archive, right-click `nova-setup.sh` → *Run as a Program*. Nova Setup installs the missing VA-API packages, the udev rule for remote input, and **Nova Host**, **Nova Pair** (a PIN dialog) and **Nova Probe** launchers in the app grid and on the desktop, then runs the probe. The same steps by hand:
+**Without a terminal:** extract the archive, right-click `nova-setup.sh` → *Run as a Program*. Nova Setup installs the missing VA-API packages (and zenity, for dialogs), the udev rule for remote input, installs Nova for your user in `~/.local/lib/nova`, adds **Nova Host**, **Nova Pair**, **Nova Log** and **Nova Probe** launchers (right-click any of them for *View Log* and *Open Log Folder*), offers to run Nova in the background at every sign-in, then runs the probe. Run it again from a newer bundle to update; `nova-uninstall.sh` undoes it (pairings and the log are kept). The same steps by hand:
 
 ```bash
 tar xzf nova-linux-test.tar.gz && cd nova-linux-test   # in your home folder, not on a FAT/NTFS stick
 ./test-probe.sh            # PASS/FAIL per check; READY (0), PARTIAL = test pattern only (1), NOT READY (2)
 ./nova-server              # first start asks for screen-share permission on the desktop
 ./nova-server pin 1234     # in a second terminal, with the PIN the client shows
+./nova-server log-path     # where nova.log is
+./nova-server service install   # start at sign-in (a systemd user unit), and now
 ```
 
 **On an Ubuntu 24.04 live USB** ("Try Ubuntu"), the image leaves out three packages a normal install usually has. `test-probe.sh` reports them; install them and run it again:
@@ -622,8 +627,9 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | 17.x | 4K120 HDR still screens stay sharp: the still-screen keyframe fires only after real motion, not every 10 s on a ticking clock | ✅ Shipped |
 | 17.x | **Beta 3:** AMD AMF and Intel Quick Sync encoders beside NVENC with automatic GPU choice, AV1 capability detection, rate-limited repair keyframes and an H.264 intra-refresh fix on AMD | ✅ Shipped |
 | Linux 0–3 | **Linux host**: protocol core on Linux, PipeWire/portal capture, VA-API encoding, uinput, PipeWire audio; NVENC session split for CUDA input. **Streamed on real hardware** (AMD `radeonsi`, Ubuntu 24.04) | ✅ Preview |
-| Linux 4 | **NVENC on Linux** through CUDA (with reference-invalidation repair), **ghost audio sink**, click-to-run setup and launchers | 🧪 Built and tested, native-desktop run owed |
-| Linux 5 | Gamepads, `systemd` user unit, tray, zero-copy DMA-BUF into NVENC | 🔜 Next |
+| Linux 4 | **NVENC on Linux** through CUDA (with reference-invalidation repair), **ghost audio sink**, click-to-run setup and launchers | ✅ Streamed on hardware (RTX 5070, live USB) |
+| Linux 5 | **Log file**, **tray icon**, **`systemd` user unit**, per-user install with launchers and uninstall | 🧪 Built and tested in CI, desktop run owed |
+| Linux 6 | Gamepads, zero-copy DMA-BUF into NVENC, HDR | 🔜 Next |
 | **Split** | **Echo (Xbox + Android clients) moves to its own repository**, so the Store package builds from client-only code and the host can move toward 2.0 independently | 🔜 Next |
 | **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
 | Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |

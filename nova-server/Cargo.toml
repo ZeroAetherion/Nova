@@ -155,8 +155,10 @@ libc = "0.2"
 audiopus = "0.2"
 # Screen capture and monitor audio (linux/capture.rs, linux/audio.rs).
 pipewire = "0.10"
-# xdg-desktop-portal ScreenCast (linux/portal.rs). Pure Rust, no libdbus.
-zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+# xdg-desktop-portal ScreenCast (linux/portal.rs) and the tray icon's
+# StatusNotifierItem + dbusmenu objects (linux/tray.rs, "service"). Pure Rust,
+# no libdbus.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [build-dependencies]
 cc = "1.0"
