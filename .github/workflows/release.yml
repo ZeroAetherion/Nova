@@ -10,9 +10,11 @@
 # toolchain, Inno Setup and every action are pinned to exact versions.
 # No build cache is used, so nothing from an earlier run can reach a release.
 #
-# A separate Linux job (ubuntu-24.04) builds and tests the protocol core of
-# nova-server for Linux. It produces no artifact and does not gate the release:
-# the Linux host has no backends yet (see nova-server/src/linux/mod.rs).
+# A separate Linux job (ubuntu-24.04) builds and tests nova-server for Linux,
+# then runs the Linux host end to end — the real Master with the test-pattern
+# Worker, driven by echo-client and a GameStream smoke client. It produces no
+# artifact and does not gate the release: the Linux host has no capture or
+# hardware encoder yet (see nova-server/src/linux/mod.rs).
 
 name: Build and release
 
@@ -201,21 +203,22 @@ jobs:
           cargo --version
 
       # Headers for the Linux backends: PipeWire (portal capture + audio), DRM
-      # (KMS capture), VA-API, libclang for bindgen, cmake for libopus. Phase 0
-      # compiles none of them yet; they are installed now so the backends land
+      # (KMS capture), VA-API, libclang for bindgen, cmake for libopus. Nothing
+      # compiles against them yet; they are installed now so the backends land
       # on a job that already has them. Headers only: the binary must never
-      # LINK a vendor runtime (next step but one).
+      # LINK a vendor runtime (see the readelf step). ffmpeg decodes what the
+      # end-to-end step receives.
       - name: Install system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libpipewire-0.3-dev libdrm-dev libva-dev libclang-dev cmake pkg-config
+            libpipewire-0.3-dev libdrm-dev libva-dev libclang-dev cmake pkg-config ffmpeg
 
       - name: Test nova-core and nova-server
         run: cargo test --locked -p nova-core -p nova-server
 
-      - name: Build release binary
-        run: cargo build --release --locked -p nova-server
+      - name: Build release binaries
+        run: cargo build --release --locked -p nova-server -p echo-client
 
       # The Linux twin of the nova_shim.dll delay-load check: a load-time
       # dependency on libnvidia-encode, libcuda or libva would stop Nova from
@@ -232,6 +235,14 @@ jobs:
             exit 1
           fi
           "$bin" --version
+
+      # The Linux host as a user runs it: the real Master and the test-pattern
+      # Worker over the Unix-socket IPC. mDNS, pairing (PIN via `nova-server
+      # pin`), an Echo session and a GameStream (RTSP) session, both decoded by
+      # ffmpeg and their pixels checked, then a clean SIGTERM. See the script.
+      - name: End to end (host, Echo, GameStream)
+        timeout-minutes: 5
+        run: bash .github/scripts/linux_e2e.sh target/release
 
   release:
     name: Attach to a draft GitHub Release

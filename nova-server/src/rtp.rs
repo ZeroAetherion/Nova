@@ -1178,6 +1178,7 @@ pub(crate) fn list_nal_types(data: &[u8], is_hevc: bool) -> Vec<u8> {
 /// The returned value goes in byte 3 of the NV_VIDEO_PACKET frame header
 /// (passed into `RtpSender::send_frame` by the caller, which needs the
 /// classification anyway for its first-IDR gate — one scan per frame total).
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub(crate) fn detect_frame_type(data: &[u8], is_hevc: bool, is_av1: bool) -> u8 {
     if is_av1 {
         return if av1_is_keyframe(data) { 2 } else { 1 };
@@ -1214,6 +1215,7 @@ pub(crate) fn detect_frame_type(data: &[u8], is_hevc: bool, is_av1: bool) -> u8 
 /// `obu_size` LEB128 field (NVENC sets `obu_has_size_field`); if an OBU lacks a
 /// size field we can't advance past it, but the sequence header sits at the
 /// front of a key temporal unit so it is seen before that matters.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn av1_is_keyframe(data: &[u8]) -> bool {
     const OBU_SEQUENCE_HEADER: u8 = 1;
     let mut i = 0usize;
@@ -1240,6 +1242,7 @@ fn av1_is_keyframe(data: &[u8]) -> bool {
 }
 
 /// Read an unsigned LEB128 (AV1 `leb128()`), returning `(value, bytes_read)`.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn read_leb128(data: &[u8]) -> (u64, usize) {
     let mut value = 0u64;
     let mut i = 0;

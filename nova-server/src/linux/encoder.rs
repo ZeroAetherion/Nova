@@ -22,5 +22,15 @@ pub fn request_idr_global() {}
 /// IDR instead of calling this anyway.
 pub fn queue_repair(_first_frame: u64, _last_frame: u64, _local: bool) {}
 
-/// Retarget the encoder's CBR rate. Phase 0: no encoder exists.
+/// Retarget the encoder's CBR rate (called by `qos::QosController`). No
+/// encoder exists yet.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn reconfigure_bitrate(_bitrate_kbps: u32, _fps: u32) {}
+
+/// The HDR10 mastering-display / content-light values (`[hdr]` in nova.toml).
+/// Phase 1: the test-pattern encoder is SDR, so nothing consumes them yet.
+pub fn set_hdr_metadata(_max_luminance_nits: u16, _max_cll_nits: u16, _max_fall_nits: u16) {}
+
+/// `[stream] allow_level6_dpb`. Phase 1: the test pattern uses one reference
+/// and no DPB policy.
+pub fn set_deep_dpb_authorized(_authorized: bool) {}
