@@ -1,39 +1,81 @@
+// ── Platform split (Linux Phase 0, 2026-12-16) ──────────────────────────────
+//
+// The protocol core — pairing, RTSP, ENet control, RTP + FEC, QoS, Echo, UPnP,
+// IPC — compiles on Windows and Linux alike. Windows-only modules are gated
+// here; the few the protocol code calls (encoder, input, tray, wol, mic) have a
+// Linux twin under `src/linux/` mounted at the same crate path. The full
+// layout is in `src/linux/mod.rs`.
+//
+// On Linux nothing drives the protocol core yet (the Linux Master lands in
+// Phase 1), so most of it is dead code there by construction. Allowed for that
+// reason, and on Linux only, so Windows keeps its zero-warning build. Remove
+// once the Linux host calls into it.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
+
 mod app_launcher;
+#[cfg(windows)]
 mod audio;
+#[cfg(windows)]
 mod bugreport;
+#[cfg(windows)]
 mod capture;
 mod config;
 mod control;
+#[cfg(windows)]
 pub mod debug; // pub so nova-server binary can call init_debug_logger() during --install/--uninstall
 /// Everything built for Echo, Nova's own native client: the control/telemetry
 /// RPC on port 48011 (`echo::rpc`) and WAN/NAT-traversal primitives
 /// (`echo::wan`). Master-side by necessity — see the module docs. Public so a
 /// future CLI/diagnostic mode can drive the same surfaces in-process.
 pub mod echo;
+#[cfg(windows)]
 mod encoder;
+#[cfg(target_os = "linux")]
+#[path = "linux/encoder.rs"]
+mod encoder;
+/// The FFI-free half of `encoder`: Codec, EncoderConfig, the bitrate and
+/// keyframe-storm signals, the AV1 offer. Re-exported by both `encoder`s.
+mod encoder_state;
+#[cfg(windows)]
 mod gpu;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod hwenc_smoke;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod encode_bench;
 mod gamepad_mouse;
+#[cfg(windows)]
 mod input;
+#[cfg(target_os = "linux")]
+#[path = "linux/input.rs"]
+mod input;
+/// `ControllerInput` and `MouseButton`, re-exported by both `input`s.
+mod input_types;
 // Microphone passthrough: the client's Opus → VB-CABLE, rendered in the Master.
+#[cfg(windows)]
+mod mic;
+#[cfg(target_os = "linux")]
+#[path = "linux/mic.rs"]
 mod mic;
 // pub so the binary's `--mic-probe` mode can drive it. Stage 0 of the
 // microphone work: measured whether a Session 0 service may render audio a
 // user-session application can capture — see the module docs.
+#[cfg(windows)]
 pub mod mic_probe;
 /// Master↔Worker IPC transport (Session-Survival Architecture, Phase 1).
 /// Public so the binary's `--worker` mode and `service.rs`'s Master-side
 /// spawn/accept logic can both reach it.
 pub mod ipc;
+/// The Linux host's entry point and the map of the platform split.
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod pairing;
 /// Bitrate policy: the per-session budget (resolution cap + audio reservation)
 /// and the closed-loop congestion controller that runs underneath it. Both
 /// capture loops share the controller; both negotiators share the budget.
+#[cfg(windows)]
 mod priority;
 mod qos;
+#[cfg(windows)]
 mod recording;
 mod rtp;
 mod rtsp;
@@ -41,26 +83,42 @@ mod session_negotiate;
 /// Secure-desktop UAC policy toggle — the opt-in complement to the DDA
 /// secure-desktop capture backend. Public so the installer/CLI and a future tray
 /// item can query and flip `PromptOnSecureDesktop`.
+#[cfg(windows)]
 pub mod secure_desktop;
 /// Thin SYSTEM launcher service (Phase 15.2c) — spawns the interactive host
 /// with a SYSTEM-derived elevated token. Public so the binary's `--service` /
 /// `--install-service` / `--uninstall-service` subcommands can reach it.
+#[cfg(windows)]
 pub mod service;
+#[cfg(windows)]
 mod shutdown;
 /// Live session telemetry (resolution / fps / codec / bitrate) published by
 /// whichever capture loop is running and read by the tray's Server Stats
 /// window. Lock-free atomics — see the module docs for why it is not a channel.
 mod stats;
 /// Absolute touch injection (synthetic POINTER_TOUCH_INFO contacts) for Echo.
+#[cfg(windows)]
 mod touch;
 mod upnp;
+#[cfg(windows)]
 pub mod tray;
+#[cfg(target_os = "linux")]
+#[path = "linux/tray.rs"]
+pub mod tray;
+/// `TrayCmd` and `TrayAction`, re-exported by both `tray`s.
+mod tray_types;
+#[cfg(windows)]
 mod virtual_display;
+#[cfg(windows)]
+mod wol;
+#[cfg(target_os = "linux")]
+#[path = "linux/wol.rs"]
 mod wol;
 
 /// `nova-server.exe --install-vdd`: install (or update) the virtual display
 /// driver from the package beside the exe. Returns whether Windows asked for
 /// a restart. Native SetupAPI, so the installer ships no devcon.exe.
+#[cfg(windows)]
 pub fn install_vdd_driver() -> std::result::Result<bool, String> {
     let vd = virtual_display::VirtualDisplay::new();
     let inf = vd
@@ -80,26 +138,37 @@ pub fn configure_network(upnp: bool, wake_on_lan: bool) -> std::result::Result<s
 
 /// `nova-server.exe --uninstall-vdd`: remove every `Root\MttVDD` device.
 /// Returns how many were removed.
+#[cfg(windows)]
 pub fn uninstall_vdd_driver() -> std::result::Result<u32, String> {
     virtual_display::VirtualDisplay::remove_driver_devices()
 }
 
+#[cfg(windows)]
 use clap::Parser;
 // Trait for the capture manager's per-frame surface (width()/height()/origin()/
 // device()/try_get_frame()/rebind()) — the concrete backend behind it is the
 // manager's business (WGC normally, DDA during secure-desktop interludes).
+#[cfg(windows)]
 use capture::DesktopCapture;
+#[cfg(windows)]
 use encoder::{Encoder, EncoderConfig};
+#[cfg(windows)]
 use qos::QosController;
+#[cfg(windows)]
 use socket2;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::Result;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE,
 };
+#[cfg(windows)]
 use mdns_sd::{ServiceDaemon, ServiceInfo};
+#[cfg(windows)]
 use tokio::signal;
 
 /// The UDP port Nova's media socket binds.
@@ -143,6 +212,7 @@ pub(crate) const ENCODE_SUPPRESS_AFTER: Duration = Duration::from_secs(3);
 /// CLI overrides — all optional; omitted fields fall back to nova.toml values.
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Nova Server")]
+#[cfg(windows)]
 struct Args {
     /// Override nova.toml stream.width
     #[arg(long)] width:   Option<i32>,
@@ -302,6 +372,7 @@ fn get_local_ip() -> String {
 /// the capture into the encoder's surface (aspect-preserving, black bars when
 /// the shapes differ) and cross-converting SDR↔HDR as needed — see shim.cpp's
 /// `UpdateScaleRect` and the `ps_sdr2hdr_*` / `ps_hdr2sdr_*` shaders.
+#[cfg(windows)]
 fn recreate_encoder_at(
     capturer: &capture::DesktopManager,
     enc: &mut Encoder,
@@ -338,6 +409,7 @@ fn recreate_encoder_at(
 /// Idle/no-session helper: match the encoder to the capturer. Only correct
 /// when NO client session is live (nothing has fixed a decoder yet) — during a
 /// session use [`recreate_encoder_at`] with the session's negotiated size.
+#[cfg(windows)]
 fn recreate_encoder_for_capture(
     capturer: &capture::DesktopManager,
     enc: &mut Encoder,
@@ -373,6 +445,7 @@ fn recreate_encoder_for_capture(
 ///
 /// Synchronous — WGC session creation and CCD calls block briefly; this is
 /// called while holding the `client_info` mutex where `.await` is unsound.
+#[cfg(windows)]
 fn rebind_capture_and_encoder(
     capturer: &mut capture::DesktopManager,
     enc: &mut Encoder,
@@ -426,8 +499,11 @@ fn rebind_capture_and_encoder(
 // spawns everything and returns immediately — the spawned tasks/threads keep
 // running on the runtime's own worker threads for the service's lifetime.
 
+#[cfg(windows)]
 use ipc::{ControlMsg, WireCodec, WorkerLink};
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(windows)]
 use tokio::sync::mpsc;
 
 /// Handles `service.rs`'s reconcile loop needs: `client_info`/`worker_link`
@@ -435,6 +511,7 @@ use tokio::sync::mpsc;
 /// `control::start_control_server`), plus the two channels for adopting a
 /// freshly-handshaked Worker's pipes into the long-lived supervisor tasks.
 #[derive(Clone)]
+#[cfg(windows)]
 pub struct MasterHandles {
     pub client_info: Arc<Mutex<Option<rtsp::ClientInfo>>>,
     pub worker_link: WorkerLink,
@@ -442,6 +519,7 @@ pub struct MasterHandles {
     media_pipe_tx: mpsc::UnboundedSender<NamedPipeServer>,
 }
 
+#[cfg(windows)]
 impl MasterHandles {
     /// (service.rs side) Hand a freshly-handshaked Worker's pipes to the
     /// control/media supervisor tasks. Call AFTER `spawn_host_with_ipc`'s own
@@ -453,10 +531,12 @@ impl MasterHandles {
     }
 }
 
+#[cfg(windows)]
 fn to_wire_codec(c: encoder::Codec) -> WireCodec {
     WireCodec::from(c)
 }
 
+#[cfg(windows)]
 fn negotiated_to_configure_start(n: &session_negotiate::NegotiatedParams) -> ipc::ConfigureStart {
     ipc::ConfigureStart {
         width: n.width,
@@ -488,6 +568,7 @@ fn negotiated_to_configure_start(n: &session_negotiate::NegotiatedParams) -> ipc
 /// tasks (`session_watcher`, `control_supervisor`, `media_supervisor`) that
 /// replace what used to be inline logic in `run()`'s main loop. Must be
 /// called from within a tokio runtime.
+#[cfg(windows)]
 pub async fn start_master_network() -> MasterHandles {
     let local_ip = get_local_ip();
     println!("🌐 LAN IP: {local_ip}");
@@ -833,6 +914,7 @@ pub async fn start_master_network() -> MasterHandles {
 ///
 /// Optional in every direction: no VB-CABLE, no renderer, no inbox, and mic
 /// datagrams are dropped in `rtp.rs` for the cost of a byte comparison.
+#[cfg(windows)]
 fn spawn_mic_passthrough(
     endpoint_override: &str,
     rtp_sender: Arc<Mutex<rtp::RtpSender>>,
@@ -970,6 +1052,7 @@ fn detach_grace_expired(grace_secs: u32, elapsed: Duration) -> bool {
 /// "session ended, tear down THIS worker in place and wait for the next
 /// session" (Phase 4 scope) — a Worker in this Phase 2 cut runs exactly one
 /// `ConfigureStart` per process lifetime.
+#[cfg(windows)]
 async fn session_watcher(
     client_info: Arc<Mutex<Option<rtsp::ClientInfo>>>,
     worker_link: WorkerLink,
@@ -1215,6 +1298,7 @@ async fn session_watcher(
 /// stream. `mpsc::Sender::send` never awaits mid-message, so this loop can
 /// only ever be cancelled between whole messages (by `abort()`, when the
 /// supervisor adopts a replacement pipe), never mid-`read_exact`.
+#[cfg(windows)]
 async fn control_reader_loop(
     mut read_half: tokio::io::ReadHalf<NamedPipeServer>,
     tx: mpsc::UnboundedSender<std::io::Result<ControlMsg>>,
@@ -1250,6 +1334,7 @@ async fn control_reader_loop(
 /// a previous frame as a fresh tag byte. `mpsc::Receiver::recv` (what this
 /// function races instead) IS cancellation-safe, so this split is required,
 /// not just tidier.
+#[cfg(windows)]
 async fn control_supervisor(
     mut pipe_rx: mpsc::UnboundedReceiver<NamedPipeServer>,
     mut outbound_rx: mpsc::UnboundedReceiver<ControlMsg>,
@@ -1669,6 +1754,7 @@ impl SendDropLog {
 /// `learn_ticker.tick()` — easily often enough to land mid-frame on a
 /// multi-packet HEVC IDR and desync the stream permanently, and now that the
 /// ticker runs at 2 ms rather than 500 ms, essentially guaranteed to).
+#[cfg(windows)]
 async fn media_reader_loop(
     mut pipe: NamedPipeServer,
     tx: mpsc::UnboundedSender<std::io::Result<ipc::MediaMsg>>,
@@ -1703,6 +1789,7 @@ async fn media_reader_loop(
 /// framing directly inside this function's `select!` corrupted every stream
 /// (confirmed live 2026-07-20: "unknown MediaMsg tag 0" on literally the
 /// first frame of the first session, every time).
+#[cfg(windows)]
 async fn media_supervisor(
     mut pipe_rx: mpsc::UnboundedReceiver<NamedPipeServer>,
     rtp_sender: Arc<Mutex<rtp::RtpSender>>,
@@ -2020,6 +2107,7 @@ async fn media_supervisor(
 /// the session started on Winlogon, and app-5 activation error-5'd before the
 /// user finished logging in). VDD activation must wait for the interactive
 /// (Default) desktop.
+#[cfg(windows)]
 fn desktop_is_secure() -> bool {
     use capture::desktop_switch::InputDesktop;
     matches!(
@@ -2031,6 +2119,7 @@ fn desktop_is_secure() -> bool {
 /// The interactive desktop is POSITIVELY known to have input — unlike
 /// `!desktop_is_secure()`, `Unknown` does not count. For one-shot work that
 /// fails with error 5 anywhere else.
+#[cfg(windows)]
 fn interactive_desktop_confirmed() -> bool {
     matches!(
         capture::desktop_switch::current_input_desktop(),
@@ -2040,6 +2129,7 @@ fn interactive_desktop_confirmed() -> bool {
 
 /// `[hdr] sdr_white_nits`, set once from config by whichever loop loaded it (the
 /// Worker or the monolithic `run()`); 0 = leave Windows' own level alone.
+#[cfg(windows)]
 static SDR_WHITE_NITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Align the shim's SDR→HDR conversion with the level Windows itself uses.
@@ -2060,6 +2150,7 @@ static SDR_WHITE_NITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// display that isn't in Advanced Color reports the 80-nit default, which would
 /// render the logon screen dimmer than reference. With nothing to match, the
 /// shim's BT.2408 default (203 nits) is the right answer, so leave it alone.
+#[cfg(windows)]
 fn refresh_sdr_white_level(vd: &virtual_display::VirtualDisplay) {
     let Some(device) = vd.active_device_name() else { return };
     // Set first, then read back: the read-back below is what the shim
@@ -2076,6 +2167,7 @@ fn refresh_sdr_white_level(vd: &virtual_display::VirtualDisplay) {
     }
 }
 
+#[cfg(windows)]
 fn apply_configure_start(
     cs: &ipc::ConfigureStart,
     vd: &mut virtual_display::VirtualDisplay,
@@ -2414,6 +2506,7 @@ fn apply_configure_start(
 /// erroring a session path, and Master keeps its previous view. Sending an
 /// empty list would be worse than staying quiet, since "no displays" is
 /// indistinguishable from a genuinely headless box.
+#[cfg(windows)]
 fn publish_display_inventory(
     reply_tx: &mpsc::UnboundedSender<ipc::ControlMsg>,
     vd: &virtual_display::VirtualDisplay,
@@ -2453,6 +2546,7 @@ fn publish_display_inventory(
 /// app left the VDD primary and the physical monitor dark) — Master owns
 /// `ClientInfo`/`streaming_active` now, and `session_watcher` is the one
 /// place that can see the active→inactive edge; see its doc comment.
+#[cfg(windows)]
 fn deactivate_worker(
     cancelled: bool,
     vd: &mut virtual_display::VirtualDisplay,
@@ -2567,6 +2661,7 @@ fn advance_frame_deadline(deadline: Instant, interval: Duration, now: Instant) -
 /// `[ENC]` line, and here it was itself causing the missed frame deadlines
 /// behind the pacing catch-up bursts — so the throttle is a correctness fix,
 /// not just log hygiene.
+#[cfg(windows)]
 fn log_static_desktop(
     backend: capture::BackendKind,
     streak: u32,
@@ -2723,6 +2818,7 @@ impl StaticRefine {
 
 /// Hand `[stream] nvenc_preset / nvenc_aq / nvenc_aq_strength` to the shim
 /// and say what was chosen. Called by both capture loops at startup.
+#[cfg(windows)]
 fn apply_encoder_tuning(stream: &config::StreamConfig) {
     // Which GPU/encoder: must precede the first D3D11 device (both loops call
     // this before building their capturer).
@@ -2862,6 +2958,7 @@ impl StillKeyframe {
 ///
 /// Returns the geometry actually committed, which is read back out of CCD and
 /// may differ from what was asked for.
+#[cfg(windows)]
 fn apply_hot_display_mode(
     display_id: &str,
     width: u32,
@@ -2903,6 +3000,7 @@ fn apply_hot_display_mode(
     Ok((width, height))
 }
 
+#[cfg(windows)]
 enum WorkerCommand {
     Configure(ipc::ConfigureStart),
     Deactivate { cancelled: bool },
@@ -2933,6 +3031,7 @@ enum WorkerCommand {
 /// desktop attachment is thread-affine thread-local state, so the recv→inject
 /// loop has to stay on one OS thread for its whole life. It is driven inline
 /// here rather than via `tokio::spawn` for exactly that reason.
+#[cfg(windows)]
 pub async fn run_input_helper() -> Result<()> {
     println!("=== Nova SYSTEM input helper (secure-desktop injection) ===");
 
@@ -2991,6 +3090,7 @@ pub async fn run_input_helper() -> Result<()> {
 }
 
 /// Commands for [`input_helper_supervisor`].
+#[cfg(windows)]
 enum HelperCmd {
     /// Secure desktop is up — create the pipe and spawn the SYSTEM helper.
     Start,
@@ -3013,6 +3113,7 @@ enum HelperCmd {
 /// stays false and `control_supervisor` keeps routing input to the Worker —
 /// i.e. exactly the pre-helper behaviour (attached-but-swallowed at the PIN
 /// screen), never worse.
+#[cfg(windows)]
 async fn input_helper_supervisor(
     mut rx: mpsc::UnboundedReceiver<HelperCmd>,
     ready: Arc<std::sync::atomic::AtomicBool>,
@@ -3123,6 +3224,7 @@ async fn input_helper_supervisor(
 /// ends gets a freshly-spawned Worker instead, exactly like today's
 /// crash/session-change respawn path already does). Full in-place session
 /// lifecycle (suspend/resume without a respawn) is Phase 4 scope.
+#[cfg(windows)]
 pub async fn run_worker() -> Result<()> {
     // ── Process-wide setup — identical to run()'s equivalent block; the
     // Worker is still the process actually doing the TIME_CRITICAL capture/
@@ -4359,6 +4461,7 @@ pub async fn run_worker() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub async fn run() -> Result<()> {
     // Elevate this thread (capture / encode / RTP-send path) to TIME_CRITICAL
     // priority so Windows scheduler doesn't preempt it for background tasks.
@@ -6329,6 +6432,7 @@ mod tests {
     /// The static-desktop diagnostic must stay off the hot path. The guard it
     /// replaced fired on every other frame slot (55,203 blocking writes in one
     /// live session) because `timeout_streak` resets on every delivered frame.
+    #[cfg(windows)] // log_static_desktop names a capture backend
     #[test]
     fn static_desktop_log_is_throttled() {
         let mut last: Option<Instant> = None;

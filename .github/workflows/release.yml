@@ -9,6 +9,10 @@
 # one commit, dependencies are pinned by Cargo.lock (--locked), and the
 # toolchain, Inno Setup and every action are pinned to exact versions.
 # No build cache is used, so nothing from an earlier run can reach a release.
+#
+# A separate Linux job (ubuntu-24.04) builds and tests the protocol core of
+# nova-server for Linux. It produces no artifact and does not gate the release:
+# the Linux host has no backends yet (see nova-server/src/linux/mod.rs).
 
 name: Build and release
 
@@ -175,6 +179,59 @@ jobs:
           name: nova-installer-unsigned-${{ steps.version.outputs.version }}
           path: dist/installer/
           if-no-files-found: error
+
+  linux:
+    name: Build and test (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      # Headers for the Linux backends: PipeWire (portal capture + audio), DRM
+      # (KMS capture), VA-API, libclang for bindgen, cmake for libopus. Phase 0
+      # compiles none of them yet; they are installed now so the backends land
+      # on a job that already has them. Headers only: the binary must never
+      # LINK a vendor runtime (next step but one).
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev libdrm-dev libva-dev libclang-dev cmake pkg-config
+
+      - name: Test nova-core and nova-server
+        run: cargo test --locked -p nova-core -p nova-server
+
+      - name: Build release binary
+        run: cargo build --release --locked -p nova-server
+
+      # The Linux twin of the nova_shim.dll delay-load check: a load-time
+      # dependency on libnvidia-encode, libcuda or libva would stop Nova from
+      # starting on any PC without that vendor's driver. They are dlopen'd.
+      - name: Check nova-server links no vendor runtime
+        run: |
+          set -euo pipefail
+          bin=target/release/nova-server
+          needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+          echo "NEEDED:"; echo "$needed" | sed 's/^/  /'
+          bad=$(echo "$needed" | grep -E '^(libnvidia-encode|libcuda|libva)([.-]|$)' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::nova-server links vendor runtime(s) at load time: $bad"
+            exit 1
+          fi
+          "$bin" --version
 
   release:
     name: Attach to a draft GitHub Release

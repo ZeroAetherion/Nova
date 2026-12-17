@@ -5,6 +5,15 @@ use std::path::{Path, PathBuf};
 include!("../build-support/version_rc.rs");
 
 fn main() {
+    // Linux (Phase 0): there is no Linux shim yet, so there is nothing to
+    // compile or link — the protocol core is pure Rust. When the VA-API/NVENC
+    // shim lands it is built here as libnova_shim.so, and every vendor runtime
+    // it touches (libva, libcuda, libnvidia-encode) is dlopen'd, never linked:
+    // CI's `readelf -d` check holds that line. Everything below is Windows.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
     let out_dir      = std::env::var("OUT_DIR").unwrap();
     let out_path     = PathBuf::from(&out_dir);
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
