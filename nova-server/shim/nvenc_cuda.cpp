@@ -303,7 +303,11 @@ void NvencCudaPipeline::Close() {
     delete m_session;   // flushes, destroys the NVENC session, deletes m_enc
     m_session = nullptr;
     m_enc     = nullptr;
-    const cuda::Api* cu = cuda::Driver();
+    // Only a pipeline that opened a context has anything to free. Asking for
+    // the driver otherwise would load it from the global's destructor at
+    // every process exit -- and log "not installed" to stdout on a box
+    // without NVIDIA, even for `nova-server log-path`.
+    const cuda::Api* cu = m_ctx ? cuda::Driver() : nullptr;
     if (cu && m_ctx) {
         CtxScope scope(cu, m_ctx);
         if (m_staging) cu->cuMemFree(m_staging);
