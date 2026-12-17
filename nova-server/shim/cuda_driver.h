@@ -19,6 +19,9 @@ typedef int                      CUdevice;
 typedef struct CUctx_st*         CUcontext;
 typedef unsigned long long       CUdeviceptr;  // 64-bit builds only
 typedef struct CUarray_st*       CUarray;
+typedef struct CUmod_st*         CUmodule;
+typedef struct CUfunc_st*        CUfunction;
+typedef struct CUstream_st*      CUstream;
 
 enum CUmemorytype { CU_MEMORYTYPE_HOST = 1, CU_MEMORYTYPE_DEVICE = 2, CU_MEMORYTYPE_ARRAY = 3 };
 
@@ -51,6 +54,15 @@ struct Api {
     CUresult (*cuMemFree)(CUdeviceptr);                                    // cuMemFree_v2
     CUresult (*cuMemcpy2D)(const CUDA_MEMCPY2D*);                          // cuMemcpy2D_v2
     CUresult (*cuGetErrorName)(CUresult, const char**);
+    // Nova's one kernel (nvenc_cuda.cpp's scaler) ships as PTX text that the
+    // driver compiles for whatever GPU it finds: no CUDA toolkit, no cubin.
+    CUresult (*cuModuleLoadData)(CUmodule*, const void*);
+    CUresult (*cuModuleUnload)(CUmodule);
+    CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
+    CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int,
+                               unsigned int, CUstream, void**, void**);
+    CUresult (*cuCtxSynchronize)();
 };
 
 // The loaded API, or null when the driver is absent or too old (logged once).

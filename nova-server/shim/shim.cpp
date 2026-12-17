@@ -16,6 +16,7 @@
 #include "NvEncoderD3D11.h"
 #include "NvEncoderCuda.h"
 #include "cuda_driver.h"
+#include "nvenc_cuda.h"
 #include "nvenc_session.h"
 #include "encode_requests.h"
 #include "snapshot.h"
@@ -2433,16 +2434,11 @@ extern "C" __declspec(dllexport) int CleanupHwEncoder() {
 // LastFrameWas*Recovery exports all act on g_nvSession, so they serve this
 // path unchanged.
 
-static cuda::CUcontext g_cuContext = nullptr;
-static NvEncoderCuda*  g_cudaEnc   = nullptr;   // owned by g_nvSession
+static NvencCudaPipeline* g_cuda = nullptr;   // owns the session g_nvSession points at
 
 // 1 when both nvcuda and the NVENC runtime load and at least one CUDA device exists.
 extern "C" __declspec(dllexport) int NvencCudaAvailable() {
-    if (!NvencRuntimeAvailable()) return 0;
-    const cuda::Api* cu = cuda::Driver();
-    if (!cu) return 0;
-    int n = 0;
-    return (cu->cuDeviceGetCount(&n) == 0 && n > 0) ? 1 : 0;
+    return NvencCudaUsable(NvencRuntimeAvailable() != 0) ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) int CloseNvencCuda();
@@ -2462,74 +2458,43 @@ extern "C" __declspec(dllexport) int OpenNvencCuda(
         ShimLog("❌ OpenNvencCuda: the NVENC runtime is not installed\n");
         return -30;
     }
-    const cuda::Api* cu = cuda::Driver();
-    if (!cu) {
-        ShimLog("❌ OpenNvencCuda: the CUDA driver could not be loaded\n");
-        return -31;
-    }
-
-    cuda::CUdevice dev = 0;
-    cuda::CUresult r = cu->cuDeviceGet(&dev, cuda_device);
-    if (r != 0) {
-        ShimLog("❌ OpenNvencCuda: cuDeviceGet(%d) failed: %s\n", cuda_device, cuda::ErrorName(r));
-        return -32;
-    }
-    char name[128] = {};
-    cu->cuDeviceGetName(name, (int)sizeof(name) - 1, dev);
-    r = cu->cuCtxCreate(&g_cuContext, 0, dev);
-    if (r != 0) {
-        ShimLog("❌ OpenNvencCuda: cuCtxCreate failed: %s\n", cuda::ErrorName(r));
-        g_cuContext = nullptr;
-        return -33;
-    }
-    // cuCtxCreate makes the context current on this thread; NVENC and the
-    // adapter push it themselves whenever they need it, so leave the thread clean.
-    cuda::CUcontext popped = nullptr;
-    cu->cuCtxPopCurrent(&popped);
 
     const bool hdr = is_hdr != 0;
     g_hdrMetadataReady = false;
     g_encoderCodec     = NvencCodecId(codec);
     g_isHdr            = hdr;
-    ShimLog("🔧 Initializing NVENC on CUDA device %d \"%s\" (%s%s @ %dx%d, %d Kbps, %d fps)...\n",
-            cuda_device, name, codec, hdr ? "/HDR10" : "", width, height, bitrate_kbps, fps);
+    ShimLog("🔧 Initializing NVENC on CUDA device %d (%s%s @ %dx%d, %d Kbps, %d fps)...\n",
+            cuda_device, codec, hdr ? "/HDR10" : "", width, height, bitrate_kbps, fps);
 
-    try {
-        g_cudaEnc  = new NvEncoderCuda(g_cuContext, width, height, NvencInputFormat(hdr), 0,
-                                       /*bUseIVFContainer=*/false);
-        g_nvSession = new NvencSession(g_cudaEnc);
+    NvencSessionConfig cfg;
+    cfg.codecName           = codec;
+    cfg.width               = width;
+    cfg.height              = height;
+    cfg.bitrateKbps         = bitrate_kbps;
+    cfg.fps                 = fps;
+    cfg.hdr                 = hdr;
+    cfg.preset              = g_nvencPreset.load();
+    cfg.aqMode              = g_nvencAqMode.load();
+    cfg.aqStrength          = g_nvencAqStrength.load();
+    cfg.intraRefreshAllowed = g_intraRefreshAllowed;
+    cfg.ltrAllowed          = g_ltrAllowed;
+    cfg.deepDpbAuthorized   = g_deepDpbAuthorized;
+    cfg.reconOutput         = false;   // the recon benchmark is D3D11-only
 
-        NvencSessionConfig cfg;
-        cfg.codecName           = codec;
-        cfg.width               = width;
-        cfg.height              = height;
-        cfg.bitrateKbps         = bitrate_kbps;
-        cfg.fps                 = fps;
-        cfg.hdr                 = hdr;
-        cfg.preset              = g_nvencPreset.load();
-        cfg.aqMode              = g_nvencAqMode.load();
-        cfg.aqStrength          = g_nvencAqStrength.load();
-        cfg.intraRefreshAllowed = g_intraRefreshAllowed;
-        cfg.ltrAllowed          = g_ltrAllowed;
-        cfg.deepDpbAuthorized   = g_deepDpbAuthorized;
-        cfg.reconOutput         = false;   // the recon benchmark is D3D11-only
-        g_nvSession->Create(cfg, nullptr);
-
-        if (hdr) BuildHdrMetadata();
-        g_nvSession->SetHdrSei(g_hdrMetadataReady ? g_hdrSeiPayloads : nullptr, 2);
-        g_encoderFps = fps;
-        return 0;
+    g_cuda = new NvencCudaPipeline();
+    int status = 0;
+    const int rc = g_cuda->Open(cuda_device, cfg, NvencInputFormat(hdr), &status);
+    if (rc != 0) {
+        if (status != 0) g_lastInitStatus = status;
+        CloseNvencCuda();
+        return rc;
     }
-    catch (const NVENCException& e) {
-        g_lastInitStatus = static_cast<int>(e.getErrorCode());
-        ShimLog("❌ OpenNvencCuda failed (NVENCSTATUS %d): %s\n", g_lastInitStatus, e.what());
-    }
-    catch (const std::exception& e) {
-        ShimLog("❌ OpenNvencCuda failed: %s\n", e.what());
-    }
-    if (!g_nvSession) delete g_cudaEnc;   // the session owns it once constructed
-    CloseNvencCuda();
-    return -1;
+    ShimLog("   CUDA device %d is \"%s\"\n", cuda_device, g_cuda->DeviceName().c_str());
+    g_nvSession = g_cuda->Session();
+    if (hdr) BuildHdrMetadata();
+    g_nvSession->SetHdrSei(g_hdrMetadataReady ? g_hdrSeiPayloads : nullptr, 2);
+    g_encoderFps = fps;
+    return 0;
 }
 
 // Encode one NV12/P010 picture from host memory (the luma plane, then the
@@ -2539,9 +2504,9 @@ extern "C" __declspec(dllexport) int NvencCudaEncodeHostFrame(
     const uint8_t* yuv, int src_pitch,
     uint8_t* out_buffer, int max_size, uint64_t frame_index)
 {
-    if (!g_nvSession || !g_cudaEnc || !yuv || src_pitch <= 0 || !out_buffer) return -1;
+    if (!g_nvSession || !g_cuda || !yuv || src_pitch <= 0 || !out_buffer) return -1;
     try {
-        if (!g_cudaEnc->UploadHostFrame(yuv, (size_t)src_pitch)) return -2;
+        if (!g_cuda->UploadHostFrame(yuv, (size_t)src_pitch)) return -2;
         std::vector<NvEncOutputFrame> vPacket;
         const bool forceIdr = g_nvSession->Encode(frame_index, vPacket);
         return DeliverNvencPackets(vPacket, forceIdr, out_buffer, max_size, frame_index);
@@ -2554,13 +2519,9 @@ extern "C" __declspec(dllexport) int NvencCudaEncodeHostFrame(
 }
 
 extern "C" __declspec(dllexport) int CloseNvencCuda() {
-    delete g_nvSession;          // flushes, destroys the session, deletes g_cudaEnc
+    delete g_cuda;               // flushes and destroys the session, then the context
+    g_cuda      = nullptr;
     g_nvSession = nullptr;
-    g_cudaEnc   = nullptr;
-    if (g_cuContext) {
-        if (const cuda::Api* cu = cuda::Driver()) cu->cuCtxDestroy(g_cuContext);
-        g_cuContext = nullptr;
-    }
     nova::ResetFrameIndices();
     nova::ClearRepairQueue();
     g_isHdr            = false;

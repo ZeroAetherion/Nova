@@ -6,18 +6,43 @@
 //! them before each frame and drives the VA-API encoder (`linux/vaapi.rs`),
 //! exactly as the shim's encode thread drains its queues on Windows.
 //!
-//! VA-API has no reference invalidation and no long-term references, so the
-//! repair ladder is the AMF/QSV one: every repair is an IDR, and repair IDRs
-//! are rate-limited by [`IdrGate`] (250 ms, the Master's storm gate rate).
+//! Two backends, chosen once at start-up (`host::choose_backend`):
+//!
+//! - **VA-API** has no reference invalidation and no long-term references, so
+//!   the repair ladder is the AMF/QSV one: every repair is an IDR, and repair
+//!   IDRs are rate-limited by [`IdrGate`] (250 ms, the Master's storm gate rate).
+//! - **NVENC** (`linux/nvenc.rs`) keeps Windows' ladder — RFI, then a
+//!   long-term reference, then an IDR — so requests go straight to the shim's
+//!   queue, which the encode drains, exactly as on Windows. [`rfi_enabled`]
+//!   is true only for it, which is what makes the Master advertise
+//!   reference-frame invalidation to Moonlight.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use crate::linux::nvenc;
 use std::time::{Duration, Instant};
 
 pub use crate::encoder_state::*;
 
-/// No reference-frame invalidation on Linux: VA-API has none (every repair is
-/// an IDR, as on AMF/QSV). NVENC-on-CUDA would make this per-backend.
-pub const RFI_ENABLED: bool = false;
+/// The NVENC backend is streaming (set once, before the Master starts).
+static NVENC_BACKEND: AtomicBool = AtomicBool::new(false);
+
+/// Choose where encode requests go for the life of the process. Called by
+/// `host::choose_backend` before the Master starts, so the SDP the Master
+/// builds later already knows whether RFI is on.
+pub(crate) fn set_nvenc_backend(on: bool) {
+    NVENC_BACKEND.store(on, Ordering::Relaxed);
+}
+
+fn nvenc_backend() -> bool {
+    NVENC_BACKEND.load(Ordering::Relaxed)
+}
+
+/// Reference-frame invalidation: NVENC has it, VA-API (and the test pattern)
+/// do not. Windows' twin is the constant `RFI_ENABLED`.
+pub fn rfi_enabled() -> bool {
+    nvenc_backend()
+}
 
 static FORCE_IDR: AtomicBool = AtomicBool::new(false);
 static REPAIR_PENDING: AtomicBool = AtomicBool::new(false);
@@ -28,12 +53,25 @@ static PENDING_BITRATE_KBPS: AtomicU32 = AtomicU32::new(0);
 /// keyframe request (already storm-gated by the Master), a rebind. Never
 /// delayed — some of these follow frames the client never received.
 pub fn request_idr_global() {
-    FORCE_IDR.store(true, Ordering::Relaxed);
+    if nvenc_backend() {
+        nvenc::request_idr();
+    } else {
+        FORCE_IDR.store(true, Ordering::Relaxed);
+    }
 }
 
 /// A client-reported lost range. With no reference invalidation the repair is
 /// an IDR, rate-limited by [`IdrGate`]; overlapping reports merge into one.
+///
+/// Under NVENC the range goes to the shim, which repairs it on the next
+/// encode by RFI, then a long-term reference, then an IDR; `local` (the
+/// client's own queue overflowed) keeps an IDR fallback from counting as
+/// congestion, as on Windows.
 pub fn queue_repair(first_frame: u64, last_frame: u64, local: bool) {
+    if nvenc_backend() {
+        nvenc::queue_repair(first_frame, last_frame, !local);
+        return;
+    }
     if !REPAIR_PENDING.swap(true, Ordering::Relaxed) {
         println!(
             "🩹 Repair: frames {first_frame}-{last_frame} lost{} → keyframe",
@@ -52,7 +90,19 @@ pub fn reconfigure_bitrate(bitrate_kbps: u32, _fps: u32) {
 /// name): a still screen must encode a slot for it rather than wait for the
 /// next keep-alive.
 pub fn encode_request_pending() -> bool {
+    if nvenc_backend() {
+        return nvenc::request_pending();
+    }
     FORCE_IDR.load(Ordering::Relaxed) || REPAIR_PENDING.load(Ordering::Relaxed)
+}
+
+/// Echo: the client has decoded everything up to `frame_index`, which lets an
+/// NVENC long-term-reference repair use the newest confirmed frame. VA-API
+/// has no long-term references.
+pub fn notify_ltr_acked(frame_index: u64) {
+    if nvenc_backend() {
+        nvenc::ltr_acked(frame_index);
+    }
 }
 
 pub(crate) fn take_force_idr() -> bool {

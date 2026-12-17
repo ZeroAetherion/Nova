@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Nova Setup
+Comment=Install what Nova needs, allow remote input, add the Nova launchers
+Icon=system-software-install
+Exec=sh -c 'exec "$(dirname "$1")/nova-setup.sh"' nova-setup %k
+Terminal=false

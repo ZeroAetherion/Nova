@@ -789,7 +789,7 @@ fn handle_control_message(
             } else {
                 None
             };
-            match (crate::encoder::RFI_ENABLED, range) {
+            match (crate::encoder::rfi_enabled(), range) {
                 (true, Some((first, last))) => {
                     println!("🎮 Control: ref-frame invalidation {first}-{last} → RFI recovery");
                     match worker_link {

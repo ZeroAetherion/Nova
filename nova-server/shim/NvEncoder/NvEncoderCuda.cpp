@@ -146,6 +146,10 @@ bool NvEncoderCuda::CopyIntoNextInput(cuda::CUmemorytype srcType, const void* sr
     bool ok = true;
     for (const Plane& p : planes)
     {
+        if (p.rows == 0)
+        {
+            continue;   // a packed RGB format has no chroma plane
+        }
         cuda::CUDA_MEMCPY2D m = {};
         m.srcMemoryType = srcType;
         if (srcType == cuda::CU_MEMORYTYPE_HOST)
