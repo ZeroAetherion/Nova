@@ -285,6 +285,10 @@ pub enum ControlMsg {
         /// fallback Worker).
         native_width: u32,
         native_height: u32,
+        /// The encoder GPU passed `encoder::probe_av1_encode`. The Master
+        /// offers AV1 (/serverinfo, RTSP DESCRIBE, Echo grants) only while the
+        /// current Worker says so. A trailing byte on the wire; absent = false.
+        av1_encode: bool,
     },
     /// Master -> Worker: raw Moonlight INPUT_DATA payload (the same bytes
     /// `control.rs` used to pass straight to `input::handle_input_packet`).
@@ -619,10 +623,11 @@ impl ControlMsg {
                 vec![tag::SECURE_DESKTOP_CHANGED, *secure as u8]
             }
             ControlMsg::PauseEncode { paused } => vec![tag::PAUSE_ENCODE, *paused as u8],
-            ControlMsg::WorkerCapabilities { vdd_capable, native_width, native_height } => {
+            ControlMsg::WorkerCapabilities { vdd_capable, native_width, native_height, av1_encode } => {
                 let mut out = vec![tag::WORKER_CAPABILITIES, *vdd_capable as u8];
                 write_u32(&mut out, *native_width);
                 write_u32(&mut out, *native_height);
+                out.push(*av1_encode as u8);
                 out
             }
             ControlMsg::CaptureRect { origin_x, origin_y, width, height } => {
@@ -725,10 +730,14 @@ impl ControlMsg {
                 let at = &mut 0usize;
                 let native_width = read_u32(sizes, at)?;
                 let native_height = read_u32(sizes, at)?;
+                // Absent (a Worker that predates the probe) = no AV1: offering
+                // a codec nobody checked is what this field exists to stop.
+                let av1_encode = sizes.get(*at).copied().unwrap_or(0) != 0;
                 Ok(ControlMsg::WorkerCapabilities {
                     vdd_capable: vdd != 0,
                     native_width,
                     native_height,
+                    av1_encode,
                 })
             }
             tag::CAPTURE_RECT => {
@@ -1035,6 +1044,10 @@ mod tests {
             // to restore a bitrate forever.
             ControlMsg::KeyframeStorm { active: true },
             ControlMsg::KeyframeStorm { active: false },
+            // The AV1 answer rides after the two sizes; a slip would read a
+            // size byte as the codec capability.
+            ControlMsg::WorkerCapabilities { vdd_capable: true, native_width: 3840, native_height: 2160, av1_encode: true },
+            ControlMsg::WorkerCapabilities { vdd_capable: false, native_width: 2560, native_height: 1440, av1_encode: false },
             // Echo display command (echo_rpc.rs). The variable-length id sits
             // before four fixed fields, so a framing slip here would decode as
             // a plausible-but-wrong mode — worth pinning.
@@ -1103,6 +1116,22 @@ mod tests {
             let msg = ControlMsg::ConfigureStart(cs);
             assert_eq!(ControlMsg::decode(&msg.encode()).unwrap(), msg);
         }
+    }
+
+    /// A capabilities report without the AV1 byte (the pre-probe layout)
+    /// must still decode, and must read as "no AV1" rather than guessing yes.
+    #[test]
+    fn worker_capabilities_without_the_av1_byte_means_no_av1() {
+        let full = ControlMsg::WorkerCapabilities {
+            vdd_capable: true, native_width: 1920, native_height: 1080, av1_encode: true,
+        }.encode();
+        let legacy = &full[..full.len() - 1];
+        assert_eq!(
+            ControlMsg::decode(legacy).unwrap(),
+            ControlMsg::WorkerCapabilities {
+                vdd_capable: true, native_width: 1920, native_height: 1080, av1_encode: false,
+            }
+        );
     }
 
     #[test]

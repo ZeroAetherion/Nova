@@ -75,5 +75,13 @@ NovaHwEncoder* NovaCreateVplEncoder();
 bool NovaAmfRuntimeAvailable();
 bool NovaVplRuntimeAvailable();
 
+// Can this device's GPU encode `codec` (0 = H.264, 1 = HEVC, 2 = AV1)?
+// 1 = yes, 0 = no, negative = the probe itself could not run (no runtime, not
+// this vendor's adapter). Opens a throwaway session at 1280x720 NV12 and
+// tears it down again; touches no shim state. Run once per Worker, before any
+// client can be offered the codec (gpu.rs / ControlMsg::WorkerCapabilities).
+int NovaAmfProbeCodec(ID3D11Device* device, int codec);
+int NovaVplProbeCodec(ID3D11Device* device, int codec);
+
 // shim.cpp's logger (same handle as every other shim line).
 void NovaShimLogExternal(const char* fmt, ...);

@@ -112,6 +112,12 @@ Aetherion work. **The repo split below is ON HOLD** until Beta-2 has been tested
 on the Xbox and multi-vendor GPU support has shipped. The checklist is approved;
 do not start it early.
 
+**Both follow-up gaps closed (2026-12-16, same branch, merged to `main`): AV1 is
+advertised only when the encoder GPU is probed and can encode it, and AMF/QSV
+repair keyframes are rate-limited. NVENC verified by the smoke test; the AMF/QSV
+halves are compile- and logic-verified only (the Radeon iGPU stays disabled, no
+Intel GPU).** Details in the two "Limits" bullets below.
+
 **What landed (`464c4cf`, branch `feat/multi-vendor-encoders`, CI green; deployed to the dev box, running `auto` = NVENC):** `[stream] encoder =
 "auto" | "nvenc" | "amf" | "qsv"` (default `auto`). **The NVENC path is
 unchanged** (preset, AQ, intra-refresh tiering, LTR/RFI, `StaticRefine`); the
@@ -155,9 +161,43 @@ smoke test below re-runs it as the control.
 - **Limits, stated honestly:**
   - AMF and QSV have no RFI or LTR, so every repair is an IDR (`DrainRepairQueue`
     falls through, and the IDR fallback is still charged as congestion).
-  - **The Master still advertises a static `0x1301`**, so a GPU without AV1
-    encode fails a session that negotiates AV1. Per-backend codec capability is
-    the follow-up.
+    **Closed 2026-12-16 — repair IDRs are rate-limited** in `HwEncodeFrame`:
+    a QUEUED repair arriving within `kHwRepairIdrMinGapMs` (250 ms = the storm
+    gate's 4/s) of the previous IDR is deferred, never dropped — it stays in the
+    queue, later reports merge into it, ranges the next IDR supersedes are
+    dropped as stale. **Only the repair queue is gated**; `g_force_idr`
+    (session start, rebinds, explicit client keyframe requests — already
+    storm-gated in the Master — and the Master's mandatory IDR after a config
+    hold) is never delayed, since some of those follow frames the client never
+    received. The session's first IDR does not start the clock. Logs: `⏳ AMF:
+    repair keyframe deferred`, `🔑 AMF: deferred repair keyframe sent … after N
+    frame(s)`. NVENC's `EncodeFrame` is untouched.
+    **The intra-refresh sweep stays Echo-only on AMF/QSV**, the NVENC rule of
+    2026-10-12 (Moonlight asks for an IDR on every loss; the sweep only paints
+    a line). Audit found one real misconfiguration: **AMF H.264's
+    `IntraRefreshNumMBsPerSlot` needs `MaxOfReferenceFrames > 1`** (AMD's
+    H.264 API doc), so with one reference the sweep was accepted and never ran
+    — H.264 now uses 2 references when the sweep is on. Both backends now log
+    the sweep the session ACCEPTED (AMF `GetProperty`, VPL `GetVideoParam`)
+    instead of repeating the request. AMF AV1 stripes are documented only as
+    "how many stripes in a frame": kept at one per 64-px row, i.e. a ~0.3 s
+    cycle at 4K120, faster than NVENC's 2.5 s; untuned without AV1-capable VCN.
+  - **AV1 is advertised only when probed — closed 2026-12-16.** Shim export
+    `ProbeEncodeCodec(backend, device, codec)` opens a throwaway session:
+    NVENC `nvEncGetEncodeGUIDs`, AMF `CreateComponent` + a 720p ULL `Init`,
+    VPL `MFXVideoENCODE_Query`. The **Worker** probes its encoder device
+    (`encoder::probe_av1_encode`) and reports `av1_encode` as a trailing byte on
+    `ControlMsg::WorkerCapabilities` (absent = false); the **Master** stores it
+    (`encoder::set_av1_encode_supported`). `0x1301` is now a CEILING:
+    `/serverinfo` serves `encoder::advertised_codec_modes(0x1301)`, RTSP
+    DESCRIBE emits `a=rtpmap:98 AV1/90000` only when supported (Sunshine
+    parity), and an Echo AV1 request is granted HEVC (clients build their
+    decoder from the grant). **Unknown = not offered**, so a client asking
+    before the Worker reports gets HEVC. The monolithic `run()` probes its own
+    device. Logs: `🎞️ AV1 probe (NVENC): …`, `🎞️ AV1 is now offered …`,
+    `🧩 Master: worker capabilities — … av1=true`. The smoke test asserts the
+    probe agrees with whether the AV1 session actually opened (RTX 5070:
+    `Some(true)`, opened).
   - **AMF is confirmed on real hardware** (2026-12-16, Ryzen 7 9800X3D Radeon
     iGPU, 2 CUs, Adrenalin 32.0.21045, `amfrt64` v1.4.37). Smoke test at
     1080p120: H.264 5.4 ms, HEVC 5.2 ms, HEVC HDR10 6.0 ms per frame; AV1 is
@@ -173,7 +213,11 @@ smoke test below re-runs it as the control.
   --lib --locked hwenc_smoke -- --ignored --nocapture --test-threads=1` runs
   `hwenc_smoke_{nvenc,amf,qsv}`. Each encodes H.264, HEVC, HEVC HDR10 and AV1 at
   1080p120, then checks the first-frame keyframe, an IDR on demand at frame 60,
-  a reconfigure, and no `DKIF` in AV1. **NVENC passes on the RTX 5070.**
+  a reconfigure, and no `DKIF` in AV1; it also checks the AV1 probe against the
+  AV1 open and, on AMF/QSV only, that a repair queued at frame 62 is deferred
+  and lands as the IDR on frame 64 after a 300 ms pause. **NVENC passes on the
+  RTX 5070** (re-run 2026-12-16 after the probe/gate change: P1, AQ off, the IR
+  tiers and every codec unchanged).
 
 ## 2026-12-16: **The still-screen keyframe needs real motion** (deployed, Xbox test owed) + **the repo split (now on hold, see above)**
 

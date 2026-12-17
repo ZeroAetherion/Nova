@@ -179,7 +179,13 @@ fn resp_describe(cseq: u32, is_hdr: bool) -> Vec<u8> {
     // attribute we were sending previously is NOT what Sunshine sends and is ignored by corever=1 clients.
     sdp.extend_from_slice(b"sprop-parameter-sets=AAAAAU\n");
     // AV1 capability (Sunshine rtsp.cpp:796-798: `if (active_av1_mode != 1) ss << "a=rtpmap:98 AV1/90000"`).
-    sdp.extend_from_slice(b"a=rtpmap:98 AV1/90000\n");
+    // Gated like Sunshine's: moonlight-common-c only negotiates AV1 when the
+    // DESCRIBE reply carries this line, so withholding it (as /serverinfo
+    // withholds the SCM bit) keeps a GPU without AV1 encode from being handed
+    // an AV1 session by a client working from a stale /serverinfo.
+    if crate::encoder::av1_encode_supported() {
+        sdp.extend_from_slice(b"a=rtpmap:98 AV1/90000\n");
+    }
     // stereo: channelCount=2, streams=1, coupledStreams=1, mapping=[0,1]
     sdp.extend_from_slice(b"a=fmtp:97 surround-params=21101\n");
     if is_hdr {

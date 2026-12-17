@@ -317,12 +317,24 @@ impl SessionRequest {
                 self.codec.as_str());
         }
 
+        // AV1 only from a GPU that was probed and encodes it (Ada+, RDNA 3+,
+        // Arc). Otherwise grant HEVC: Echo clients build their decoder from
+        // the GRANT, never the request, so this is a clean downgrade and not a
+        // stream the client cannot decode. HDR stays as decided above for the
+        // codec the client asked for (an AV1 request was SDR).
+        let codec = if self.codec == Codec::Av1 && !crate::encoder::av1_encode_supported() {
+            println!("🎞️  Echo: AV1 requested but the encoder GPU cannot encode AV1 — granting HEVC");
+            Codec::Hevc
+        } else {
+            self.codec
+        };
+
         Ok(StreamParams {
             width,
             height,
             fps,
             hdr,
-            codec: self.codec,
+            codec,
             bitrate_kbps: budget.video_kbps,
             app_id: self.app_id,
             host_audio: self.host_audio,
@@ -1784,6 +1796,20 @@ mod tests {
     /// say what the Worker will encode -- and the Worker encodes HDR10 for HEVC
     /// only. A grant that said `hdr` over an SDR AV1 stream would have the client
     /// configure a PQ decoder and show a washed-out picture with no error.
+    /// No unit test ever probes a GPU, so AV1 encode is "unknown" here, which
+    /// must read as unsupported: an AV1 request is granted HEVC (the client
+    /// builds its decoder from the grant) rather than a session whose encoder
+    /// open would fail. Nothing in the unit tests may call
+    /// `encoder::set_av1_encode_supported`, or this stops meaning anything.
+    #[test]
+    fn av1_request_is_granted_hevc_without_a_probed_av1_encoder() {
+        assert!(!crate::encoder::av1_encode_supported());
+        let req = SessionRequest { codec: Codec::Av1, hdr: false, ..SessionRequest::default() };
+        assert_eq!(req.validate(512).unwrap().codec, Codec::Hevc);
+        let req = SessionRequest { codec: Codec::H264, ..SessionRequest::default() };
+        assert_eq!(req.validate(512).unwrap().codec, Codec::H264, "other codecs are untouched");
+    }
+
     #[test]
     fn hdr_is_granted_for_hevc_only() {
         let with = |codec| SessionRequest { hdr: true, codec, ..SessionRequest::default() };

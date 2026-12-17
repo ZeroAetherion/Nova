@@ -7,6 +7,7 @@
 //
 // Configuration mirrors what NVENC does for Nova, not AMF's defaults:
 //   * ULTRA_LOW_LATENCY usage, speed preset, no B-frames, one reference
+//     (two for H.264 with the sweep on, which AMD requires for it)
 //   * CBR with a 4-frame VBV and no filler (NVENC's kVbvFrames / filler-off,
 //     the static-scene bandwidth fix of 2026-09-06)
 //   * infinite GOP: IDRs only on request (session start, repairs)
@@ -25,6 +26,7 @@
 #include <d3d10.h>   // ID3D10Multithread
 #include <cstring>
 #include <atomic>
+#include <string>
 
 #include "core/Factory.h"
 #include "components/VideoEncoderVCE.h"
@@ -170,7 +172,7 @@ public:
         LOG("✅ AMF READY (%s @ %dx%d, %d Kbps CBR, %d fps, %s, intra refresh %s)\n",
             CodecName(), m_cfg.width, m_cfg.height, m_cfg.bitrate_kbps, m_cfg.fps,
             m_cfg.hdr ? "HDR10 P010 BT.2020 PQ" : "SDR NV12 BT.709",
-            m_cfg.intra_refresh ? "ON" : "off");
+            IntraRefreshReadBack().c_str());
         return 0;
     }
 
@@ -241,6 +243,40 @@ public:
 private:
     const char* CodecName() const {
         return m_cfg.codec == 1 ? "hevc" : m_cfg.codec == 2 ? "av1" : "h264";
+    }
+
+    // What the encoder ACCEPTED for the sweep, read back after Init. Set()
+    // logs a refusal, but a property can be accepted and still be ignored by
+    // a usage/driver combination, and "intra refresh ON" in the READY line
+    // used to repeat the request. This says what the session holds.
+    std::string IntraRefreshReadBack() const {
+        if (!m_cfg.intra_refresh) return "off";
+        amf_int64 v = -1;
+        AMF_RESULT r = AMF_FAIL;
+        const char* unit = "";
+        switch (m_cfg.codec) {
+        case 1:
+            r = m_enc->GetProperty(AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT, &v);
+            unit = " CTB(s)/frame";
+            break;
+        case 2: {
+            amf_int64 mode = -1;
+            if (m_enc->GetProperty(AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE, &mode) == AMF_OK &&
+                mode != AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE__CONTINUOUS) {
+                return "REQUESTED but the encoder reports mode " + std::to_string((long long)mode);
+            }
+            r = m_enc->GetProperty(AMF_VIDEO_ENCODER_AV1_INTRAREFRESH_STRIPES, &v);
+            unit = " stripe(s), continuous";
+            break;
+        }
+        default:
+            r = m_enc->GetProperty(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, &v);
+            unit = " MB(s)/frame";
+            break;
+        }
+        if (r != AMF_OK) return std::string("ON (read-back unavailable: ") + ResultName(r) + ")";
+        if (v <= 0)      return "REQUESTED but the encoder holds 0 — no sweep";
+        return "ON, " + std::to_string((long long)v) + unit;
     }
 
     template <typename T>
@@ -354,7 +390,14 @@ private:
             if (m_cfg.intra_refresh) {
                 Set(AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE,
                     (amf_int64)AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE__CONTINUOUS);
-                // Stripes of 64 rows, one per frame across ~2.5 s of frames.
+                // AMD documents this only as ">= 1, how many stripes in a frame
+                // for intra refresh", with no upper bound. One stripe per
+                // 64-px superblock row is the finest split that is certainly
+                // whole superblocks; refreshing one stripe per frame, the cycle
+                // is `height / 64` frames (34 at 2160p: ~0.3 s at 120 fps),
+                // FASTER and denser than the ~2.5 s NVENC/H.264/HEVC sweep. Not
+                // stretched further without AV1-capable VCN hardware to measure
+                // it on; IntraRefreshReadBack() logs what the session accepted.
                 const int64_t stripes = (m_cfg.height + 63) / 64;
                 Set(AMF_VIDEO_ENCODER_AV1_INTRAREFRESH_STRIPES, stripes > 0 ? stripes : (int64_t)1);
             } else {
@@ -391,7 +434,12 @@ private:
             Set(AMF_VIDEO_ENCODER_ENFORCE_HRD, true);
             Set(AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS, (amf_int64)64);
             Set(AMF_VIDEO_ENCODER_B_PIC_PATTERN, (amf_int64)0);
-            Set(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, (amf_int64)1);
+            // AMD's H.264 API doc: IntraRefreshNumMBsPerSlot is "available only
+            // when MaxOfReferenceFrames is greater than 1 and NumOfLTR is 0".
+            // With one reference the sweep below was accepted and then never
+            // ran. Two references costs one DPB slot and nothing on the wire
+            // (still P-only, no B-frames, no LTR); one is kept without the sweep.
+            Set(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, (amf_int64)(m_cfg.intra_refresh ? 2 : 1));
             Set(AMF_VIDEO_ENCODER_IDR_PERIOD, kLongGop);
             Set(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, (amf_int64)0);
             Set(AMF_VIDEO_ENCODER_CABAC_ENABLE, (amf_int64)1);
@@ -480,3 +528,50 @@ private:
 NovaHwEncoder* NovaCreateAmfEncoder() { return new AmfEncoder(); }
 
 bool NovaAmfRuntimeAvailable() { return LoadRuntime() != nullptr; }
+
+// Creating the component is the first gate (an iGPU without AV1 encode answers
+// AMF_CODEC_NOT_SUPPORTED there, live on the 9800X3D's RDNA 2 iGPU), but not
+// proof on every driver, so a small ULL Init must succeed as well.
+int NovaAmfProbeCodec(ID3D11Device* device, int codec) {
+    amf::AMFFactory* factory = LoadRuntime();
+    if (!factory || !device) return -1;
+
+    // As Init() does: AMF may drive the immediate context from its threads.
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt))) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+
+    amf::AMFContextPtr ctx;
+    if (factory->CreateContext(&ctx) != AMF_OK || !ctx) return -2;
+    AMF_RESULT r = ctx->InitDX11(device, amf::AMF_DX11_1);
+    if (r != AMF_OK) {
+        ctx->Terminate();
+        return -3;
+    }
+
+    const wchar_t* component = codec == 1 ? AMFVideoEncoder_HEVC
+                             : codec == 2 ? AMFVideoEncoder_AV1
+                             :              AMFVideoEncoderVCE_AVC;
+    int supported = 0;
+    const char* step = "CreateComponent";
+    amf::AMFComponentPtr enc;
+    r = factory->CreateComponent(ctx, component, &enc);
+    if (r == AMF_OK && enc) {
+        switch (codec) {
+        case 1:  enc->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, (amf_int64)AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY); break;
+        case 2:  enc->SetProperty(AMF_VIDEO_ENCODER_AV1_USAGE,  (amf_int64)AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY);  break;
+        default: enc->SetProperty(AMF_VIDEO_ENCODER_USAGE,      (amf_int64)AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);      break;
+        }
+        step = "Init(NV12 1280x720)";
+        r = enc->Init(amf::AMF_SURFACE_NV12, 1280, 720);
+        supported = (r == AMF_OK) ? 1 : 0;
+        enc->Terminate();
+        enc.Release();
+    }
+    ctx->Terminate();
+    LOG("[AMF] probe %S: %s (%s %s)\n", component, supported ? "supported" : "NOT supported",
+        step, ResultName(r));
+    return supported;
+}

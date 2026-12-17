@@ -909,6 +909,10 @@ async fn handle_request(
     tray_tx: Arc<std::sync::mpsc::SyncSender<crate::tray::TrayCmd>>,
     global_pin: Arc<Mutex<(String, String)>>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    // `codec_mode_support` is the ceiling of what Nova implements; what is
+    // SERVED drops AV1 unless the encoder GPU was probed and can encode it.
+    // Read per request: the Worker's report can arrive after this server binds.
+    let codec_mode_support = crate::encoder::advertised_codec_modes(codec_mode_support);
     let full_uri = req.uri().to_string();
     if !full_uri.contains("/serverinfo") {
         println!("📥 {} Moonlight Request: {}", port_tag, full_uri);

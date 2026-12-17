@@ -18,6 +18,11 @@
 //! - every later frame produces bytes, a requested IDR arrives on the next
 //!   frame, and a bitrate reconfigure mid-stream is accepted,
 //! - AV1 output carries no IVF header ("DKIF"),
+//! - `encoder::probe_av1_encode` agrees with whether the AV1 session opened
+//!   (the probe is what decides whether clients are offered AV1),
+//! - on AMF/QSV, a repair queued right after an IDR is DEFERRED (the next
+//!   frames are P-frames) and goes out as an IDR once the 250 ms gap has
+//!   passed; NVENC repairs with RFI/LTR and is not gated,
 //!
 //! and prints the mean encode time against the 120 fps budget. NVENC runs the
 //! same cases as the control: it is the proof that splitting the shim's
@@ -127,7 +132,7 @@ struct CaseResult {
     outcome: Result<String, String>,
 }
 
-fn run_case(device: &ID3D11Device, codec: Codec, hdr: bool) -> CaseResult {
+fn run_case(device: &ID3D11Device, backend: Backend, codec: Codec, hdr: bool) -> CaseResult {
     let label = format!("{}{}", codec.as_str(), if hdr { " HDR10" } else { "" });
     let is_hevc = codec == Codec::Hevc;
     let is_av1 = codec == Codec::Av1;
@@ -151,6 +156,16 @@ fn run_case(device: &ID3D11Device, codec: Codec, hdr: bool) -> CaseResult {
         if i == 80 {
             encoder::reconfigure_bitrate(10_000, 0);
         }
+        // The AMF/QSV repair gate: frame 61 reported lost a few ms after the
+        // requested IDR at 60. Frames 62-63 must stay P (deferred, not
+        // dropped); after the gap has passed, frame 64 must be the IDR.
+        let gated = backend != Backend::Nvenc;
+        if gated && i == 62 {
+            encoder::queue_repair(61, 61, false);
+        }
+        if gated && i == 64 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
         let t0 = Instant::now();
         let n = enc.encode_frame(&sources[(i % 8) as usize], &mut out, i);
         total_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -167,6 +182,12 @@ fn run_case(device: &ID3D11Device, codec: Codec, hdr: bool) -> CaseResult {
         }
         if i == 60 && ty != 2 {
             return CaseResult { label, outcome: Err(format!("requested IDR did not arrive on frame 60 (type {ty})")) };
+        }
+        if gated && (i == 62 || i == 63) && ty == 2 {
+            return CaseResult { label, outcome: Err(format!("repair IDR at frame {i} was not deferred (gap < 250 ms)")) };
+        }
+        if gated && i == 64 && ty != 2 {
+            return CaseResult { label, outcome: Err(format!("deferred repair IDR did not arrive on frame 64 (type {ty})")) };
         }
         if is_av1 && bytes.starts_with(b"DKIF") {
             return CaseResult { label, outcome: Err("AV1 output carries an IVF header".into()) };
@@ -209,10 +230,16 @@ fn smoke(vendor: u32, backend: Backend) {
     let device = device_on(&adapter);
     assert_eq!(gpu::device_vendor(&device), Some(vendor));
 
+    let av1_probe = encoder::probe_av1_encode(&device);
+    println!("  🔎 AV1 probe: {av1_probe:?}");
     let cases = [(Codec::H264, false), (Codec::Hevc, false), (Codec::Hevc, true), (Codec::Av1, false)];
     let mut baseline_failed = Vec::new();
+    let mut av1_opened = None;
     for (codec, hdr) in cases {
-        let r = run_case(&device, codec, hdr);
+        let r = run_case(&device, backend, codec, hdr);
+        if codec == Codec::Av1 {
+            av1_opened = Some(!matches!(&r.outcome, Err(e) if e.starts_with("open failed")));
+        }
         match &r.outcome {
             Ok(s) => println!("  ✅ {:<12} {s}", r.label),
             Err(e) => {
@@ -224,6 +251,14 @@ fn smoke(vendor: u32, backend: Backend) {
         }
     }
     assert!(baseline_failed.is_empty(), "{} baseline codec(s) failed: {baseline_failed:?}", backend.name());
+    // The probe decides what clients are offered; it must match reality in
+    // both directions (a false "yes" fails sessions, a false "no" hides AV1).
+    assert_eq!(
+        av1_probe,
+        av1_opened,
+        "{}: the AV1 probe disagrees with whether an AV1 session actually opened",
+        backend.name()
+    );
 }
 
 #[test]

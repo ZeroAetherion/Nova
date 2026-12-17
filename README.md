@@ -332,7 +332,7 @@ WGC BGRA8 → typed-RTV pixel shaders (BT.709 full→limited) → NV12 → NVENC
 WGC R16G16B16A16_Float (FP16 scRGB, VDD Advanced Color) → pixel shaders (scRGB→P010 BT.2020 PQ) → NVENC HEVC Main10 + HDR10 MDCV/CLL SEI
 
 ### AV1 notes
-Confirmed working end-to-end (Moonlight Android, Pixel 9 Pro). Nova emits the low-overhead OBU bitstream Moonlight expects (`TD → SEQ_HDR → FRAME` on keyframes) — the NVIDIA SDK sample class's default IVF container wrapping is disabled, which was the root cause of AV1 being undecodable in earlier builds. Currently 8-bit SDR (Main8, `0x1000`); AV1 Main10/HDR is a planned follow-up. **NVENC AV1 encode requires an RTX 40-series (Ada) or newer GPU.**
+Confirmed working end-to-end (Moonlight Android, Pixel 9 Pro). Nova emits the low-overhead OBU bitstream Moonlight expects (`TD → SEQ_HDR → FRAME` on keyframes) — the NVIDIA SDK sample class's default IVF container wrapping is disabled, which was the root cause of AV1 being undecodable in earlier builds. Currently 8-bit SDR (Main8, `0x1000`); AV1 Main10/HDR is a planned follow-up. **NVENC AV1 encode requires an RTX 40-series (Ada) or newer GPU.** Nova checks the encoding GPU at startup and advertises AV1 only when it passes (log line `🎞️ AV1 probe`); on any other GPU, clients negotiate HEVC or H.264 instead.
 
 ---
 
@@ -529,7 +529,8 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
   - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
   - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *Confirmed on real hardware: a Ryzen 7 9800X3D's integrated Radeon streamed 4K HDR10 HEVC at about 50 fps with no stalls or errors. Integrated Radeon graphics suit up to 4K60 or 1440p120; that iGPU has no AV1 encoder.*
   - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+). *New in this build, still awaiting a live hardware test.*
-  - AMD and Intel repair every lost frame with a keyframe (NVENC can usually avoid one), and AV1 needs a GPU whose encoder supports it.
+  - **AV1 is offered only when your GPU can encode it.** At startup Nova asks the encoding GPU whether it has an AV1 encoder (NVIDIA RTX 40-series and newer, AMD RDNA 3 and newer, Intel Arc and Core Ultra). If it does not, clients are offered H.264 and HEVC only and pick one of those automatically, so you never get a session that fails because AV1 was negotiated on hardware without it.
+  - **Recovering from packet loss:** NVENC repairs most lost frames without a keyframe. AMD and Intel have no equivalent, so a lost frame costs a keyframe. To keep that from flooding the network, a repair that arrives within 250 ms of the previous keyframe waits until 250 ms have passed (it is never dropped). Sessions from Nova's own Echo clients also get a rolling intra-refresh that gradually heals minor damage in between. *This AMD and Intel recovery behaviour is checked in the build and in code review; it has not yet been measured on AMD or Intel hardware.*
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
 - **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)

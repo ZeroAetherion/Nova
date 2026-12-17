@@ -9,6 +9,7 @@
 #include <fcntl.h>    // _O_APPEND, _O_TEXT
 #include <vector>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include "nvEncodeAPI.h"
@@ -3191,6 +3192,93 @@ extern "C" __declspec(dllexport) int HwEncoderRuntimeAvailable(int backend) {
     }
 }
 
+// NVENC's half of ProbeEncodeCodec: a throwaway encode session on the device,
+// asked for its codec GUID list (what nvEncGetEncodeGUIDs reports is exactly
+// what nvEncInitializeEncoder will accept; AV1 = Ada and newer). Never touches
+// g_nvEncoder or any other session state.
+static int ProbeNvencCodec(ID3D11Device* device, int codec) {
+    if (!NvencRuntimeAvailable()) return -1;   // delay-loaded: never call into a missing DLL
+    NV_ENCODE_API_FUNCTION_LIST fl = {};
+    fl.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    if (NvEncodeAPICreateInstance(&fl) != NV_ENC_SUCCESS || !fl.nvEncOpenEncodeSessionEx) return -2;
+
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p = {};
+    p.version    = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+    p.device     = device;
+    p.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+    p.apiVersion = NVENCAPI_VERSION;
+    void* enc = nullptr;
+    const NVENCSTATUS st = fl.nvEncOpenEncodeSessionEx(&p, &enc);
+    if (st != NV_ENC_SUCCESS || !enc) {
+        ShimLog("[NVENC] probe: nvEncOpenEncodeSessionEx failed (%d)\n", (int)st);
+        if (enc) fl.nvEncDestroyEncoder(enc);
+        return -3;
+    }
+    const GUID want = codec == 1 ? NV_ENC_CODEC_HEVC_GUID
+                    : codec == 2 ? NV_ENC_CODEC_AV1_GUID
+                    :              NV_ENC_CODEC_H264_GUID;
+    int supported = 0;
+    uint32_t count = 0;
+    if (fl.nvEncGetEncodeGUIDCount(enc, &count) == NV_ENC_SUCCESS && count > 0) {
+        std::vector<GUID> guids(count);
+        uint32_t got = 0;
+        if (fl.nvEncGetEncodeGUIDs(enc, guids.data(), count, &got) == NV_ENC_SUCCESS) {
+            for (uint32_t i = 0; i < got && i < count; ++i)
+                if (IsEqualGUID(guids[i], want)) supported = 1;
+        }
+    }
+    fl.nvEncDestroyEncoder(enc);
+    ShimLog("[NVENC] probe %s: %s (%u encode GUID(s) reported)\n",
+            codec == 1 ? "HEVC" : codec == 2 ? "AV1" : "H.264",
+            supported ? "supported" : "NOT supported", count);
+    return supported;
+}
+
+// Can the GPU behind `d3d11_device` encode `codec` (0 = H.264, 1 = HEVC,
+// 2 = AV1)? `backend`: 0 = NVENC, 1 = AMF, 2 = QSV (encoder.rs hw_backend_id).
+// 1 = yes, 0 = no, negative = the probe could not run. Each probe opens and
+// closes its own throwaway session; no shim encoder state is read or written,
+// so it is safe beside a live session on the same device.
+extern "C" __declspec(dllexport) int ProbeEncodeCodec(int backend, void* d3d11_device, int codec) {
+    if (!d3d11_device || codec < 0 || codec > 2) return -1;
+    ID3D11Device* device = (ID3D11Device*)d3d11_device;
+    switch (backend) {
+        case 0:           return ProbeNvencCodec(device, codec);
+        case NOVA_HW_AMF: return NovaAmfProbeCodec(device, codec);
+        case NOVA_HW_QSV: return NovaVplProbeCodec(device, codec);
+        default:          return -1;
+    }
+}
+
+// ── Repair keyframes are rate-limited on AMF / QSV ──────────────────────────
+//
+// NVENC answers a client's invalidation range with RFI or LTR -- a P-frame.
+// These backends have neither, so DrainRepairQueue turns EVERY queued repair
+// into an IDR, and under sustained loss that is a keyframe per loss report:
+// each one a multi-frame burst that causes more of the loss it repairs (and,
+// on an iGPU at 4K, a slow encode). So a repair that arrives within
+// kHwRepairIdrMinGapMs of the previous IDR is DEFERRED, never dropped: it
+// stays queued (later reports merge into it, and any range that the next IDR
+// supersedes is dropped as stale by DrainRepairQueue) and the first frame
+// after the gap is the IDR. 250 ms = the 4 keyframes/s that control.rs's
+// storm gate allows a Moonlight client.
+//
+// Only the repair QUEUE is gated. g_force_idr -- the session's start,
+// rebinds, a client's explicit keyframe request (already storm-gated in the
+// Master), the Master's mandatory IDR after a configuration hold -- is never
+// delayed, because some of those follow frames the client never received and
+// a P-frame there would decode into garbage. The session's first IDR does not
+// start the clock either: a client that lost it must be answered at once.
+static constexpr int64_t kHwRepairIdrMinGapMs = 250;
+static bool                                  g_hwIdrClockArmed = false;
+static std::chrono::steady_clock::time_point g_hwLastIdrAt;
+static uint32_t                              g_hwRepairDeferredFrames = 0;
+
+static bool RepairQueued() {
+    std::lock_guard<std::mutex> lk(g_repairMutex);
+    return g_repairPending;
+}
+
 extern "C" __declspec(dllexport) int CleanupEncoder(void* encoder);
 
 // Open + configure an AMF/QSV session on `device` and build the conversion
@@ -3285,17 +3373,42 @@ extern "C" __declspec(dllexport) int HwEncodeFrame(
     if (!ConvertFrameIntoEncoderInput((ID3D11Texture2D*)d3d11_texture)) return 0;
 
     // Same request plumbing as NVENC: the forced-IDR flag, then the repair
-    // queue (which, with no NVENC session, always resolves to an IDR).
-    bool forceIdr = g_force_idr.exchange(false);
-    if (DrainRepairQueue(forceIdr)) forceIdr = true;
-    if (g_lastEncodedFrameIndex.load() == 0) forceIdr = true;   // the session's first frame
+    // queue (which, with no NVENC session, always resolves to an IDR) --
+    // except that the queue is only drained once the repair gap is open.
+    const bool firstFrame = g_lastEncodedFrameIndex.load() == 0;   // the session's first frame
+    bool forceIdr = g_force_idr.exchange(false) || firstFrame;
+    bool repairIdr = false;
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t sinceIdrMs = g_hwIdrClockArmed
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(now - g_hwLastIdrAt).count()
+        : INT64_MAX;
+    if (forceIdr || sinceIdrMs >= kHwRepairIdrMinGapMs) {
+        if (DrainRepairQueue(forceIdr)) { forceIdr = true; repairIdr = true; }
+    } else if (RepairQueued()) {
+        if (g_hwRepairDeferredFrames++ == 0) {
+            ShimLog("⏳ %s: repair keyframe deferred — the last IDR went out %lld ms ago "
+                    "(at most one repair IDR per %lld ms; the request stays queued)\n",
+                    g_hwEnc->Name(), (long long)sinceIdrMs, (long long)kHwRepairIdrMinGapMs);
+        }
+    }
 
     g_hwOut.clear();
     const int rc = g_hwEnc->Encode(forceIdr, frame_index, g_hwOut);
     if (rc < 0) return rc;
 
     g_lastEncodedFrameIndex.store(frame_index);
-    if (forceIdr) g_lastIdrFrameIndex.store(frame_index);
+    if (forceIdr) {
+        g_lastIdrFrameIndex.store(frame_index);
+        if (repairIdr && g_hwRepairDeferredFrames > 0) {
+            ShimLog("🔑 %s: deferred repair keyframe sent at frame %llu after %u frame(s)\n",
+                    g_hwEnc->Name(), (unsigned long long)frame_index, g_hwRepairDeferredFrames);
+        }
+        g_hwRepairDeferredFrames = 0;   // any IDR answers whatever was deferred
+        if (!firstFrame) {
+            g_hwLastIdrAt     = now;
+            g_hwIdrClockArmed = true;
+        }
+    }
     g_lastFrameRecovery.store(false);
     g_lastFrameLtrRecovery.store(false);
 
@@ -3329,5 +3442,7 @@ extern "C" __declspec(dllexport) int CleanupHwEncoder() {
     g_hwOut.clear();
     g_lastEncodedFrameIndex.store(0);
     g_lastIdrFrameIndex.store(0);
+    g_hwIdrClockArmed        = false;   // the next session starts with an IDR anyway
+    g_hwRepairDeferredFrames = 0;
     return CleanupEncoder(nullptr);
 }

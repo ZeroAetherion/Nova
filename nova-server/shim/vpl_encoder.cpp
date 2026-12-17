@@ -29,7 +29,9 @@
 #include <dxgi1_2.h>
 #include <d3d10.h>   // ID3D10Multithread
 #include <cstring>
+#include <cstdio>
 #include <atomic>
+#include <string>
 
 #include "vpl/mfx.h"
 
@@ -170,6 +172,11 @@ public:
             return -6;
         }
         m_inited = true;
+        // A warning from ENCODE_Init means the runtime corrected something,
+        // and IntRefCycleSize is the usual casualty (it is clamped to the
+        // macroblock columns a vertical sweep can walk). Report what the
+        // session really holds, not what was asked for.
+        const std::string intraReadBack = IntraRefreshReadBack(s);
 
         // Bitstream buffer: worst case for one frame (an IDR) at this size.
         m_bsBuf.resize((size_t)m_cfg.width * m_cfg.height * 3 / 2 + (1 << 20));
@@ -196,7 +203,7 @@ public:
             "lowpower %s, intra refresh %s)\n",
             CodecName(), m_cfg.width, m_cfg.height, m_cfg.bitrate_kbps, m_cfg.fps,
             m_cfg.hdr ? "HDR10 P010 BT.2020 PQ" : "SDR NV12 BT.709", ver.Major, ver.Minor, adapter,
-            m_lowPower == MFX_CODINGOPTION_ON ? "on" : "off", m_intraOn ? "ON" : "off");
+            m_lowPower == MFX_CODINGOPTION_ON ? "on" : "off", intraReadBack.c_str());
         return 0;
     }
 
@@ -268,6 +275,30 @@ public:
 private:
     const char* CodecName() const {
         return m_cfg.codec == 1 ? "hevc" : m_cfg.codec == 2 ? "av1" : "h264";
+    }
+
+    std::string IntraRefreshReadBack(mfxStatus initStatus) {
+        if (!m_cfg.intra_refresh) return "off";
+        if (!m_intraOn) return "REQUESTED but refused by every configuration — repairs are IDR-only";
+        mfxExtCodingOption2 co2 = {};
+        co2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
+        co2.Header.BufferSz = sizeof(co2);
+        mfxExtBuffer* ext[] = { &co2.Header };
+        mfxVideoParam got = {};
+        got.ExtParam    = ext;
+        got.NumExtParam = 1;
+        const mfxStatus s = MFXVideoENCODE_GetVideoParam(m_session, &got);
+        if (s != MFX_ERR_NONE)
+            return std::string("ON (read-back unavailable: ") + StatusName(s) + ")";
+        if (co2.IntRefType == MFX_REFRESH_NO || co2.IntRefCycleSize < 2)
+            return "REQUESTED but the runtime holds no sweep";
+        const int fps = m_cfg.fps > 0 ? m_cfg.fps : 60;
+        char line[160];
+        snprintf(line, sizeof(line), "ON, %s, cycle %u frames (%.1f s)%s",
+                 co2.IntRefType == MFX_REFRESH_VERTICAL ? "vertical" : "horizontal/slice",
+                 (unsigned)co2.IntRefCycleSize, (double)co2.IntRefCycleSize / fps,
+                 initStatus > MFX_ERR_NONE ? ", corrected by the runtime" : "");
+        return line;
     }
 
     void BuildParams(mfxU16 lowPower, bool intra) {
@@ -445,4 +476,57 @@ bool NovaVplRuntimeAvailable() {
     }
     g_runtimeProbe.store(present ? 1 : 0);
     return present;
+}
+
+// MFXVideoENCODE_Query on a session for the device's own adapter: the runtime
+// answers MFX_ERR_UNSUPPORTED for a codec the GPU cannot encode (AV1 before
+// Arc / Xe-LPG). Low-power first, then the shader path, as Init() tries them.
+int NovaVplProbeCodec(ID3D11Device* device, int codec) {
+    if (!device || !NovaVplRuntimeAvailable()) return -1;
+    const int adapter = AdapterIndexOf(device);
+    mfxLoader loader = MakeLoader(adapter);
+    if (!loader) return -2;
+    mfxSession session = nullptr;
+    mfxStatus s = MFXCreateSession(loader, 0, &session);
+    if (s != MFX_ERR_NONE) {
+        MFXUnload(loader);
+        return -3;   // not an Intel adapter, or no runtime for it
+    }
+    MFXVideoCORE_SetHandle(session, MFX_HANDLE_D3D11_DEVICE, device);
+
+    const mfxU32 codecId = codec == 1 ? MFX_CODEC_HEVC : codec == 2 ? MFX_CODEC_AV1 : MFX_CODEC_AVC;
+    int supported = 0;
+    for (mfxU16 lowPower : { (mfxU16)MFX_CODINGOPTION_ON, (mfxU16)MFX_CODINGOPTION_OFF }) {
+        mfxVideoParam in = {};
+        in.mfx.CodecId           = codecId;
+        in.mfx.CodecProfile      = codec == 1 ? MFX_PROFILE_HEVC_MAIN
+                                 : codec == 2 ? MFX_PROFILE_AV1_MAIN : MFX_PROFILE_AVC_HIGH;
+        in.mfx.TargetUsage       = MFX_TARGETUSAGE_BEST_SPEED;
+        in.mfx.LowPower          = lowPower;
+        in.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
+        in.mfx.TargetKbps        = 5000;
+        in.mfx.MaxKbps           = 5000;
+        in.mfx.GopRefDist        = 1;
+        in.mfx.NumRefFrame       = 1;
+        mfxFrameInfo& fi = in.mfx.FrameInfo;
+        fi.FourCC        = MFX_FOURCC_NV12;
+        fi.ChromaFormat  = MFX_CHROMAFORMAT_YUV420;
+        fi.PicStruct     = MFX_PICSTRUCT_PROGRESSIVE;
+        fi.Width         = 1280;
+        fi.Height        = 720;
+        fi.CropW         = 1280;
+        fi.CropH         = 720;
+        fi.FrameRateExtN = 60;
+        fi.FrameRateExtD = 1;
+        in.IOPattern     = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        mfxVideoParam out = in;
+        s = MFXVideoENCODE_Query(session, &in, &out);
+        if (s >= MFX_ERR_NONE) { supported = 1; break; }   // a warning = supported, with corrections
+    }
+    MFXClose(session);
+    MFXUnload(loader);
+    LOG("[QSV] probe %s on adapter %d: %s (%s)\n",
+        codec == 1 ? "HEVC" : codec == 2 ? "AV1" : "H.264", adapter,
+        supported ? "supported" : "NOT supported", StatusName(s));
+    return supported;
 }
