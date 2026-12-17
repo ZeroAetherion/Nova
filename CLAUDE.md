@@ -104,7 +104,34 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-17 (latest): **Linux port, Phase 3 — the `shim.cpp` NVENC split (Windows first) + a Linux test bundle** (branch `feat/nvenc-split`)
+## 2026-12-17 (latest): **Linux CONFIRMED ON REAL HARDWARE** — the test bundle streamed from an Ubuntu 24.04 live USB
+
+The CI-built `nova-linux-test.tar.gz` (branch `feat/nvenc-split`, glibc 2.39
+floor) ran end to end on the dev box booted from an **Ubuntu 24.04.5 LTS
+Desktop live USB** (GNOME, Ubuntu's default desktop), Ryzen 7 9800X3D with the
+**Radeon iGPU enabled in the BIOS**. Operator-confirmed:
+
+| Piece | Result |
+|---|---|
+| VA-API encode, AMD `radeonsi` on `renderD129` | ✅ H.264 + HEVC probed and streaming (no AV1: this iGPU has no AV1 encoder) |
+| ScreenCast portal **v5** | ✅ approved once; the `restore_token` was saved and reused |
+| PipeWire audio capture → Opus | ✅ |
+| `/dev/uinput` keyboard + mouse | ✅ after `60-nova-uinput.rules` + `udevadm control --reload` / `trigger` |
+| Pairing via `nova-server pin <PIN>` | ✅ |
+| Live stream | ✅ "worked great" |
+
+- **The live ISO lacks three runtime packages** that a normal install usually
+  has: `libva2`, `libva-drm2`, `mesa-va-drivers`. `test-probe.sh` named all
+  three (its per-line `ldd` / VA-API hints) and after `sudo apt install` of
+  them `libnova_vaapi.so` resolved cleanly. Documented in the bundle README
+  and the repo README's Linux section; **not** worked around by bundling them
+  (the `.so` must stay linked to the system libva and the system's driver).
+- **Still unproven on hardware:** Intel (`iHD`), KDE Plasma, AV1 on Linux,
+  which capture path the session negotiated (DMA-BUF LINEAR vs shm — the log
+  says; not captured this time), and anything NVIDIA (the 5070 ran under
+  nouveau, which has no encode; NVENC-on-Linux is not wired yet).
+
+## 2026-12-17 (evening): **Linux port, Phase 3 — the `shim.cpp` NVENC split (Windows first) + a Linux test bundle** (branch `feat/nvenc-split`)
 
 Phase 2 merged as PR #12 (`eb8ed25`). **The NVENC session no longer knows
 where its pictures come from.** Everything Nova decides about an NVENC
@@ -180,6 +207,8 @@ and NVENC-on-Linux is not wired yet.
 
 ## 2026-12-17 (later): **Linux port, Phase 2 — a real Worker: portal capture, VA-API, uinput, PipeWire audio** (branch `feat/linux-phase2`)
 
+**Superseded the same day: Phase 2 ran on real hardware (AMD radeonsi, GNOME,
+Ubuntu 24.04.5 live USB) — see the top Linux section.** As written at the time:
 Phase 1 merged as PR #11 (`4c74086`). **Nothing in this phase has run on
 real Linux hardware**: there is still no Linux box, WSL has no `/dev/dri`, no
 portal and no uinput access. What is proven is that it builds warning-free,

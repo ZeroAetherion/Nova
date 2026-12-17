@@ -31,6 +31,23 @@ so an NVIDIA-only PC streams the test pattern for now.
   PARTIAL    exit 1   Nova runs, but streams its test pattern (see the FAIL lines)
   NOT READY  exit 2   a library is missing or libnova_vaapi.so failed to load
 
+Each FAIL line names the package that fixes it for your distribution.
+
+Booting an Ubuntu 24.04 live USB ("Try Ubuntu")? The live image leaves out
+three packages a normal install usually has. Install them, then re-run the
+probe:
+
+  sudo apt update
+  sudo apt install libva2 libva-drm2 mesa-va-drivers
+
+(mesa-va-drivers is the AMD driver; for Intel add intel-media-va-driver.)
+Packages installed in a live session are lost at reboot unless the USB was
+made with a persistent partition.
+
+Confirmed working on real hardware: Ubuntu 24.04.5 LTS, GNOME, Ryzen 7
+9800X3D integrated Radeon (radeonsi): H.264 + HEVC encoding, screen capture
+through the ScreenCast portal, PipeWire audio, and remote keyboard/mouse.
+
 
 2. Remote mouse and keyboard (once, needs root)
 ------------------------------------------------
