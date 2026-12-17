@@ -104,7 +104,68 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-17 (latest): **Linux port, Phase 5 — nova.log, the tray icon, start at sign-in, a per-user install** (branch `feat/linux-phase5`)
+## 2026-12-17 (latest): **Linux port, Phase 6 — gamepads over uinput + the first Linux Preview release** (branch `feat/linux-phase6`)
+
+Phase 5 merged as PR #15 (`a6747b8`). Its CI first failed on a real bug the
+new `nova.log` check caught: the global `NvencCudaPipeline g_pipe`'s
+destructor ran `Close()` at every process exit, and `Close()` asked for the
+CUDA driver unconditionally — on a box without NVIDIA that loaded libcuda at
+exit and printed `[CUDA] libcuda.so.1 is not installed` to stdout, even for
+`nova-server log-path`. `Close()` now looks the driver up only with a context
+(`a2463dd`; shared with Windows' `g_cuda`, same behaviour there).
+
+- **`src/linux/gamepad.rs` — virtual Xbox 360 pads.** One per controller the
+  client plugs in (`activeGamepadMask`, `MAX_PADS` = 4, Windows' number),
+  declared **exactly as the kernel's `xpad` declares a wired 360 pad**: name
+  `Microsoft X-Box 360 pad`, `BUS_USB` 045e:028e version 0x0110, BTN_A…
+  BTN_THUMBR, sticks ±32768 (fuzz 16, flat 128), triggers ABS_Z/ABS_RZ 0..255,
+  d-pad as HAT0X/HAT0Y, **Y axes inverted with a bitwise NOT** (xpad's `~`).
+  That identity is the compatibility story: SDL, Steam Input, Proton and
+  browsers map by vendor/product id, and udev's `ID_INPUT_JOYSTICK` tag hands
+  the signed-in user the event node (`uaccess`). **Do not give it Nova's
+  vendor id** like the keyboard/mouse devices have — a pad nobody recognises
+  needs a mapping nobody has.
+- **Rumble** = uinput force feedback (`FF_RUMBLE`, 16 effects). A thread per
+  pad (`nova-padN-ff`) polls the uinput fd and answers `UI_FF_UPLOAD` /
+  `UI_FF_ERASE` (`UI_BEGIN_*` → `UI_END_*` ioctls) and plays `EV_FF`; the
+  motors' speeds (playing effects summed, saturating; timed effects expire)
+  go to `input::set_rumble_sink` → the Linux Worker → `ControlMsg::Rumble` →
+  the Master's existing fan-out (Moonlight 0x010b, Echo 0xE7). `low` =
+  strong motor, `high` = weak. **The thread must keep answering**: a game's
+  `EVIOCSFF` blocks until it does. SDL changes speed by re-uploading the same
+  id while it plays — handled (speeds change, end time kept). Logs: `🎮
+  uinput: plugged in virtual Xbox 360 controller #N (inputM)`, `📳 uinput: a
+  game is rumbling controller #N`.
+- **Controller mouse mode is live on Linux**: `linux/input.rs` gives
+  `gamepad_mouse::intercept` first refusal on every pad frame, as Windows
+  does; `release_all` (every Deactivate) also calls
+  `gamepad_mouse::stop_session` and `gamepad::unplug_all`. The `Worker-side`
+  dead-code markers for it are gone.
+- **`parse_multi_controller` moved to `input_types.rs`** (verbatim) so both
+  platforms parse the pad packet with one function.
+- **`uinput.rs`** gained absolute axes with ranges, force-feedback bits,
+  `create_with_id`, `sysname()` (`UI_GET_SYSNAME`), and opens `/dev/uinput`
+  read-write (FF requests arrive on it).
+- **DualSense deliberately not done**: motion, touchpad and light bar need a
+  HID device (`/dev/uhid`) and GameStream's pad packet carries none of them —
+  Windows offers only the 360 pad too. It becomes worth doing with Sunshine's
+  controller-arrival / motion / touchpad packets, on both platforms.
+- **Tested:** unit tests (button map, xpad Y inversion, hat, effect
+  bookkeeping, packet parse); live as root in WSL and **as root on CI**
+  (`uinput devices and gamepads`, `NOVA_REQUIRE_EVDEV=1`): a Moonlight packet
+  through `handle_input_packet` plugs a pad whose evdev node reads back
+  045e:028e with every button, FF_RUMBLE, the held button, the inverted Y and
+  trigger values, udev tags it `ID_INPUT_JOYSTICK` (CI), and a "game"
+  uploading, playing, re-uploading, timing out and erasing a rumble effect
+  produces exactly the expected reports. **Not yet played with a real game.**
+- **Linux Preview release:** a GitHub release whose tag is deliberately not
+  `v*` (the CI release job leaves it alone, as with Beta-3), carrying
+  `nova-linux-test.tar.gz` + `SHA256SUMS` from `main`'s CI and a note asking
+  for `~/.config/nova/nova.log` with any issue.
+- **Left for after the first real-world logs:** zero-copy DMA-BUF into NVENC,
+  HDR.
+
+## 2026-12-17: **Linux port, Phase 5 — nova.log, the tray icon, start at sign-in, a per-user install** (branch `feat/linux-phase5`, PR #15)
 
 Phase 4 merged as PR #14 (`71b9bc7`). **Phase 4 streamed on real hardware the
 same day:** the operator booted the Ubuntu 24.04 live USB with **Secure Boot

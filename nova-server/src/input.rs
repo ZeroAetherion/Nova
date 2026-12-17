@@ -67,7 +67,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::input_types::MULTI_CONTROLLER_MAGIC_GEN5;
-const PACKET_LEN: usize = 34;
 const MAX_PADS: usize = 4;
 
 // ---------------------------------------------------------------------
@@ -123,32 +122,8 @@ const MODIFIER_META: u8 = 0x08;
 // so `gamepad_mouse` and the Linux input backend share them; re-exported so
 // every `crate::input::X` path is unchanged.
 pub use crate::input_types::{is_gamepad_packet, ControllerInput, MouseButton};
+use crate::input_types::parse_multi_controller;
 
-/// Parse the payload of a 0x0206 INPUT_DATA message (i.e. everything after
-/// the `[u16 type][u16 len]` control envelope header) as a
-/// NV_MULTI_CONTROLLER_PACKET. Returns `None` for short/unrecognized packets
-/// (e.g. the older GEN4 layout without buttonFlags2, which we don't bother
-/// translating).
-fn parse_multi_controller(payload: &[u8]) -> Option<ControllerInput> {
-    if payload.len() < PACKET_LEN {
-        return None;
-    }
-    let magic = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-    if magic != MULTI_CONTROLLER_MAGIC_GEN5 {
-        return None;
-    }
-    Some(ControllerInput {
-        controller_number: i16::from_le_bytes(payload[10..12].try_into().unwrap()) as u8,
-        active_gamepad_mask: u16::from_le_bytes(payload[12..14].try_into().unwrap()),
-        button_flags: u16::from_le_bytes(payload[16..18].try_into().unwrap()),
-        left_trigger: payload[18],
-        right_trigger: payload[19],
-        left_stick_x: i16::from_le_bytes(payload[20..22].try_into().unwrap()),
-        left_stick_y: i16::from_le_bytes(payload[22..24].try_into().unwrap()),
-        right_stick_x: i16::from_le_bytes(payload[24..26].try_into().unwrap()),
-        right_stick_y: i16::from_le_bytes(payload[26..28].try_into().unwrap()),
-    })
-}
 
 // ── Rumble: the one thing that flows back out of the virtual pad ─────────────
 //

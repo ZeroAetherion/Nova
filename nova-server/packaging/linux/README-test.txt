@@ -52,6 +52,16 @@ Nova Setup is safe to run again; it skips what is already done, and running
 it from a newer bundle updates the installed copy.
 
 
+Controllers
+-----------
+A controller on the client becomes a virtual Xbox 360 pad on this PC (one
+per controller, up to four), so games, Steam and Proton see an ordinary
+wired Xbox 360 pad. Rumble goes back to the client's controller. Start+Select
+together switch the pad to driving the mouse (right stick moves, right
+trigger clicks, left trigger right-clicks) and back. Pads use the same udev
+rule as the keyboard and mouse.
+
+
 The log, the tray icon and start-at-sign-in
 -------------------------------------------
 Nova writes everything to nova.log in its settings folder:

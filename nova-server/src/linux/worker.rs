@@ -755,6 +755,13 @@ async fn serve(
         }
     });
     let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // A game rumbling a virtual pad: relayed to the Master, which sends it to
+    // Moonlight and Echo (the Windows Worker's sink). The pad threads must
+    // never wait on the pipe, hence the channel.
+    let (rumble_tx, mut rumble_rx) = mpsc::unbounded_channel::<crate::input::Rumble>();
+    crate::input::set_rumble_sink(move |r| {
+        let _ = rumble_tx.send(r);
+    });
 
     let mut stream: Option<Stream> = None;
     // One per Worker connection, reset per session (the Windows Worker's model).
@@ -858,6 +865,9 @@ async fn serve(
                     TrayAction::ClearPairedDevices => ControlMsg::ClearPaired,
                 };
                 ipc::send_control(&mut wr, &msg).await?;
+            }
+            Some(r) = rumble_rx.recv() => {
+                ipc::send_control(&mut wr, &ControlMsg::Rumble { pad: r.pad, low: r.low, high: r.high }).await?;
             }
             Some((pin, device)) = pins.recv() => {
                 println!("🔑 Worker: PIN entered for \"{device}\" — relaying to the Master");
