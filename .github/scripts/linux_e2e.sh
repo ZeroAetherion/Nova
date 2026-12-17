@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Linux Phase 1, end to end: the real Master with the test-pattern Worker,
-# driven by real clients over the real network stack on this machine.
+# Linux end to end: the real Master with its in-process Worker, which on a
+# runner (no GPU, no desktop portal) must fall back to the test pattern by
+# itself, driven by real clients over the real network stack on this machine.
 #
 #   1. mDNS      — `nova-server browse` must see both records (_nvstream, _echo).
 #   2. Pairing   — echo-client pairs over GameStream pairing (HTTP 47989 +
@@ -36,6 +37,10 @@ for _ in $(seq 100); do
   (exec 3<>"/dev/tcp/$IP/47989") 2>/dev/null && break
   sleep 0.2
 done
+grep -q "Video: streaming the test pattern" "$WORK/host.log" || {
+  echo "::error::the host did not fall back to the test pattern"
+  exit 1
+}
 
 step "1. mDNS"
 "$BIN/nova-server" browse 20

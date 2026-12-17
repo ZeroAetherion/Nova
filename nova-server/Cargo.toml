@@ -143,12 +143,20 @@ windows = { version = "0.58", features = [
 tray-icon = "0.14"
 
 # ── Linux host ───────────────────────────────────────────────────────────────
-# Phase 0 needs only libc (getuid for the IPC socket directory's ownership
-# check). Already in the lockfile via tokio/mio, so this adds an edge, not a
-# crate. PipeWire, zbus, ksni and the VA-API/NVENC shim arrive with the
-# backends that use them; every vendor runtime is dlopen'd, never linked.
+# Every vendor GPU runtime is dlopen'd, never linked: the VA-API encoder lives
+# in `libnova_vaapi.so` (linux/vaapi.rs), which the host opens at run time, so
+# `readelf -d nova-server` never lists libva, libcuda or libnvidia-encode.
+# PipeWire is the one desktop library the host links — it is the capture and
+# audio path on every desktop this port targets.
 [target.'cfg(target_os = "linux")'.dependencies]
+# getuid/ioctl/dlopen: IPC socket checks, /dev/uinput, libnova_vaapi.so.
 libc = "0.2"
+# The same Opus encoder as Windows (links the system libopus here).
+audiopus = "0.2"
+# Screen capture and monitor audio (linux/capture.rs, linux/audio.rs).
+pipewire = "0.10"
+# xdg-desktop-portal ScreenCast (linux/portal.rs). Pure Rust, no libdbus.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 
 [build-dependencies]
 cc = "1.0"

@@ -1,5 +1,5 @@
-//! The Linux host process (Phase 1): the real Master, in-process, with the
-//! test-pattern Worker as a task beside it.
+//! The Linux host process: the real Master, in-process, with the Worker
+//! (`worker.rs`) as a task beside it.
 //!
 //! One process, as `linux/mod.rs` explains, but the Master and the Worker
 //! still talk over `ipc`'s Unix sockets rather than a shortcut: the Worker's
@@ -12,13 +12,14 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
-use super::fake_worker::{self, PinEntry};
+use super::worker::{self, Backend, PinEntry};
 use crate::ipc::{self, ControlMsg};
 
 /// Beside `control.sock`/`media.sock`, so it inherits the directory's 0700
@@ -48,10 +49,7 @@ pub fn run() -> i32 {
 }
 
 async fn serve() -> i32 {
-    println!(
-        "🚀 Nova {} for Linux — Phase 1: the real Master, streaming an H.264 test pattern",
-        env!("CARGO_PKG_VERSION")
-    );
+    println!("🚀 Nova {} for Linux", env!("CARGO_PKG_VERSION"));
     println!("📁 State: {}", crate::config::data_dir().display());
 
     let dir = ipc::socket_dir();
@@ -77,18 +75,75 @@ async fn serve() -> i32 {
     };
     println!("🔌 IPC: {}", dir.display());
 
+    // Before the Master: the backend decides which codecs it offers.
+    let backend = Arc::new(choose_backend().await);
     let handles = crate::start_master_network().await;
 
     let (pin_tx, pin_rx) = mpsc::unbounded_channel();
     tokio::spawn(serve_pins(pin_listener, pin_tx));
     tokio::spawn(adopt_workers(sockets, handles));
-    let worker = tokio::spawn(fake_worker::run(dir, pin_rx));
+    let worker = tokio::spawn(worker::run(dir, pin_rx, backend));
 
     tokio::select! {
         signal = wait_for_signal() => println!("🛑 {signal} — stopping"),
         _ = worker => println!("🛑 The Worker stopped — stopping"),
     }
     0
+}
+
+/// Hardware mode needs a VA-API GPU that encodes H.264 and a ScreenCast
+/// portal; anything less streams the test pattern, so a host always comes up.
+/// `NOVA_CAPTURE=test-pattern` forces the pattern.
+async fn choose_backend() -> Backend {
+    let pattern = |why: String| {
+        println!("🧪 Video: streaming the test pattern — {why}");
+        crate::encoder::set_codec_mode_ceiling(0x0001);
+        Backend::TestPattern
+    };
+    if std::env::var("NOVA_CAPTURE").is_ok_and(|v| v == "test-pattern") {
+        return pattern("NOVA_CAPTURE=test-pattern".into());
+    }
+    let gpu = match tokio::task::spawn_blocking(super::vaapi::best_gpu).await {
+        Ok(Ok(gpu)) => gpu,
+        Ok(Err(e)) => return pattern(format!("no VA-API encoder ({e})")),
+        Err(e) => return pattern(format!("the VA-API probe failed ({e})")),
+    };
+    let portal = match super::portal::probe().await {
+        Ok(p) => p,
+        Err(e) => return pattern(e),
+    };
+    // The first run asks for the screen-share grant here, on the host's own
+    // screen, so a remote session later starts without a dialog.
+    let native = match super::portal::has_saved_token() {
+        true => None,
+        false => {
+            println!("🖥️  Nova needs permission to share this screen (asked once; it is remembered)");
+            match super::portal::ScreenCast::start(true).await {
+                Ok(cast) => {
+                    let size = cast.size;
+                    cast.close().await;
+                    size
+                }
+                Err(e) => {
+                    println!("⚠️  Portal: {e} — the dialog will be shown again when a client connects");
+                    None
+                }
+            }
+        }
+    };
+    let native = native
+        .map(|(w, h)| (w.max(2) as u32, h.max(2) as u32))
+        .unwrap_or((1920, 1080));
+    let bits = gpu.codec_mode_bits();
+    crate::encoder::set_codec_mode_ceiling(bits);
+    crate::encoder::set_av1_encode_supported(gpu.encodes(crate::encoder::Codec::Av1));
+    println!(
+        "🎥 Video: screen capture (ScreenCast portal v{}) → VA-API on {} — offering {:#06x}",
+        portal.version,
+        gpu.describe(),
+        crate::encoder::codec_mode_ceiling(),
+    );
+    Backend::Vaapi { gpu, native }
 }
 
 async fn wait_for_signal() -> &'static str {
@@ -218,6 +273,43 @@ pub fn send_pin(pin: &str, device: &str) -> i32 {
             1
         }
     }
+}
+
+/// `nova-server probe`: what `choose_backend` would find, without starting a
+/// host or asking for screen-share permission. Exit 0 = hardware mode is
+/// available, 1 = the host would stream the test pattern, 2 = the VA-API
+/// library itself is missing or broken.
+pub fn probe() -> i32 {
+    let lib = match super::vaapi::library() {
+        Ok(lib) => lib,
+        Err(e) => {
+            println!("❌ VA-API library: {e}");
+            return 2;
+        }
+    };
+    println!("✅ VA-API library: {} (ABI ok)", lib.path.display());
+    let gpu = super::vaapi::best_gpu();
+    match &gpu {
+        Ok(g) => println!("✅ Encoder GPU: {} → ServerCodecModeSupport {:#06x}", g.describe(), g.codec_mode_bits()),
+        Err(e) => println!("❌ Encoder GPU: {e}"),
+    }
+    let portal = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt.block_on(super::portal::probe()),
+        Err(e) => Err(e.to_string()),
+    };
+    match &portal {
+        Ok(p) => println!(
+            "✅ Screen capture: ScreenCast portal v{}{}",
+            p.version,
+            if super::portal::has_saved_token() { ", permission saved" } else { ", permission not granted yet" }
+        ),
+        Err(e) => println!("❌ Screen capture: {e}"),
+    }
+    match std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
+        Ok(_) => println!("✅ Input: /dev/uinput is writable"),
+        Err(e) => println!("❌ Input: /dev/uinput: {e} (install packaging/linux/60-nova-uinput.rules)"),
+    }
+    if gpu.is_ok() && portal.is_ok() { 0 } else { 1 }
 }
 
 /// `nova-server browse [SECONDS]`: list the Nova hosts advertised on this

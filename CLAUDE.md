@@ -104,6 +104,87 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
+## 2026-12-17 (later): **Linux port, Phase 2 — a real Worker: portal capture, VA-API, uinput, PipeWire audio** (branch `feat/linux-phase2`)
+
+Phase 1 merged as PR #11 (`4c74086`). **Nothing in this phase has run on
+real Linux hardware**: there is still no Linux box, WSL has no `/dev/dri`, no
+portal and no uinput access. What is proven is that it builds warning-free,
+its unit tests pass (nova-server 221 on Linux), `libnova_vaapi.so` loads and
+passes its ABI check, the host falls back to the test pattern by itself when
+hardware is missing (CI asserts it), and Windows is untouched (249 tests, the
+NVENC delay-load intact). Treat the first run on a KDE/GNOME machine with an
+AMD or Intel GPU as the real test; `nova-server probe` is where to start.
+
+- **`fake_worker.rs` became `linux/worker.rs`** (`git mv`): `Backend::
+  {TestPattern, Vaapi}`, chosen once by `host::choose_backend()` before the
+  Master starts. `NOVA_CAPTURE=test-pattern` forces the pattern; **any**
+  failure (no library, no render node, no H.264 encoder, no portal, the
+  permission dialog declined) falls back to it, so a host always comes up.
+  The Vaapi session streams black until capture is live, then runs the real
+  `QosController`, `StaticRefine` and `StillKeyframe` from lib.rs (their
+  `Worker-side` markers are gone, with those on `EncoderConfig`, the bitrate
+  atomics and `qos.rs`).
+- **`linux/portal.rs`** (zbus 6, tokio, no futures crate): ScreenCast
+  `CreateSession → SelectSources → Start → OpenPipeWireRemote`, one monitor,
+  embedded cursor when offered, `persist_mode = 2` with the `restore_token`
+  saved to `data_dir()/screencast_restore_token`. The first run with no
+  token asks **interactively at host start** (the dialog appears on the
+  Linux desktop, 120 s); later starts are silent. Request paths are
+  predicted and subscribed before the call, as the portal docs require.
+- **`linux/capture.rs`** (pipewire 0.10, thread `nova-pw-video`): offers
+  DMA-BUF **LINEAR only** (the one modifier every driver both exports and
+  imports) and shm BGRx/BGRA/RGBx/RGBA as the fallback. A DMA-BUF buffer is
+  held until the last `Arc<Frame>` drops and is then re-queued through the
+  PipeWire loop's channel; shm frames are copied and re-queued at once.
+- **`nova-server/vaapi/`** — `nova_vaapi.{c,h}` + `exports.map` + `build.sh`
+  (pinned FFmpeg 7.1.6, checksum-verified, configured with only the
+  h264/hevc/av1 VA-API encoders, linked statically into the `.so`). The C
+  ABI is 9 `nova_vaapi_*` functions (ABI 1); FFmpeg's symbols are hidden.
+  `probe` reads `vaQueryConfigEntrypoints` per codec plus VPP (scaling /
+  RGB→NV12 on the GPU). **`linux/vaapi.rs` dlopens it**: `$NOVA_VAAPI_LIB`
+  → beside the exe → `../lib/nova/` → the bare name; the render node is
+  `$NOVA_RENDER_NODE` or the `/dev/dri/renderD*` with the most codecs.
+  `nova-server`'s own NEEDED: libpipewire, libopus, libgcc_s, libm, libc —
+  **never libva/libcuda/libnvidia-encode** (CI). The `.so` NEEDS only
+  libva, libva-drm, libm, libc and the loader, and CI checks its exports.
+- **Repairs are IDR-only, as with AMF/QSV**: `linux/encoder.rs`'s `IdrGate`
+  defers a repair landing within 250 ms of the last IDR (never drops it;
+  forced IDRs are never delayed; the first IDR does not start the clock).
+  FFmpeg's VA-API encoders emit rate control only with IDRs, so **a bitrate
+  change reopens the encoder (= an IDR)**: `BitratePolicy` applies a cut at
+  once and holds a raise until an IDR is due anyway or 10 s have passed.
+  `RFI_ENABLED` stays false.
+- **Codec ceiling is now runtime on Linux**: `encoder::codec_mode_ceiling()`
+  (Windows: the const `0x1301`, unchanged) is an atomic set from the probed
+  GPU (`0x1` always, `0x100` HEVC, `0x1000` AV1). `/serverinfo` uses it, and
+  `echo/session.rs` grants an Echo codec only inside it. **SDR only** on
+  Linux for now (`hdr = false` in every grant).
+- **Input (`linux/uinput.rs`, `keymap.rs`, `input.rs`)**: three uinput
+  devices — keyboard, relative mouse (hi-res wheel), absolute pointer
+  (0..65535, a tablet, not a touchscreen) — created lazily on the first
+  packet. VK → evdev table in `keymap.rs`. Pads and touch are dropped with
+  one log line each (gamepad is the next input step). Access needs
+  `nova-server/packaging/linux/60-nova-uinput.rules` (`uaccess`).
+- **Audio (`linux/audio.rs`, thread `nova-pw-audio`)**: PipeWire
+  `stream.capture.sink` monitor of the default output, F32 48 kHz stereo →
+  the same Opus settings as Windows → `MediaMsg::AudioFrame`. Unlike
+  Windows there is **no ghost sink**: the host keeps playing out loud.
+- **`nova-server probe`** reports library / GPU / portal / uinput. Exit 0 =
+  hardware mode available, 1 = test pattern, 2 = the library is missing or
+  its ABI check failed.
+- **CI (Linux job)** adds `libopus-dev`, builds `libnova_vaapi.so` (the
+  FFmpeg build is cached — the one cache in the workflow, allowed because
+  this job produces no release artifact), checks its NEEDED + exports, runs
+  `probe` (exit 1 expected), creates the real uinput devices when the runner
+  has `/dev/uinput`, and the e2e script asserts the test-pattern fallback.
+- **WSL tip:** the Windows checkout is CRLF, so run `.github/scripts/*`
+  through `tr -d '\r'` first; WSL has no `ffmpeg` binary for the decode step.
+
+**Next (Phase 3):** run it on real KDE/GNOME hardware (AMD + Intel) and fix
+what that finds; then uinput gamepads (Xbox/DualSense), a ghost sink for
+audio, HDR, the tray/`systemd --user` unit, and NVENC-on-CUDA after the
+Windows `shim.cpp` split.
+
 ## 2026-12-17: **Linux port, Phase 1 — the real Master runs on Linux, fed by a test-pattern Worker** (branch `feat/linux-phase1`)
 
 Phase 0 (below) merged as PR #10. Phase 1 runs the **same Master code** the

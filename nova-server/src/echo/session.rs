@@ -329,16 +329,20 @@ impl SessionRequest {
             self.codec
         };
 
-        // Linux, Phase 1: the only encoder is the test-pattern Worker, which
-        // emits H.264. Grant what will actually be encoded (and so SDR, since
-        // HDR10 is HEVC Main10 only). Widened when VA-API lands.
+        // Linux: grant what the chosen video backend encodes (the codec
+        // ceiling: H.264 alone for the test pattern, the probed codecs for a
+        // VA-API GPU), and SDR — the VA-API path is 8-bit.
         #[cfg(target_os = "linux")]
         let (codec, hdr) = {
-            if codec != Codec::H264 {
-                println!("🎞️  Echo: {} requested — this Linux host encodes H.264 only so far; granting H.264",
-                    codec.as_str());
+            let granted = linux_grant(codec, crate::encoder::codec_mode_ceiling());
+            if granted != codec {
+                println!("🎞️  Echo: {} requested — this Linux host's encoder cannot; granting {}",
+                    codec.as_str(), granted.as_str());
             }
-            (Codec::H264, false)
+            if hdr {
+                println!("🎨 Echo: HDR10 requested — the Linux encoder is 8-bit; granting SDR");
+            }
+            (granted, false)
         };
 
         Ok(StreamParams {
@@ -355,6 +359,18 @@ impl SessionRequest {
             min_fec_packets: DEFAULT_MIN_FEC_PACKETS,
         })
     }
+}
+
+/// The codec a Linux host grants: the request if its `ServerCodecModeSupport`
+/// bit is in `ceiling`, else H.264 (always encodable).
+#[cfg(target_os = "linux")]
+fn linux_grant(codec: Codec, ceiling: u32) -> Codec {
+    let bit = match codec {
+        Codec::H264 => 0x0001,
+        Codec::Hevc => 0x0100,
+        Codec::Av1 => crate::encoder::SCM_AV1_MAIN8,
+    };
+    if ceiling & bit != 0 { codec } else { Codec::H264 }
 }
 
 /// A live Echo session.
@@ -1833,8 +1849,9 @@ mod tests {
         assert!(!SessionRequest::default().validate(512).unwrap().hdr);
     }
 
-    /// Linux, Phase 1: the test-pattern Worker encodes H.264 SDR and nothing
-    /// else, so that is what every request is granted.
+    /// Linux with the default ceiling (the test pattern: H.264 only) grants
+    /// H.264 SDR whatever is asked. No unit test may widen the ceiling, or
+    /// this stops meaning anything; `linux_grant` covers the wider cases.
     #[test]
     #[cfg(target_os = "linux")]
     fn linux_grants_h264_sdr_whatever_is_requested() {
@@ -1845,6 +1862,16 @@ mod tests {
             assert_eq!(grant.codec, Codec::H264);
             assert!(!grant.hdr);
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_grants_a_codec_only_inside_the_ceiling() {
+        assert_eq!(linux_grant(Codec::Hevc, 0x0101), Codec::Hevc);
+        assert_eq!(linux_grant(Codec::Hevc, 0x0001), Codec::H264);
+        assert_eq!(linux_grant(Codec::Av1, 0x1101), Codec::Av1);
+        assert_eq!(linux_grant(Codec::Av1, 0x0101), Codec::H264, "validate turns an unprobed AV1 into HEVC first");
+        assert_eq!(linux_grant(Codec::H264, 0x0001), Codec::H264);
     }
 
     #[test]

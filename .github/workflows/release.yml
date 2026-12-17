@@ -11,10 +11,13 @@
 # No build cache is used, so nothing from an earlier run can reach a release.
 #
 # A separate Linux job (ubuntu-24.04) builds and tests nova-server for Linux,
-# then runs the Linux host end to end — the real Master with the test-pattern
-# Worker, driven by echo-client and a GameStream smoke client. It produces no
-# artifact and does not gate the release: the Linux host has no capture or
-# hardware encoder yet (see nova-server/src/linux/mod.rs).
+# builds libnova_vaapi.so (the dlopen'd VA-API encoder), checks that neither
+# links a vendor runtime it must not, and runs the Linux host end to end — the
+# real Master with its Worker, which falls back to the test pattern on a
+# runner with no GPU — driven by echo-client and a GameStream smoke client. It
+# produces no artifact and does not gate the release, which is why it alone
+# may cache (its minimal FFmpeg build). The capture, VA-API, uinput and audio
+# backends have not run on real hardware yet (see nova-server/src/linux/mod.rs).
 
 name: Build and release
 
@@ -202,17 +205,17 @@ jobs:
           rustc --version
           cargo --version
 
-      # Headers for the Linux backends: PipeWire (portal capture + audio), DRM
-      # (KMS capture), VA-API, libclang for bindgen, cmake for libopus. Nothing
-      # compiles against them yet; they are installed now so the backends land
-      # on a job that already has them. Headers only: the binary must never
-      # LINK a vendor runtime (see the readelf step). ffmpeg decodes what the
-      # end-to-end step receives.
+      # Headers for the Linux backends: PipeWire (portal capture + monitor
+      # audio, bindgen needs libclang), Opus, DRM (KMS capture, later) and
+      # VA-API (only libnova_vaapi.so compiles against it: the binary must
+      # never LINK a vendor runtime, see the readelf step). ffmpeg decodes
+      # what the end-to-end step receives.
       - name: Install system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libpipewire-0.3-dev libdrm-dev libva-dev libclang-dev cmake pkg-config ffmpeg
+            libpipewire-0.3-dev libopus-dev libdrm-dev libva-dev libclang-dev \
+            cmake pkg-config ffmpeg
 
       - name: Test nova-core and nova-server
         run: cargo test --locked -p nova-core -p nova-server
@@ -236,10 +239,73 @@ jobs:
           fi
           "$bin" --version
 
-      # The Linux host as a user runs it: the real Master and the test-pattern
-      # Worker over the Unix-socket IPC. mDNS, pairing (PIN via `nova-server
-      # pin`), an Echo session and a GameStream (RTSP) session, both decoded by
-      # ffmpeg and their pixels checked, then a clean SIGTERM. See the script.
+      # libnova_vaapi.so = nova_vaapi.c + a static FFmpeg holding only the
+      # h264/hevc/av1 VA-API encoders. The FFmpeg build is cached, keyed on the
+      # script that pins its version, checksum and configure line.
+      - name: Cache the minimal FFmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/nova-vaapi-work
+          key: nova-vaapi-ffmpeg-ubuntu-24.04-${{ hashFiles('nova-server/vaapi/build.sh') }}
+
+      - name: Build libnova_vaapi.so
+        run: bash nova-server/vaapi/build.sh target/release target/nova-vaapi-work
+
+      # The library may need libva (that is its job) and nothing else from a
+      # vendor, and must export only its own C ABI: FFmpeg stays private, so
+      # it can never collide with a system libavcodec in the same process.
+      - name: Check libnova_vaapi.so
+        run: |
+          set -euo pipefail
+          lib=target/release/libnova_vaapi.so
+          needed=$(readelf -d "$lib" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+          echo "NEEDED:"; echo "$needed" | sed 's/^/  /'
+          bad=$(echo "$needed" | grep -vE '^(libva|libva-drm|libm|libc|ld-linux-x86-64)\.so\.' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::libnova_vaapi.so needs unexpected libraries: $bad"
+            exit 1
+          fi
+          exports=$(nm -D --defined-only "$lib" | awk '$2 ~ /^[TDBR]$/ { print $3 }')
+          echo "Exports:"; echo "$exports" | sed 's/^/  /'
+          stray=$(echo "$exports" | grep -v '^nova_vaapi_' || true)
+          if [ -n "$stray" ]; then
+            echo "::error::libnova_vaapi.so exports more than its C ABI: $stray"
+            exit 1
+          fi
+
+      # What a user's `nova-server probe` says, run with the library beside
+      # the binary. The runner has no GPU, no desktop portal and no uinput
+      # access, so 1 (would stream the test pattern) is the expected answer;
+      # 2 means the library failed to load or its ABI check failed.
+      - name: Probe (library loads, no GPU expected)
+        run: |
+          set +e
+          target/release/nova-server probe
+          rc=$?
+          set -e
+          echo "probe exit: $rc"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "::error::nova-server probe could not load libnova_vaapi.so (exit $rc)"
+            exit 1
+          fi
+
+      # The uinput devices for real, when the runner's kernel has uinput:
+      # create keyboard, relative mouse and absolute pointer, send events.
+      - name: uinput devices
+        run: |
+          sudo modprobe uinput 2>/dev/null || true
+          if [ ! -e /dev/uinput ]; then
+            echo "::notice::no /dev/uinput on this runner; skipping the device test"
+            exit 0
+          fi
+          sudo chmod 0666 /dev/uinput
+          cargo test --locked -p nova-server --lib uinput -- --ignored --nocapture
+
+      # The Linux host as a user runs it: the real Master and its Worker over
+      # the Unix-socket IPC, the Worker on the test pattern (no GPU). mDNS,
+      # pairing (PIN via `nova-server pin`), an Echo session and a GameStream
+      # (RTSP) session, both decoded by ffmpeg and their pixels checked, then a
+      # clean SIGTERM. See the script.
       - name: End to end (host, Echo, GameStream)
         timeout-minutes: 5
         run: bash .github/scripts/linux_e2e.sh target/release

@@ -584,8 +584,8 @@ pub async fn start_master_network() -> MasterHandles {
     // unchanged, just now computed Master-side since /serverinfo (pairing.rs)
     // is Master-side. A ceiling: AV1 is dropped from what is served until the
     // Worker's WorkerCapabilities reports that the encoder GPU encodes it.
-    // 0x1301 on Windows; H.264 only on Linux for now (see the constant).
-    let codec_mode_support: u32 = encoder::CODEC_MODE_CEILING;
+    // 0x1301 on Windows; on Linux, what the chosen video backend encodes.
+    let codec_mode_support: u32 = encoder::codec_mode_ceiling();
 
     let client_info = Arc::new(Mutex::new(None::<rtsp::ClientInfo>));
 
@@ -2740,7 +2740,6 @@ fn log_static_desktop(
 ///   the synthetic card in `encode_bench` needs. 60 = half a second at 120
 ///   fps. Spatial AQ (`nvenc_aq`) never converges at all (duplicates sit at
 ///   ~5 KB), so with it on every episode ends here.
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 struct StaticRefine {
     /// Duplicates sent at full rate since the last real frame or keyframe.
     full_rate_sent: u32,
@@ -2751,7 +2750,6 @@ struct StaticRefine {
     last_cap_log: Option<Instant>,
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 impl StaticRefine {
     const MAX_FULL_RATE: u32 = 60;
     const CONVERGED_RUN: u32 = 3;
@@ -2842,7 +2840,6 @@ fn apply_encoder_tuning(stream: &config::StreamConfig) {
 
 /// The encoder's per-frame byte budget right now: the live CBR target (QoS
 /// moves it) over the frame rate, falling back to the negotiated bitrate.
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn frame_budget_bytes(config: &encoder::EncoderConfig) -> usize {
     let live = encoder::get_stream_bitrate_kbps();
     let kbps = if live > 0 { live } else { config.bitrate_kbps };
@@ -2851,7 +2848,6 @@ fn frame_budget_bytes(config: &encoder::EncoderConfig) -> usize {
 
 /// Set per session by `apply_configure_start`: an Echo session with `[echo]
 /// still_keyframe` on. Read by the Worker's capture loop.
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 static STILL_KEYFRAME_SESSION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2882,7 +2878,6 @@ static STILL_KEYFRAME_SESSION: std::sync::atomic::AtomicBool =
 /// scene. A clock tick, a caret or a cursor wiggle costs a few KB a frame and
 /// would take hundreds of them; the drift this guards against lives in exactly
 /// that bulk of inter-predicted content, so the threshold costs no protection.
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 struct StillKeyframe {
     last_change: Instant,
     /// Encoded bytes of REAL (non-duplicate) frames since the last keyframe.
@@ -2891,7 +2886,6 @@ struct StillKeyframe {
     last_idr: Option<Instant>,
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 impl StillKeyframe {
     const STILL_FOR: Duration = Duration::from_secs(1);
     const MIN_GAP: Duration = Duration::from_secs(10);

@@ -1,0 +1,5 @@
+/* Only the nova_vaapi_* ABI leaves the library; FFmpeg stays private. */
+{
+  global: nova_vaapi_*;
+  local: *;
+};
