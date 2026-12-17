@@ -104,7 +104,7 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-16 (later): **AMD AMF + Intel VPL encoders** (built, NOT run on hardware) + **Nova 2.0 is back on**
+## 2026-12-16 (later): **AMD AMF + Intel VPL encoders** (AMF CONFIRMED on hardware, VPL awaiting hardware) + **Nova 2.0 is back on**
 
 **Status first.** Nova 2.0 (multi-seat concurrent Windows sessions with
 VirtualHere USB isolation) is back on, alongside the longer-term Sovereign OS /
@@ -112,7 +112,7 @@ Aetherion work. **The repo split below is ON HOLD** until Beta-2 has been tested
 on the Xbox and multi-vendor GPU support has shipped. The checklist is approved;
 do not start it early.
 
-**What landed (uncommitted at the time of writing):** `[stream] encoder =
+**What landed (`464c4cf`, branch `feat/multi-vendor-encoders`, CI green; deployed to the dev box, running `auto` = NVENC):** `[stream] encoder =
 "auto" | "nvenc" | "amf" | "qsv"` (default `auto`). **The NVENC path is
 unchanged** (preset, AQ, intra-refresh tiering, LTR/RFI, `StaticRefine`); the
 smoke test below re-runs it as the control.
@@ -158,8 +158,17 @@ smoke test below re-runs it as the control.
   - **The Master still advertises a static `0x1301`**, so a GPU without AV1
     encode fails a session that negotiates AV1. Per-backend codec capability is
     the follow-up.
-  - Neither new backend has run on hardware: this PC's 9800X3D iGPU is disabled
-    (no `VEN_1002` device, no `amfrt64.dll`).
+  - **AMF is confirmed on real hardware** (2026-12-16, Ryzen 7 9800X3D Radeon
+    iGPU, 2 CUs, Adrenalin 32.0.21045, `amfrt64` v1.4.37). Smoke test at
+    1080p120: H.264 5.4 ms, HEVC 5.2 ms, HEVC HDR10 6.0 ms per frame; AV1 is
+    `AMF_CODEC_NOT_SUPPORTED` on this iGPU. **Live:** an Echo/Xbox 4K120 HEVC
+    HDR10 session at ~67 Mbps ran with zero stalls and zero errors, but peaked at
+    **~50-55 fps** under motion (the iGPU's 4K encode cost, est. 18-20 ms/frame).
+    Recommend up to **4K60 / 1440p120** on this class of iGPU. Cross-adapter
+    capture worked: the VDD desktop was captured by WGC on the AMD device.
+    Removing `encoder = "amf"` put `auto` back on the RTX 5070
+    (`🎛️ Encoder GPU: system default adapter ("NVENC" …)`).
+  - **Intel VPL has not run on hardware** — no Intel GPU on the dev box.
 - **Smoke test** (ignored, release build): `cargo test -p nova-server --release
   --lib --locked hwenc_smoke -- --ignored --nocapture --test-threads=1` runs
   `hwenc_smoke_{nvenc,amf,qsv}`. Each encodes H.264, HEVC, HEVC HDR10 and AV1 at

@@ -527,8 +527,8 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 - **OS:** Windows 10 1803+ / Windows 11
 - **GPU:** one with a hardware video encoder and its vendor's driver:
   - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
-  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *New in this build, not yet tested on hardware.*
-  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+). *New in this build, not yet tested on hardware.*
+  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *Confirmed on real hardware: a Ryzen 7 9800X3D's integrated Radeon streamed 4K HDR10 HEVC at about 50 fps with no stalls or errors. Integrated Radeon graphics suit up to 4K60 or 1440p120; that iGPU has no AV1 encoder.*
+  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+). *New in this build, still awaiting a live hardware test.*
   - AMD and Intel repair every lost frame with a keyframe (NVENC can usually avoid one), and AV1 needs a GPU whose encoder supports it.
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
