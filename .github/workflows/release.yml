@@ -300,16 +300,22 @@ jobs:
           fi
 
       # The uinput devices for real, when the runner's kernel has uinput:
-      # create keyboard, relative mouse and absolute pointer, send events.
-      - name: uinput devices
+      # keyboard, relative mouse and absolute pointer accept events; a virtual
+      # gamepad, fed a Moonlight pad packet, reads back through its evdev node
+      # as an Xbox 360 pad (ids, buttons, axes, current state) that udev tags
+      # ID_INPUT_JOYSTICK; and rumble a "game" uploads and plays on that node
+      # reaches the rumble sink. Run as root so the event nodes can be opened;
+      # NOVA_REQUIRE_EVDEV turns every evdev check from best-effort into required.
+      - name: uinput devices and gamepads
         run: |
           sudo modprobe uinput 2>/dev/null || true
           if [ ! -e /dev/uinput ]; then
             echo "::notice::no /dev/uinput on this runner; skipping the device test"
             exit 0
           fi
-          sudo chmod 0666 /dev/uinput
-          cargo test --locked -p nova-server --lib uinput -- --ignored --nocapture
+          bin=$(cargo test --locked -p nova-server --lib --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true and .target.name == "nova_server") | .executable' | tail -1)
+          sudo NOVA_REQUIRE_EVDEV=1 "$bin" uinput --ignored --nocapture --test-threads=1
 
       # The ghost sink against a real PipeWire + WirePlumber, started for this
       # step on a private runtime dir: a session with host_audio = false makes

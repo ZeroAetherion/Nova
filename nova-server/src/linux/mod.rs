@@ -24,6 +24,11 @@
 //! of Windows'), shows a StatusNotifierItem tray icon (`crate::tray`), and can
 //! start at sign-in through a `systemd --user` unit ([`service`]).
 //!
+//! **Phase 6:** controllers. Each pad the client plugs in becomes a virtual
+//! Xbox 360 pad through uinput ([`gamepad`]), declared as the kernel's `xpad`
+//! driver declares one, with rumble relayed back like ViGEm's and controller
+//! mouse mode (`gamepad_mouse`) in front of it, as on Windows.
+//!
 //! ## How the platform split is laid out
 //!
 //! - **Shared types** that protocol code needs moved into small neutral
@@ -50,6 +55,7 @@
 
 mod capture;
 mod host;
+pub(crate) mod gamepad;
 pub(crate) mod keymap;
 pub(crate) mod nvenc;
 mod portal;

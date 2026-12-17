@@ -5,8 +5,9 @@
 //! Being kernel-level, uinput reaches the greeter and the lock screen too, so
 //! Linux needs no equivalent of the Windows SYSTEM input helper.
 //!
-//! Not yet: gamepads (an Xbox 360 pad over uinput, DualSense over uhid) and
-//! touch. Their packets are dropped with a once-only log line.
+//! Gamepads are virtual Xbox 360 pads (`linux/gamepad.rs`), behind controller
+//! mouse mode (`gamepad_mouse.rs`, Start+Select) exactly as on Windows. Touch
+//! is not done yet; its packets are dropped with a once-only log line.
 //!
 //! Absolute motion maps the client's view over the whole pointer space, which
 //! the compositor spreads over its whole layout: exact on a single monitor,
@@ -21,6 +22,8 @@ use std::sync::Mutex;
 use crate::linux::keymap::evdev_for_vk;
 use crate::linux::uinput::{self, Device, Spec};
 pub use crate::input_types::{is_gamepad_packet, ControllerInput, MouseButton};
+pub use crate::linux::gamepad::{set_rumble_sink, Rumble};
+use crate::input_types::parse_multi_controller;
 
 const KEY_DOWN_EVENT_MAGIC: u32 = 0x0000_0003;
 const KEY_UP_EVENT_MAGIC: u32 = 0x0000_0004;
@@ -181,14 +184,24 @@ pub fn handle_input_packet(payload: &[u8]) {
                 }
             }
         }
-        MULTI_CONTROLLER_MAGIC_GEN5 => once(&PAD_LOGGED, "🎮 Input: gamepads are not supported on Linux yet — pad input is dropped"),
+        MULTI_CONTROLLER_MAGIC_GEN5 => {
+            // Controller mouse mode gets first refusal on every pad frame,
+            // as on Windows; whatever it hands back drives the virtual pad.
+            if let Some(input) = parse_multi_controller(payload) {
+                match crate::gamepad_mouse::intercept(input) {
+                    crate::gamepad_mouse::Verdict::Forward(i) | crate::gamepad_mouse::Verdict::Release(i) => {
+                        crate::linux::gamepad::apply(i)
+                    }
+                    crate::gamepad_mouse::Verdict::Swallow => {}
+                }
+            }
+        }
         TOUCH_MAGIC => once(&TOUCH_LOGGED, "👆 Input: touch is not supported on Linux yet — touches are dropped"),
         _ if payload.len() == 10 => {}
         _ => println!("⌨️  Input: unrecognized 0x0206 magic 0x{magic:08x} ({} bytes)", payload.len()),
     }
 }
 
-static PAD_LOGGED: AtomicBool = AtomicBool::new(false);
 static TOUCH_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn once(flag: &AtomicBool, line: &str) {
@@ -295,8 +308,11 @@ fn is_modifier(code: u16) -> bool {
 }
 
 /// Let go of every key and button a session left down (a client that dropped
-/// mid-keystroke never sends the release). Called when a session ends.
+/// mid-keystroke never sends the release), unplug its controllers and hand the
+/// pad back from mouse mode. Called when a session ends.
 pub fn release_all() {
+    crate::gamepad_mouse::stop_session();
+    crate::linux::gamepad::unplug_all();
     let mut guard = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(d) = guard.as_mut() {
         let held = std::mem::take(&mut d.held);
@@ -311,7 +327,6 @@ pub fn release_all() {
 }
 
 /// Press or release a mouse button by name (controller mouse mode).
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the gamepad backend (controller mouse mode)
 pub fn inject_mouse_button_direct(button: MouseButton, down: bool) {
     let code = match button {
         MouseButton::Left => uinput::BTN_LEFT,
@@ -321,7 +336,6 @@ pub fn inject_mouse_button_direct(button: MouseButton, down: bool) {
 }
 
 /// Move the cursor by a pixel delta (controller mouse mode).
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the gamepad backend (controller mouse mode)
 pub fn inject_mouse_move_relative(dx: i32, dy: i32) {
     with_devices(|d| d.mouse.rel(&[(uinput::REL_X, dx), (uinput::REL_Y, dy)]));
 }
@@ -329,7 +343,6 @@ pub fn inject_mouse_move_relative(dx: i32, dy: i32) {
 /// Windows attaches the injecting thread to the input desktop; Linux has no
 /// such thing, and uinput reaches every session and the greeter alike. Always
 /// a no-op that reports "nothing changed".
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the gamepad backend (controller mouse mode)
 pub(crate) fn sync_desktop_for_input(_force: bool) -> bool {
     false
 }
