@@ -153,6 +153,18 @@ into files that compile on Linux too:
   DMA-BUF, `RFI_ENABLED` per backend), and building the shim's portable half
   on Linux at all — `build.rs` still builds nothing off Windows.
 
+**A Master race CI found on this branch (fixed, shared Windows + Linux code).**
+An Echo session could be granted, its path open, and **zero frames** reach the
+client: `media_supervisor` drops frames until it learns the client's video
+target and then refuses to open the stream on a P-frame, and both opening IDRs
+(the encoder's first frame, the one after the config hold) go out within a
+frame or two — a client whose first ping lands later had both dropped, and
+under an infinite GOP nothing ever opened the stream. Real clients re-request
+keyframes, which hid it. `OpeningIdr` (lib.rs) now asks the Worker for an IDR
+whenever it drops a P-frame for want of one, at most every 250 ms (log:
+`🔑 Master: the client's stream has no opening IDR yet`). On Windows this can
+add one IDR at a Moonlight session's start.
+
 **Linux test bundle.** `.github/scripts/package_linux_test.sh` assembles
 `nova-linux-test.tar.gz` (nova-server, libnova_vaapi.so, `test-probe.sh`,
 `60-nova-uinput.rules`, README, `BUILD-INFO.txt` with the glibc floor and
