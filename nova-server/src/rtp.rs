@@ -247,7 +247,50 @@ pub struct RtpSender {
     mic_inbox: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
+/// How long [`RtpSender::bind_retrying`] keeps trying a port that is in use.
+const BIND_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+const BIND_RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl RtpSender {
+    /// [`RtpSender::new`], waiting out a port that is still held.
+    ///
+    /// A restart right after an install or a crash can find 47998 still bound
+    /// by the process being replaced: it holds the socket until it has fully
+    /// exited, which can take a few seconds. Binding once and panicking turned
+    /// that into a crash and a service respawn (fresh install, 2026-12-18:
+    /// `AddrInUse (10048)` at the second start, recovered on the third). Only
+    /// `AddrInUse` is retried; any other error is returned at once, and a port
+    /// still held after [`BIND_RETRY_FOR`] is a real conflict, so it is
+    /// returned too.
+    pub async fn bind_retrying(bind_port: u16) -> std::io::Result<Self> {
+        let deadline = tokio::time::Instant::now() + BIND_RETRY_FOR;
+        let mut logged = false;
+        loop {
+            match Self::new(bind_port) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+                {
+                    if !logged {
+                        println!(
+                            "⏳ RTP: UDP {bind_port} is still held (a previous Nova exiting?) — \
+                             retrying for up to {}s",
+                            BIND_RETRY_FOR.as_secs()
+                        );
+                        logged = true;
+                    }
+                    tokio::time::sleep(BIND_RETRY_EVERY).await;
+                }
+                Ok(sender) => {
+                    if logged {
+                        println!("✅ RTP: UDP {bind_port} bound");
+                    }
+                    return Ok(sender);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub fn new(bind_port: u16) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(("0.0.0.0", bind_port))?;
         // Give the OS headroom for the ~25-packet bursts sent per frame so a
@@ -1260,6 +1303,20 @@ fn read_leb128(data: &[u8]) -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port still held by an exiting process is waited out, not a panic.
+    #[tokio::test]
+    async fn a_port_held_briefly_is_waited_out() {
+        let holder = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            drop(holder);
+        });
+        let sender = RtpSender::bind_retrying(port).await;
+        assert!(sender.is_ok(), "the bind must succeed once the port is free: {:?}", sender.err());
+        release.await.unwrap();
+    }
 
     /// The parity a frame of `data_shards` gets at a given baseline, mirroring
     /// `TxEngine::send_frame`'s arithmetic.
