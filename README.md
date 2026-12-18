@@ -6,12 +6,12 @@ A zero-copy, native Rust + C++ game-streaming host that speaks the Moonlight/Gam
 
 ## Current State — production (Session-Survival Architecture, Phase 17)
 
-Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. The current release is **[Beta 3](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3)** (NVIDIA, AMD and Intel GPUs, automatic AV1 detection). Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
+Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. The current release is **[v0.1.1](https://github.com/ZeroAetherion/Nova/releases/tag/v0.1.1)**: Nova 0.1.1 (a self-contained installer for a bare-metal Windows PC), Echo for Android 0.1.1 and Echo for Xbox 0.1.7.0. Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
 
 | Client | Platform | Where to get it |
 |---|---|---|
 | **Echo Stream Client** | Xbox Series X\|S (UWP) | **Live on the Microsoft Store** — Store ID [`9NBGGQF3D377`](https://apps.microsoft.com/detail/9NBGGQF3D377) |
-| Echo | Android | `echo-android-v0.1.apk` on [GitHub Releases](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3) (sideload) |
+| Echo | Android | `echo-android-v0.1.1.apk` on [GitHub Releases](https://github.com/ZeroAetherion/Nova/releases/tag/v0.1.1) (sideload) |
 | Moonlight | Any (Android, iOS, Windows, macOS, Linux, Xbox, …) | Unmodified — Nova speaks GameStream |
 
 What shipped, in short:
@@ -366,7 +366,7 @@ Nova manages the [VirtualDrivers/Virtual-Display-Driver](https://github.com/Virt
 
 ## Download
 
-Installers are published on the [GitHub Releases page](https://github.com/ZeroAetherion/Nova/releases). The latest is [Beta 3](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3): `Nova_Setup.exe`, the Echo for Android APK, and `SHA256SUMS.txt` (the files are not code-signed yet, so check the checksums).
+Installers are published on the [GitHub Releases page](https://github.com/ZeroAetherion/Nova/releases). The latest is [v0.1.1](https://github.com/ZeroAetherion/Nova/releases/tag/v0.1.1): `Nova_Setup_0.1.1.exe`, `echo-android-v0.1.1.apk`, and `SHA256SUMS.txt` (the files are not code-signed yet, so check the checksums).
 Echo for Xbox is on the [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377).
 
 Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
@@ -545,7 +545,7 @@ cargo build --release   # static CRT: .cargo/config.toml + the shim's /MT
 # Copy pre-extracted VDD package to project root:
 Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 # Open nova.iss in Inno Setup Compiler and press Compile
-# Output: Output\Nova_Alpha_Setup.exe
+# Output: Output\Nova_Setup_<version>.exe (e.g. Nova_Setup_0.1.1.exe)
 ```
 
 **What the installer does:**

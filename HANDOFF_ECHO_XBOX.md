@@ -1,8 +1,10 @@
 # HANDOFF — Echo for Xbox (UWP)
 
 **Status (2026-12-10): PUBLISHED ON THE MICROSOFT STORE** as **Echo Stream
-Client**, Store ID `9NBGGQF3D377`. The current package is 0.1.6.0 (§22's rule
-still applies: the fourth version field must stay 0). Shipped and validated:
+Client**, Store ID `9NBGGQF3D377`. The current package is **0.1.7.0**,
+uploaded to Partner Center 2026-12-18 (§26 USB keyboard and mouse, §27 Forget
+This PC + stale-pairing detection); 0.1.6.0 is the one live until it clears
+certification. §22's rule still applies: the fourth version field must stay 0. Shipped and validated:
 4K120 HEVC Main10 / HDR10 at up to ~84 Mbps continuous (§21), controller rumble,
 the Opus microphone with auto-reconnect and the Menu + View overlay slider
 (§22), Wake-on-LAN from an offline card (§23), the console kept awake while
@@ -2280,3 +2282,39 @@ physical keyboard and mouse still could not do, and what 0.1.7.0 changes:
 7. **Unverified on hardware:** that `MouseDevice::MouseMoved` delivers on the
    console, and that the system does not consume Ctrl+Alt+Shift chords or the
    Windows key before the app sees them.
+
+## 27. Forget This PC + stale-pairing detection (2026-12-18, 0.1.7.0) — uploaded to Partner Center
+
+0.1.7.0 ships §26 (USB keyboard and mouse) together with these two, from
+PR #20 (merged into `main` with #18, which carries the shared client half).
+
+- **Forget This PC** — Start menu, under Pair (`ActionForgetButton`). Two
+  presses: the first relabels it "Press A again to forget <name>", the second
+  calls `echo::ForgetHost`, which removes the host's `hosts.json` record
+  (fingerprint, name, wake MAC). A PC still on the network reappears as NOT
+  PAIRED from its mDNS record; an OFFLINE card disappears. Disabled mid-stream
+  and for a card with nothing stored (`CanForget`). The host keeps its copy of
+  the console's certificate until it is unpaired from Nova's tray, which is
+  harmless.
+- **A dead pairing marks the card NOT PAIRED** (`OnPairingLost`). The bridge's
+  error event carries `code` only when the HOST answered:
+  `host_identity_changed` (the pinned TLS verifier refused a new certificate,
+  i.e. Nova or Windows was reinstalled) or `not_paired` (the host replied with
+  RPC code `not_paired` because it does not trust the console's certificate;
+  `nova-server` `rpc::refuse_unpaired`). The console then clears the
+  fingerprint (`echo::ClearHostFingerprint`, name and MAC kept), toasts why,
+  and skips the wake-on-LAN retry meant for a sleeping PC. The tags live in
+  `echo-client/src/control.rs` (`pairing_error_code`, `error_event`). They end
+  the LAN stage and the reconnect supervisor immediately, like a refusal.
+  **Never** acted on: a dropped connection (no code), or an mDNS `fp` that
+  disagrees with the stored one (anyone on the LAN can advertise one).
+- **Build machine (2026-12-18, fresh Windows):** VS 2026 Community needs the
+  Desktop C++ and UWP workloads **and** `Microsoft.VisualStudio.ComponentGroup.UWP.VC.v143`
+  plus `…VC.Tools.143.x86.x64`. VS 2026 installs only the v145 UWP toolset,
+  and the project stays pinned to v143 so a Store build does not change
+  compilers. The C++/WinRT NuGet restore (`msbuild -t:restore
+  -p:RestorePackagesConfig=true`) lands in `EchoXbox\packages`; the project
+  imports `xbox\packages`, so move it up one level. Run `build-bridge.ps1`
+  with plain `powershell -File`: redirecting its output (`*>&1`) under
+  PowerShell 5.1 turns cargo's stderr warnings into a terminating error.
+- **Console test owed** for both, as for §26.

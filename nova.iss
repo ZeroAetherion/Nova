@@ -3,7 +3,7 @@
 ; Place this file in the root of your project (next to Cargo.toml)
 
 #define MyAppName "Nova Server"
-#define MyAppVersion "0.1.0 Beta"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Zero"
 #define MyAppURL "Origin1985.com"
 #define MyAppExeName "nova-server.exe"
@@ -11,7 +11,7 @@
 ; [workspace.package] version in Cargo.toml, which nova-server.exe,
 ; nova_shim.dll and nova-relay.exe carry (SignPath: one product version per
 ; build, product name "Nova" on every signed file).
-#define MyAppFileVersion "0.1.0"
+#define MyAppFileVersion "0.1.1"
 
 [Setup]
 AppId={{73D98A91-6B50-4367-9514-D155DB9DF4D6}
@@ -32,7 +32,7 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
-OutputBaseFilename=Nova_Alpha_Setup
+OutputBaseFilename=Nova_Setup_{#MyAppFileVersion}
 SolidCompression=yes
 WizardStyle=modern dynamic
 VersionInfoProductName=Nova

@@ -104,7 +104,53 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-18 (latest): **A bare-metal Windows PC: static CRT, firewall rules, bundled ViGEmBus** (branch `fix/windows-bare-metal-installer`)
+## 2026-12-18 (latest): **Release v0.1.1 — versions tick on every release from now on**
+
+**Versions shipped:** Nova host **0.1.1**, Echo for Android **0.1.1**
+(`versionCode` 2), Echo for Xbox **0.1.7.0** (uploaded to Partner Center).
+GitHub Release `v0.1.1`: `Nova_Setup_0.1.1.exe`, `echo-android-v0.1.1.apk`,
+`SHA256SUMS.txt`.
+
+**The version rule: every release bumps.** Nova sat at 0.1.0 through three
+betas, so the installer, the file resources and Installed Apps all said the
+same thing for different builds. From now on each release takes the next patch
+number (0.1.2, 0.1.3, …), and a minor bump is a deliberate decision. Where it
+lives:
+
+| What | Where | Rule |
+|---|---|---|
+| Host (nova-server, nova-relay, shim resources) | `Cargo.toml` `[workspace.package] version` | then `cargo update -w --offline` so `Cargo.lock` follows (CI is `--locked`) |
+| Installer | `nova.iss` `MyAppVersion` + `MyAppFileVersion` | both equal to the workspace version; `OutputBaseFilename` derives `Nova_Setup_<version>` |
+| Android | `android/app/build.gradle.kts` `versionName` + `versionCode` | `versionName` = the release version, `versionCode` +1 every release (Android refuses a lower or equal code as an update) |
+| Xbox | `xbox/EchoXbox/Package.appxmanifest` `Version` | its own series (0.1.7.0 …), fourth field always 0 (Store rule) |
+| Tag | `v<workspace version>` | CI's "Check versions agree" fails a tag that does not match |
+
+**Releasing with a `v*` tag.** `release.yml`'s `release` job creates a
+**draft** release on a new `v*` tag, attaching the installer, the three loose
+binaries and its own `SHA256SUMS.txt`. If the release already exists it
+re-uploads those files with `--clobber`, overwriting a hand-made
+`SHA256SUMS.txt`. So: push the tag, let CI create the draft, then replace the
+assets with the release set (installer + APK + a `SHA256SUMS.txt` covering
+both), write the notes, and publish. Never re-push or re-run a tag after
+publishing.
+
+Also in this release (PRs #18–#20): the host answers an untrusted Echo client
+with RPC code `not_paired` (`rpc::refuse_unpaired`) instead of closing
+silently; `echo-client` tags that and a changed host certificate as
+`not_paired` / `host_identity_changed` (`control::pairing_error_code`), the
+reconnect supervisor treats both as refusals, and Android and Xbox mark the
+host unpaired on them; Android no longer hangs after pairing (the pairing
+run's `closed` now retires the handle and clears `connected`); the RTP bind
+on 47998 retries `AddrInUse` for 15 s (`RtpSender::bind_retrying`) instead of
+panicking on a quick restart.
+
+**Dev box rebuilt (2026-12-18):** a fresh Windows install with VS 2026
+Community (Desktop C++, UWP, and the v143 UWP toolset the Xbox project is
+pinned to), rustup stable, `cargo-ndk`, MSYS2, Python 3.13, OpenJDK 17
+(`JAVA_HOME`), Android SDK 35 + NDK r27 (`ANDROID_HOME`, `ANDROID_NDK_HOME`).
+Local builds work end to end: host, APK, Xbox `.msix` and `.msixupload`.
+
+## 2026-12-18: **A bare-metal Windows PC: static CRT, firewall rules, bundled ViGEmBus** (branch `fix/windows-bare-metal-installer`)
 
 A fresh Windows 11 install could not run the installer's result at all.
 Measured from the Beta-3 binaries' import tables: **nova-server.exe,
