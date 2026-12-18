@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in Nova or Echo didn't work the way it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this!
+
+        **The quickest way on Windows:** right-click Nova's icon in the system tray and choose **Report an Issue…**. Nova saves a zip of its logs and this PC's details to your Desktop and opens an issue for you, already filled in. Attach the zip and submit.
+
+        Filling this form in by hand instead? Please attach the logs below. They are usually what solves it.
+
+        Found a **security** problem? Please don't post it here; report it privately as described in [SECURITY.md](https://github.com/ZeroAetherion/Nova/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+      placeholder: "I connected from the Xbox at 4K 120 Hz HDR, and after about ten minutes the picture froze while the sound kept playing."
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Host
+      options:
+        - Nova on Windows
+        - Nova on Linux (preview)
+    validations:
+      required: true
+  - type: dropdown
+    id: client
+    attributes:
+      label: Client
+      multiple: true
+      options:
+        - Echo for Xbox
+        - Echo for Android
+        - Moonlight (say which platform below)
+        - Not client-related (installer, tray, the host itself)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Nova's version is in Settings → Apps → Installed apps; Echo's is on its Settings screen.
+      placeholder: "Nova 0.1.1, Echo for Xbox 0.1.7.0"
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: GPU, resolution and network
+      placeholder: "RTX 4070, 4K 120 Hz HEVC HDR, Xbox on wired Ethernet"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Drag the **Report an Issue…** zip here, or the log files themselves:
+        - Windows: `nova.log` and `nova-service.log` in `C:\Program Files\Nova Server\`
+        - Linux: `~/.config/nova/nova.log` (`nova-server log-path` prints where it is)
+    validations:
+      required: false

@@ -438,6 +438,19 @@ fn write_bundle(bundle: &Bundle) -> Result<(), String> {
     Ok(())
 }
 
+/// The repository a report is filed against: the configured one, or the
+/// project's own when the field is blank or still names the account's old name.
+fn resolve_repository(configured: &str) -> &str {
+    let configured = configured.trim();
+    if configured.is_empty()
+        || configured.eq_ignore_ascii_case(crate::config::FORMER_BUG_REPOSITORY)
+    {
+        DEFAULT_REPOSITORY
+    } else {
+        configured
+    }
+}
+
 /// The last `limit` bytes of a file, as text.
 ///
 /// Reads from the end rather than reading the whole thing: `nova.log` on a box
@@ -478,8 +491,7 @@ fn read_tail(path: &Path, limit: u64) -> Option<String> {
 /// doing something they never agreed to.
 fn submit(bundle: &Bundle) -> Result<String, String> {
     let cfg = crate::config::NovaConfig::load();
-    let repository = cfg.bugreport.repository.trim();
-    let repository = if repository.is_empty() { DEFAULT_REPOSITORY } else { repository };
+    let repository = resolve_repository(&cfg.bugreport.repository);
 
     // The zip is the deliverable. If it cannot be produced the report is still
     // worth filing — the folder is right there and the user can attach its
@@ -960,6 +972,15 @@ mod tests {
     fn the_default_repository_is_a_real_owner_and_repo() {
         let (owner, repo) = DEFAULT_REPOSITORY.split_once('/').expect("owner/repo");
         assert!(!owner.is_empty() && !repo.is_empty());
+    }
+
+    #[test]
+    fn a_blank_or_former_repository_files_against_the_project() {
+        assert_eq!(resolve_repository(""), DEFAULT_REPOSITORY);
+        assert_eq!(resolve_repository("  "), DEFAULT_REPOSITORY);
+        assert_eq!(resolve_repository("Zero19-85/Nova"), DEFAULT_REPOSITORY);
+        assert_eq!(resolve_repository(" zero19-85/nova "), DEFAULT_REPOSITORY);
+        assert_eq!(resolve_repository("someone/fork"), "someone/fork");
     }
 
     #[test]

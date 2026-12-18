@@ -1,27 +1,73 @@
-# Nova — Native Rust GameStream Host
+<div align="center">
 
-A zero-copy, native Rust + C++ game-streaming host that speaks the Moonlight/GameStream protocol and encodes on NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) GPUs. Goal: replace Sunshine with a portable, minimal single executable.
+# Nova & Echo
+
+**Stream your PC to an Xbox, a phone or any Moonlight client: 4K120 HDR10, from the couch or from anywhere.**
+
+[![Latest release](https://img.shields.io/github/v/release/ZeroAetherion/Nova?label=release&color=2ea44f)](https://github.com/ZeroAetherion/Nova/releases/latest)
+[![CI](https://github.com/ZeroAetherion/Nova/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/ZeroAetherion/Nova/actions/workflows/release.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+<br>
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://github.com/ZeroAetherion/Nova/releases/latest)
+[![Linux](https://img.shields.io/badge/Linux-preview-FCC624?logo=linux&logoColor=black)](https://github.com/ZeroAetherion/Nova/releases/tag/linux-preview-1)
+[![Xbox](https://img.shields.io/badge/Xbox-Microsoft%20Store-107C10?logo=xbox&logoColor=white)](https://apps.microsoft.com/detail/9NBGGQF3D377)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/ZeroAetherion/Nova/releases/latest)
+
+[Download](#download--quick-start) · [Features](#features) · [Troubleshooting](#troubleshooting) · [How it works](#architecture) · [Contributing](CONTRIBUTING.md)
+
+</div>
+
+**Nova** is a game-streaming host for your PC, written in Rust and C++. It speaks the GameStream protocol, so every [Moonlight](https://moonlight-stream.org) client works with it unchanged, and it encodes on NVIDIA, AMD and Intel GPUs. **Echo** is Nova's own client, for Xbox and Android. It reaches your PC over the internet without port forwarding, and adds two-way audio, controller rumble and Wake-on-LAN.
 
 ---
 
-## Current State — production (Session-Survival Architecture, Phase 17)
+## Download & Quick Start
 
-Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. The current release is **[v0.1.1](https://github.com/ZeroAetherion/Nova/releases/tag/v0.1.1)**: Nova 0.1.1 (a self-contained installer for a bare-metal Windows PC), Echo for Android 0.1.1 and Echo for Xbox 0.1.7.0. Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
-
-| Client | Platform | Where to get it |
+| You want to… | Get | Where |
 |---|---|---|
-| **Echo Stream Client** | Xbox Series X\|S (UWP) | **Live on the Microsoft Store** — Store ID [`9NBGGQF3D377`](https://apps.microsoft.com/detail/9NBGGQF3D377) |
-| Echo | Android | `echo-android-v0.1.1.apk` on [GitHub Releases](https://github.com/ZeroAetherion/Nova/releases/tag/v0.1.1) (sideload) |
-| Moonlight | Any (Android, iOS, Windows, macOS, Linux, Xbox, …) | Unmodified — Nova speaks GameStream |
+| **Host** on a Windows 10/11 PC | `Nova_Setup_<version>.exe` | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) |
+| **Play** on Xbox Series X\|S | **Echo Stream Client** | [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377) |
+| **Play** on Android 8.0+ | `echo-android-v<version>.apk` | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) (sideload) |
+| **Play** on anything else | Moonlight | [moonlight-stream.org](https://moonlight-stream.org) |
+| **Host** on Linux | `nova-linux-test.tar.gz` | [Linux Preview](https://github.com/ZeroAetherion/Nova/releases/tag/linux-preview-1) (see [Linux](#linux-preview)) |
 
-What shipped, in short:
+1. **Install Nova on the PC.** Run `Nova_Setup_<version>.exe` (it needs administrator rights). It sets up the Nova service, the virtual display, the virtual controller driver and the firewall rules; nothing else needs installing first. The files are not code-signed yet, so Windows SmartScreen warns about an unknown publisher: check the file against `SHA256SUMS.txt` from the release, then choose **More info → Run anyway**.
+2. **Install a client** from the table above.
+3. **Pair.** Pick your PC in the client (it appears by itself on the same network). The client shows a PIN; type it into the dialog Nova opens on the PC.
+4. **Stream.** Choose **Virtual Desktop** to stream onto a monitor of its own, at the client's resolution, while the PC's own screens are left alone. Choose **Desktop** to mirror your main monitor.
 
-- **4K 120 Hz HEVC Main10 / HDR10**, validated at up to **~84 Mbps continuous**, which is Nova's 4K120 bitrate ceiling.
-- **Lock-screen streaming**: reboot the host, connect, see the Windows login screen, and type your PIN with the remote mouse and keyboard. This needs Nova split into two processes plus a third, short-lived one. See [Architecture](#architecture).
-- **Sessions that outlive the client.** A client that drops keeps its display for ten minutes, and Echo hands a live stream between Wi-Fi and cellular without ending it.
-- **Zero-config WAN for Echo.** Nova asks the router for its port mappings over UPnP, publishes the public endpoint, and the client picks LAN or WAN per connection. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan).
-- **Controller rumble, two-way audio, Wake-on-LAN**, plus the input and audio routing covered below.
-- **NVIDIA, AMD and Intel GPUs.** Nova picks the encoding GPU by itself (or follows `[stream] encoder` in `nova.toml`), starts without an NVIDIA driver, and offers AV1 only when the encoding GPU can encode it.
+Optional extras: install [Steam](https://store.steampowered.com) on the PC so its **Steam Streaming Speakers** keep the PC's own speakers quiet while you stream; install [VB-CABLE](https://vb-audio.com/Cable/) to use your phone or Xbox headset as the PC's microphone; enable **UPnP** on your router so Echo works from cellular (pair on Wi-Fi once first).
+
+Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
+See the [code signing policy](#code-signing-policy).
+
+---
+
+## Features
+
+| | |
+|---|---|
+| 🎞️ **Picture** | Up to **4K 120 Hz HEVC Main10 / HDR10**, validated to ~84 Mbps continuous. H.264 and HEVC everywhere; AV1 when your GPU can encode it. |
+| 🖥️ **Any GPU** | NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync), chosen automatically. |
+| 🪟 **A monitor of its own** | Each stream gets a headless virtual display at the client's resolution and refresh rate. No dummy plug, and your physical monitors come back exactly as they were. |
+| 🔒 **Lock-screen streaming** | Reboot the PC, connect, and type your Windows PIN with the remote keyboard. UAC prompts stream too. |
+| 🌍 **From anywhere** | Echo hole-punches through NAT, with UPnP set up for you. Your video goes straight between your devices, never through a third-party server. |
+| ⏸️ **Sessions that wait** | Drop the connection and your desktop is held for ten minutes. Echo hands a live stream between Wi-Fi and cellular without ending it. |
+| 🎮 **Controllers** | Virtual Xbox controllers with rumble, plus a controller mouse mode (Start + Select). |
+| 🔊 **Audio both ways** | Game audio to the client, and the client's microphone into the PC. |
+| ⏰ **Wake-on-LAN** | Wake a sleeping PC from Echo or Moonlight. |
+| 🛡️ **Private** | No telemetry, no accounts. See [PRIVACY.md](PRIVACY.md). |
+
+| Platform | App | Role | Status |
+|---|---|---|---|
+| Windows 10 / 11 (x64) | Nova | host | ✅ Stable |
+| Linux (glibc 2.39+, e.g. Ubuntu 24.04) | Nova | host | 🧪 Preview |
+| Xbox Series X\|S | Echo Stream Client | client | ✅ [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377) |
+| Android 8.0+ (64-bit ARM) | Echo | client | ✅ APK on [Releases](https://github.com/ZeroAetherion/Nova/releases/latest) |
+| Android, iOS, Windows, macOS, Linux, TVs, … | Moonlight | client | ✅ Works unmodified |
+
+<details>
+<summary><b>Full status of every layer</b></summary>
 
 | Layer | Status |
 |---|---|
@@ -64,13 +110,33 @@ What shipped, in short:
 | Local stream recording (tray → Start Recording, MKV by remux, no re-encode) | ✅ Working |
 | Tray bug reporter (zips logs + specs, opens a prefilled GitHub issue, uploads nothing) | ✅ Working |
 | `nova.toml` runtime config (no recompile needed) | ✅ Working |
-| Inno Setup installer (driver + service install, upgrade-safe) | ✅ Working |
+| Self-contained Inno Setup installer (static CRT, firewall rules, bundled ViGEmBus, start check) | ✅ Working |
+
+</details>
+
+---
+
+## Troubleshooting
+
+> [!TIP]
+> **Something not right?** Right-click Nova's icon in the system tray and choose **Report an Issue…**. Nova saves a zip of its logs and this PC's details to your Desktop and opens a prefilled GitHub issue; attach the zip, describe what you saw, and submit. Nothing is uploaded without you. On Linux, attach `~/.config/nova/nova.log` (`nova-server log-path` prints where it is).
+
+| Symptom | Try this |
+|---|---|
+| The client doesn't find the PC | Make sure both are on the same network. Some Wi-Fi access points block multicast: add the PC's IP address by hand in the client. |
+| The PC's speakers keep playing during a stream | Install Steam on the PC. Its Steam Streaming Speakers are where Nova sends the audio it streams. |
+| Echo can't connect over cellular | Enable UPnP on your router, and pair once on Wi-Fi before leaving. Without UPnP, forward TCP 8443 and UDP 47998 to the PC yourself. If Nova's log reports carrier-grade NAT, your ISP's network can't be reached from outside at all. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan). |
+| Android won't install the APK over an older Echo | Builds before 0.1.1 were signed with a different key. Uninstall the old Echo, install the new one and pair again. |
+| 4K 120 Hz stutters or won't start in H.264 | Choose HEVC or AV1 in the client: H.264 tops out below 4K120 on many decoders. |
+| You found a security problem | Please report it privately; see [SECURITY.md](SECURITY.md). |
+
+Questions and ideas are welcome in [Discussions](https://github.com/ZeroAetherion/Nova/discussions).
 
 ---
 
 ## Echo — Nova's own client
 
-Everything above is Nova serving **Moonlight**, and it still does. Echo is a
+Nova serves **Moonlight** clients unchanged. Echo is a
 second, parallel path: Nova's own native client, built so the host can be
 reached over the internet without port forwarding and so features Moonlight's
 protocol has no room for can exist at all.
@@ -364,20 +430,10 @@ Nova manages the [VirtualDrivers/Virtual-Display-Driver](https://github.com/Virt
 
 ---
 
-## Download
-
-Installers are published on the [GitHub Releases page](https://github.com/ZeroAetherion/Nova/releases). The latest is [v0.1.1](https://github.com/ZeroAetherion/Nova/releases/tag/v0.1.1): `Nova_Setup_0.1.1.exe`, `echo-android-v0.1.1.apk`, and `SHA256SUMS.txt` (the files are not code-signed yet, so check the checksums).
-Echo for Xbox is on the [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377).
-
-Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
-See the [code signing policy](#code-signing-policy).
-
----
-
-## Quick Start
+## Building from source
 
 ```bash
-git clone https://github.com/Zero19-85/Nova.git
+git clone https://github.com/ZeroAetherion/Nova.git
 cd Nova
 cargo build --release
 .\target\release\nova-server.exe --install-service
@@ -527,7 +583,7 @@ sdr_white_nits     = 280       # desktop brightness on an HDR client (80 + 4 × 
                                # 0 = leave Windows' setting alone)
 
 [bugreport]
-repository = "Zero19-85/Nova"  # where the tray's "Report an Issue…" files
+repository = "ZeroAetherion/Nova"  # where the tray's "Report an Issue…" files
 output_dir = ""                # zip destination; empty = Desktop
 ```
 
@@ -721,8 +777,8 @@ under its own licence. Nova does not distribute or license it.
 
 Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
 
-- **Committers and reviewers:** [Bobby "Zero" Spicer (@Zero19-85)](https://github.com/Zero19-85)
-- **Approvers:** [Bobby "Zero" Spicer (@Zero19-85)](https://github.com/Zero19-85)
+- **Committers and reviewers:** [Bobby "Zero" Spicer (@ZeroAetherion)](https://github.com/ZeroAetherion)
+- **Approvers:** [Bobby "Zero" Spicer (@ZeroAetherion)](https://github.com/ZeroAetherion)
 - **Privacy policy:** [PRIVACY.md](PRIVACY.md). Nova and Echo collect no data. The network traffic they generate (STUN address lookups with Google and Cloudflare, the signalling relay on your own PC, UPnP requests to your router, mDNS on your local network) is listed there.
 
 Only binaries built from this repository's source are signed, and every release is approved by hand before signing. Third-party binaries that ship with Nova, such as the Virtual Display Driver, keep their publishers' own signatures.
