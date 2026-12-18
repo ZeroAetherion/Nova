@@ -182,6 +182,40 @@ void SaveHostMac(std::string const& stateDir, std::wstring const& address,
     }
 }
 
+namespace {
+
+// Apply `edit` to the stored record for `address` and write the file back.
+// No file, no record, or an unparseable file: nothing to change.
+template <typename Edit>
+void EditHostRecord(std::string const& stateDir, std::wstring const& address, Edit edit) noexcept {
+    try {
+        if (address.empty()) return;
+        JsonObject root{ nullptr };
+        const auto raw = ReadFile(HostsPath(stateDir));
+        if (raw.empty() || !JsonObject::TryParse(to_hstring(raw), root)) return;
+        if (!root.HasKey(hstring(address))) return;
+        edit(root);
+        const auto text = to_string(root.Stringify());
+        std::ofstream out(HostsPath(stateDir), std::ios::binary | std::ios::trunc);
+        if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    } catch (...) {
+    }
+}
+
+}  // namespace
+
+void ForgetHost(std::string const& stateDir, std::wstring const& address) noexcept {
+    EditHostRecord(stateDir, address, [&](JsonObject& root) { root.Remove(hstring(address)); });
+}
+
+void ClearHostFingerprint(std::string const& stateDir, std::wstring const& address) noexcept {
+    EditHostRecord(stateDir, address, [&](JsonObject& root) {
+        auto entry = root.GetNamedObject(hstring(address));
+        if (entry.HasKey(L"fingerprint")) entry.Remove(L"fingerprint");
+        root.SetNamedValue(hstring(address), entry);
+    });
+}
+
 // ── Config assembly ─────────────────────────────────────────────────────────
 
 std::string BuildPairConfig(std::string const& identityDir,

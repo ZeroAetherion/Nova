@@ -263,6 +263,14 @@
                                 Content="Pair"
                                 Style="{StaticResource IonMenuButton}"
                                 Click="OnActionPairClick" />
+                        <!-- Two presses: the first arms it and says what will be
+                             forgotten, the second does it. No dialog: one more
+                             A on the button already focused is the cheapest
+                             confirmation a controller has. -->
+                        <Button x:Name="ActionForgetButton"
+                                Content="Forget This PC"
+                                Style="{StaticResource IonMenuButton}"
+                                Click="OnActionForgetClick" />
                         <Button x:Name="ActionSettingsButton"
                                 Style="{StaticResource IonMenuButton}"
                                 Click="OnSettingsClick">
