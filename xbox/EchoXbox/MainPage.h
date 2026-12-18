@@ -29,12 +29,14 @@ namespace winrt::EchoXbox::implementation
         void OnActionStopClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnActionStreamClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnActionPairClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnActionForgetClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
 
         // Settings, and what lives on it.
         void OnSettingsClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnSettingsCloseClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnHdrToggled(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnSmoothPacingToggled(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnRelativeMouseToggled(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnLicensesClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnLicensesCloseClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnLicenseFfmpegClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
@@ -143,6 +145,11 @@ namespace winrt::EchoXbox::implementation
         // Smooth (display-synced) pacing; off = immediate. LocalSettings
         // "smoothPacing", absent = off. Applied live to the renderer.
         void LoadPacingPreference();          // UI thread
+        // Physical USB mouse: absolute (desktop) or relative (games).
+        // LocalSettings "relativeMouse", absent = absolute. Switched from the
+        // Settings toggle or, mid-stream, Ctrl+Alt+Shift+M.
+        void LoadMousePreference();           // UI thread
+        void SetRelativeMouse(bool on);       // UI thread: persist, apply, toast
         // The About / Licenses screen, reached from Settings. UI thread.
         void ShowLicenses();
         void HideLicenses();
@@ -234,6 +241,11 @@ namespace winrt::EchoXbox::implementation
         void BeginPairing();                  // UI thread
         bool CanStream() const;               // UI thread
         bool CanPair() const;                 // UI thread
+        // The selected card has something stored to forget: a pairing, or an
+        // OFFLINE card remembered in hosts.json.
+        bool CanForget() const;               // UI thread
+        // The host proved the stored pairing is dead; mark it NOT PAIRED.
+        void OnPairingLost(std::wstring const& address, std::string const& code);  // UI thread
 
         // Wake-on-LAN. An OFFLINE card is a paired host from hosts.json that
         // mDNS cannot see; A on it sends the magic packet and watches for the
@@ -279,9 +291,13 @@ namespace winrt::EchoXbox::implementation
         bool m_diagnosticsOpen = false;
         bool m_appDrawerOpen = false;
         bool m_actionMenuOpen = false;
+        // Forget This PC takes two presses: the first sets this and relabels
+        // the button. Cleared whenever the Start menu opens or closes.
+        bool m_forgetArmed = false;
         bool m_settingsOpen = false;
         bool m_licensesOpen = false;
         bool m_smoothPacing = false;
+        bool m_relativeMouse = false;
         bool m_endStreamOpen = false;
 
         // ── A-gesture state ────────────────────────────────────────────────

@@ -32,6 +32,7 @@ What is settled, in one place:
 | Resolution | the console's **HDMI output** size, never the swap chain's — §4b.1 |
 | Present | `SyncInterval 0`, `FLIP_DISCARD`, frame-latency 1, never queue — §4b.3 |
 | Pointer | `CreateCoreIndependentInputSource` on a high-priority pool thread — §6.1 |
+| USB keyboard/mouse | `AcceleratorKeyActivated` (Alt/F10 included), sided modifiers, absolute or relative mouse, console cursor hidden in relative mode — §26 |
 | Pad | 250 Hz on a high-resolution timer — §6.2 |
 | Mouse mode | **client-side**, Menu+View, chord swallowed — §6.3 |
 | Overlay | hold **Menu+View** 700 ms; a tap toggles mouse mode — §6.4, §12.2b |
@@ -596,7 +597,9 @@ is down and derives the release from the difference.
 
 The keyboard stays on the UI thread deliberately. It is the one input whose
 latency nobody can feel (a keystroke has already waited on a human), and
-`CoreWindow` is the only place UWP reports key state.
+`CoreWindow` is the only place UWP reports key state. **Since 0.1.7.0 it is read
+from `CoreDispatcher::AcceleratorKeyActivated`, not `CoreWindow::KeyDown` — see
+§26; KeyDown never reports Alt or F10.**
 
 ### 6.2 Pad: a 250 Hz poll on a high-resolution timer
 
@@ -2189,3 +2192,91 @@ brief soften a second after motion stops, and none on an idle desktop.
 and `echo-android` (plus whatever of `echo-client`/`nova-core` they need, as a
 pinned dependency) leave the Nova workspace, so the Store package builds from a
 client-only tree. Until then this document and the workspace rules stand.
+
+## 26. USB keyboard and mouse plugged into the console (2026-12-16, 0.1.7.0) — built, console test OWED
+
+**Most of this already existed** (§6.1, live since 2026-09-07): an absolute
+pointer on its own thread with all five buttons and the wheel, and keys from
+`CoreWindow` as Windows VK codes with controller keys filtered out. What a
+physical keyboard and mouse still could not do, and what 0.1.7.0 changes:
+
+- **Alt, F10 and every Alt combination never reached the PC.** UWP raises
+  `CoreWindow::KeyDown` only for ordinary keys; the "system keys" arrive as
+  `SystemKeyDown`/`SystemKeyUp`, which only `CoreDispatcher::
+  AcceleratorKeyActivated` reports. Alt+Tab, Alt+F4 and every Alt shortcut were
+  silently dropped. The keyboard now comes from `AcceleratorKeyActivated`
+  (KeyDown, KeyUp, SystemKeyDown, SystemKeyUp; Character events ignored).
+  **While forwarding the event is marked `Handled`**, so XAML no longer also
+  acts on the key (Tab moving focus, Space pressing a hidden button). Parked
+  (overlay, dashboard) it is left alone and the keyboard drives the menus.
+  Controller VKs are still filtered first and never marked Handled, so XAML
+  keeps GamepadMenu/GamepadA exactly as before (§13.3 still applies).
+- **Right Ctrl, Right Shift and Right Alt arrived as the left keys.** UWP
+  reports the generic VK_SHIFT/CONTROL/MENU; the host maps a generic code to the
+  LEFT scan code. `SidedVirtualKey` resolves the side from the physical status
+  (Right Shift = scan 0x36, Right Ctrl/Alt = extended), so **AltGr works**,
+  which European layouts need for @, {, € and others. The host's `release_all`
+  already lifts both sides.
+- **The modifier byte is now filled** (from `CoreWindow::GetKeyState`). The
+  modifier keys still travel as their own packets; the mask is the host's
+  insurance for a lost modifier-down (`inject_keyboard` brackets only when it
+  is not already holding that modifier). Before, it was always 0.
+- **Relative mouse mode** (Settings → USB MOUSE, LocalSettings
+  `relativeMouse`, absent = absolute, applied live). Absolute (kind 2) suits a
+  desktop and stays the default. A game that captures the mouse needs raw
+  counts, or mouse-look stops at the screen edge: relative sends
+  `MouseDevice::MouseMoved`'s `MouseDelta` as kind 1. `MouseMoved` is a view
+  event, so it fires on the **UI thread** rather than the pointer thread; it is
+  the only UWP source of raw counts, and the only one that keeps reporting when
+  the hidden pointer is pinned at the panel edge. Buttons and wheel still come
+  from the independent pointer thread in both modes; absolute `PointerMoved`
+  returns early in relative mode.
+- **The console's cursor is hidden only in RELATIVE mode while forwarding**
+  (`CoreWindow` and the independent input source each get
+  `PointerCursor(nullptr)` on their own thread; a source created after
+  forwarding started applies it itself). A null `CoreWindow` cursor is how
+  UWP enters its pinned relative-input state, so hiding it in absolute mode
+  risked freezing the positions absolute mode sends — the first 0.1.7.0 build
+  hid it in both modes and was changed before any console test. Absolute keeps
+  the console arrow over the PC's cursor (cosmetic, as in 0.1.6.0). Parking
+  forwarding always restores the arrow.
+- **Keyboard chords** (Moonlight's vocabulary), swallowed locally including
+  their auto-repeats and their key-up:
+  - **Ctrl+Alt+Shift+M**: mouse absolute ↔ relative, with a toast, persisted,
+    and the Settings toggle moves with it.
+  - **Ctrl+Alt+Shift+Q**: open the overlay (Moonlight's "quit" key; here the
+    overlay, which has Disconnect). A keyboard-and-mouse user with no
+    controller in reach can never be stranded in a stream. Opening the overlay
+    parks forwarding, whose release-all lifts the Ctrl+Alt+Shift the host was
+    holding.
+  The controller chord is unchanged (Menu+View: tap = controller mouse mode,
+  hold = overlay, §12.2b).
+- Diagnostics: a `mouse     absolute (pointer position)` / `relative (raw
+  counts)` line with two raw arrival counters, `pointer N` (independent
+  source moves + presses) and `raw N` (`MouseMoved`), counted before any
+  mode or forwarding check, and the startup log gains a `keyboard` line naming the chords.
+- **Version 0.1.7.0.** The Rust bridge is unchanged; no host change was needed
+  (the host already injects relative motion, all five buttons, and sided
+  modifier VKs by scan code).
+
+**Console test owed.** With a USB keyboard and mouse on the console, mid-stream:
+1. Type in a PC text field, including Shift and AltGr characters on a
+   non-US layout if one is available.
+2. Alt+Tab and Alt+F4 act on the PC, not on the console.
+3. Absolute: the PC cursor follows the mouse (the console arrow rides on top).
+   **Store 0.1.6.0 did nothing at all with a USB mouse (2026-12-16) while the
+   keyboard worked.** Open Diagnostics after moving the mouse: `pointer 0` =
+   the panel's independent input source never receives the mouse on the
+   console (next suspect: the source on a pool thread; try `CoreWindow`
+   pointer events); `pointer` climbing with no PC motion = forwarding or the
+   host; `raw` climbing alone = only `MouseMoved` delivers, so relative mode
+   is the working path.
+4. Ctrl+Alt+Shift+M toasts "RELATIVE"; mouse-look in a game turns past the
+   screen edge. Toggle back, and the desktop cursor tracks the pointer again.
+5. Ctrl+Alt+Shift+Q opens the overlay with the arrow visible; the mouse can
+   click its buttons; closing it hides the arrow again.
+6. With a controller: A/B/X/Y and the D-pad still never type on the PC
+   (`⌨️  Input: dropped controller key` must not appear in `nova.log`).
+7. **Unverified on hardware:** that `MouseDevice::MouseMoved` delivers on the
+   console, and that the system does not consume Ctrl+Alt+Shift chords or the
+   Windows key before the app sees them.

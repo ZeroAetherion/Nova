@@ -263,6 +263,14 @@
                                 Content="Pair"
                                 Style="{StaticResource IonMenuButton}"
                                 Click="OnActionPairClick" />
+                        <!-- Two presses: the first arms it and says what will be
+                             forgotten, the second does it. No dialog: one more
+                             A on the button already focused is the cheapest
+                             confirmation a controller has. -->
+                        <Button x:Name="ActionForgetButton"
+                                Content="Forget This PC"
+                                Style="{StaticResource IonMenuButton}"
+                                Click="OnActionForgetClick" />
                         <Button x:Name="ActionSettingsButton"
                                 Style="{StaticResource IonMenuButton}"
                                 Click="OnSettingsClick">
@@ -669,6 +677,26 @@
                                 <TextBlock Style="{StaticResource IonTelemetry}"
                                            TextWrapping="Wrap"
                                            Text="Immediate shows each frame the moment it is decoded, for the lowest latency. Smooth shows the newest frame at every display refresh, which evens out network jitter at the cost of up to one refresh of extra latency. Applies immediately, even mid-stream. Remembered across restarts." />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- A physical USB mouse on the console. Absolute is the
+                             default and what every session used before this
+                             existed. See MainPage::SetRelativeMouse and
+                             InputBridge::SetRelativeMouse. -->
+                        <Border Style="{StaticResource IonCard}">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="USB MOUSE"
+                                           Style="{StaticResource IonLabel}" />
+                                <ToggleSwitch x:Name="RelativeMouseToggle"
+                                              IsOn="False"
+                                              OnContent="Relative (games)"
+                                              OffContent="Absolute (desktop)"
+                                              Foreground="{StaticResource IonText}"
+                                              Toggled="OnRelativeMouseToggled" />
+                                <TextBlock Style="{StaticResource IonTelemetry}"
+                                           TextWrapping="Wrap"
+                                           Text="Absolute puts the PC's cursor wherever you point, which suits the desktop. Relative sends raw mouse movement, which games that capture the mouse need for mouse-look. Switch mid-stream with Ctrl+Alt+Shift+M; Ctrl+Alt+Shift+Q opens the overlay. Remembered across restarts." />
                             </StackPanel>
                         </Border>
 

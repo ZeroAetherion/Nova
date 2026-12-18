@@ -326,6 +326,7 @@ namespace winrt::EchoXbox::implementation
         LoadHdrPreference();
         LoadMicPreference();
         LoadPacingPreference();
+        LoadMousePreference();
         BuildOverlayChoices();
         // After the buttons exist, so the stored mode can light them up.
         LoadStreamPreference();
@@ -1155,6 +1156,15 @@ namespace winrt::EchoXbox::implementation
         m_input->SetRumbleSource([session](int32_t slot, uint16_t& low, uint16_t& high) {
             session->PollRumble(slot, low, high);
         });
+        // Physical mouse mode: the stored preference, and the keyboard chord's
+        // report back. The chord fires inside the key handler, so the page's
+        // part runs on a later dispatcher turn rather than re-entering it.
+        m_input->SetRelativeMouse(m_relativeMouse);
+        m_input->SetRelativeSink([this](bool on) {
+            Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [this, on] {
+                SetRelativeMouse(on);
+            });
+        });
 
         std::wstring error;
         if (!m_input->Start(VideoPanel(), Window::Current().CoreWindow(), error)) {
@@ -1165,6 +1175,7 @@ namespace winrt::EchoXbox::implementation
         m_input->SetSurfaceSize(static_cast<float>(panel.ActualWidth()),
                                 static_cast<float>(panel.ActualHeight()));
         Append(L"input       core-independent pointer + 250 Hz pad. Menu+View: tap = mouse mode, hold = overlay");
+        Append(L"keyboard    all keys incl. Alt/F10. Ctrl+Alt+Shift+M = mouse absolute/relative, Ctrl+Alt+Shift+Q = overlay");
     }
 
     void MainPage::StartDiscovery()
@@ -1817,6 +1828,9 @@ namespace winrt::EchoXbox::implementation
         ActionStopButton().IsEnabled(something && !m_ending);
         ActionStreamButton().IsEnabled(CanStream());
         ActionPairButton().IsEnabled(CanPair());
+        m_forgetArmed = false;
+        ActionForgetButton().Content(box_value(hstring(L"Forget This PC")));
+        ActionForgetButton().IsEnabled(CanForget());
 
         std::wstring subtitle;
         if (m_hostHolding) {
@@ -1831,12 +1845,14 @@ namespace winrt::EchoXbox::implementation
 
         ActionMenuRoot().Visibility(Visibility::Visible);
         FocusFirstEnabled({ ActionStopButton(), ActionStreamButton(),
-                            ActionPairButton(), ActionSettingsButton() });
+                            ActionPairButton(), ActionForgetButton(),
+                            ActionSettingsButton() });
     }
 
     void MainPage::HideActionMenu()
     {
         m_actionMenuOpen = false;
+        m_forgetArmed = false;
         ActionMenuRoot().Visibility(Visibility::Collapsed);
         if (!m_streaming) FocusHostList();
     }
@@ -1858,6 +1874,70 @@ namespace winrt::EchoXbox::implementation
     {
         HideActionMenu();
         BeginPairing();
+    }
+
+    // ── Forget This PC ──────────────────────────────────────────────────────
+    //
+    // Removes the host's record from hosts.json: the pinned fingerprint, the
+    // name and the wake MAC. A PC still on the network comes straight back as
+    // NOT PAIRED (from its mDNS record); an OFFLINE card disappears. The host
+    // keeps its own copy of this console's certificate until it is unpaired
+    // from Nova's tray, and that is harmless: a key nobody holds a pairing
+    // for opens nothing it did not already open.
+    //
+    // Not offered mid-stream: forgetting the host a live session is pinned
+    // to would leave that session with no card to return to.
+    bool MainPage::CanForget() const
+    {
+        if (m_streaming) return false;
+        if (m_selected < 0 || m_selected >= static_cast<int>(m_hosts.size())) return false;
+        auto const& host = m_hosts[m_selected];
+        return host.offline || !echo::LoadHostFingerprint(m_stateDir, host.address).empty();
+    }
+
+    void MainPage::OnActionForgetClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!CanForget()) return;
+        auto const host = m_hosts[m_selected];
+
+        if (!m_forgetArmed) {
+            m_forgetArmed = true;
+            ActionForgetButton().Content(
+                box_value(hstring(L"Press A again to forget " + host.name)));
+            return;
+        }
+
+        m_forgetArmed = false;
+        HideActionMenu();
+        echo::ForgetHost(m_stateDir, host.address);
+        Append(L"forget      removed " + hstring(host.name) + L" from this console");
+        RefreshHostList();
+        ShowToast(L"FORGOT " + host.name, L"IonAccent");
+        SetStatus(hstring(L"forgot " + host.name + L" - pair again from the Start menu"));
+    }
+
+    // ── A pairing the host no longer honours ────────────────────────────────
+    //
+    // The bridge's error event carries `code` only when the HOST answered:
+    // `host_identity_changed` (it presented a different certificate, so Nova
+    // or Windows was reinstalled) or `not_paired` (it does not trust this
+    // console any more). Either way the stored fingerprint is dead, and
+    // leaving it in place makes the card keep claiming PAIRED for a host that
+    // will refuse every attempt. A dropped connection never carries a code,
+    // and an mDNS `fp` that disagrees is never acted on: anyone on the LAN can
+    // advertise one.
+    void MainPage::OnPairingLost(std::wstring const& address, std::string const& code)
+    {
+        if (address.empty()) return;
+        echo::ClearHostFingerprint(m_stateDir, address);
+        RefreshHostList();
+        const bool newIdentity = code == "host_identity_changed";
+        ShowToast(newIdentity ? L"THIS PC WAS REINSTALLED   ::   press Start, then Pair"
+                              : L"THIS PC NO LONGER KNOWS THIS CONSOLE   ::   press Start, then Pair",
+                  L"IonAmber");
+        SetStatus(newIdentity
+            ? L"not paired - the PC has a new identity (Nova or Windows reinstalled); pair again"
+            : L"not paired - the PC no longer trusts this console; pair again");
     }
 
     // ── Settings ────────────────────────────────────────────────────────────
@@ -1934,6 +2014,55 @@ namespace winrt::EchoXbox::implementation
         if (m_renderer) m_renderer->SetSmoothPacing(on);
         ShowToast(on ? L"SMOOTH   ::   frames are shown at the display refresh"
                      : L"IMMEDIATE   ::   frames are shown as soon as they decode",
+                  L"IonAmber");
+    }
+
+    // ── Physical mouse: absolute (default) or relative ──────────────────────
+    //
+    // Absolute puts the PC cursor where the console's pointer is, which is
+    // what a desktop wants. A game that captures the mouse (mouse-look) needs
+    // relative counts instead, or the camera stops at the screen edge. Absent
+    // = absolute, the behaviour before this setting existed. Applied live; see
+    // InputBridge::SetRelativeMouse.
+    void MainPage::LoadMousePreference()
+    {
+        try {
+            auto settings = ApplicationData::Current().LocalSettings().Values();
+            if (settings.HasKey(L"relativeMouse")) {
+                m_relativeMouse = unbox_value_or<bool>(settings.Lookup(L"relativeMouse"), false);
+            }
+        } catch (...) {
+            m_relativeMouse = false;
+        }
+        try {
+            RelativeMouseToggle().IsOn(m_relativeMouse);
+        } catch (...) {
+        }
+    }
+
+    void MainPage::OnRelativeMouseToggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        bool on = false;
+        try { on = RelativeMouseToggle().IsOn(); } catch (...) { return; }
+        SetRelativeMouse(on);
+    }
+
+    // One path for the toggle and the keyboard chord. Setting the toggle's
+    // IsOn re-enters OnRelativeMouseToggled, which the no-change guard ends.
+    void MainPage::SetRelativeMouse(bool on)
+    {
+        if (on == m_relativeMouse) return;   // also swallows the load-time set
+        m_relativeMouse = on;
+        try {
+            ApplicationData::Current().LocalSettings().Values()
+                .Insert(L"relativeMouse", box_value(on));
+        } catch (...) {
+            // Costs the preference on the next launch, never this session.
+        }
+        try { RelativeMouseToggle().IsOn(on); } catch (...) {}
+        if (m_input) m_input->SetRelativeMouse(on);
+        ShowToast(on ? L"MOUSE: RELATIVE   ::   for games that capture the mouse"
+                     : L"MOUSE: ABSOLUTE   ::   the PC cursor follows the pointer",
                   L"IonAmber");
     }
 
@@ -3246,17 +3375,26 @@ namespace winrt::EchoXbox::implementation
             const bool wasPairing = m_pairing;
             const bool everStreamed = m_streaming;
             m_pairing = false;
+            // Set by the bridge only for a dead pairing - see OnPairingLost.
+            const auto code = echo::JsonField(json, "code");
             SetStatus(L"error: " + to_hstring(echo::JsonField(json, "message")));
-            Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [this, wasPairing, everStreamed]() {
+            Dispatcher().RunAsync(CoreDispatcherPriority::Normal,
+                                  [this, wasPairing, everStreamed, code]() {
+                const bool pairingLost = !wasPairing && !code.empty();
                 // A stream that never reached a grant may be a PC that went to
                 // sleep while its mDNS record was still cached — the card said
                 // ONLINE, so nothing offered to wake it. Try once, and say so.
-                if (!wasPairing && !everStreamed) WakeAfterFailedConnect();
+                // Not when the host answered: an awake PC refusing us is
+                // the opposite of a sleeping one.
+                if (!wasPairing && !everStreamed && !pairingLost) WakeAfterFailedConnect();
                 PinPanel().Visibility(Visibility::Collapsed);
                 // An error ends this session whether or not it ever streamed,
                 // so the HDR it engaged is owed back even before `granted`.
                 RestoreSdrAfterStream(L"stream failed - back to SDR for the dashboard");
                 LeaveStreamingUi();
+                // After leaving the stream UI, so its own status and the
+                // rebuilt host list are the last word on screen.
+                if (pairingLost) OnPairingLost(m_connectAddress, code);
                 UpdateHostState();
             });
             return;
@@ -3557,6 +3695,12 @@ namespace winrt::EchoXbox::implementation
             // has run for a while, not at the dashboard.
             line += L"\nmemory    " + MemoryReport();
 
+            line += L"\nmouse     " +
+                    std::wstring(m_input && m_input->RelativeMouse()
+                                     ? L"relative (raw counts)" : L"absolute (pointer position)") +
+                    (m_input ? L"   pointer " + std::to_wstring(m_input->PointerEvents()) +
+                                   L"   raw " + std::to_wstring(m_input->RawMouseMoves())
+                             : std::wstring{});
             line += L"\npresented " + std::to_wstring(m_renderer->PresentedFrames()) +
                     L"   sync " + std::to_wstring(m_renderer->SyncInterval()) +
                     (m_renderer->SmoothPacing() ? L" (smooth)" : L" (immediate)");

@@ -12,6 +12,7 @@
 using namespace winrt;
 using namespace Windows::Foundation;
 using namespace Windows::Gaming::Input;
+using namespace Windows::System;
 using namespace Windows::System::Threading;
 using namespace Windows::UI::Core;
 using namespace Windows::UI::Input;
@@ -34,6 +35,32 @@ constexpr int32_t kLeft = 1, kMiddle = 2, kRight = 3, kX1 = 4, kX2 = 5;
 // One wheel detent. GameStream counts clicks, and WinRT reports the same 120
 // units per detent that Win32 does.
 constexpr int32_t kWheelDelta = 120;
+
+// NV_KEYBOARD_PACKET modifier bits (the host's MODIFIER_* in input.rs).
+constexpr int32_t kModShift = 0x01, kModCtrl = 0x02, kModAlt = 0x04, kModMeta = 0x08;
+
+// Ctrl+Alt+Shift + this key: Moonlight's chord vocabulary, so a user who knows
+// one client knows the other. M is Moonlight's own "mouse mode" key. Q is
+// Moonlight's "quit"; here it opens the overlay (which has Disconnect), so a
+// keyboard-and-mouse user with no controller in reach is never stranded.
+constexpr int32_t kChordRelativeMouse = 0x4D;   // 'M'
+constexpr int32_t kChordOverlay       = 0x51;   // 'Q'
+
+// UWP reports the three modifiers by their GENERIC codes (VK_SHIFT, VK_CONTROL,
+// VK_MENU) and keeps the side in the physical status. The host maps a generic
+// code to the LEFT key's scan code, so without this Right Ctrl, Right Shift and
+// Right Alt all arrived as their left twins -- and Right Alt is AltGr, which
+// European layouts need for characters such as @, { and the euro sign.
+// Right Shift is the only one told apart by scan code (0x36); Right Ctrl and
+// Right Alt are the extended (0xE0-prefixed) forms.
+int32_t SidedVirtualKey(VirtualKey key, CorePhysicalKeyStatus const& status) noexcept {
+    switch (static_cast<int32_t>(key)) {
+        case 0x10: return status.ScanCode == 0x36 ? 0xA1 : 0xA0;   // RSHIFT : LSHIFT
+        case 0x11: return status.IsExtendedKey ? 0xA3 : 0xA2;      // RCONTROL : LCONTROL
+        case 0x12: return status.IsExtendedKey ? 0xA5 : 0xA4;      // RMENU : LMENU
+        default:   return static_cast<int32_t>(key);
+    }
+}
 
 // How often the pad is sampled. 250 Hz is XInput's own polling convention: fast
 // enough that no human-speed tap falls between two samples, slow enough that the
@@ -130,6 +157,123 @@ void InputBridge::SetRumbleSource(RumbleSource source) noexcept {
     m_rumble = std::move(source);
 }
 
+void InputBridge::SetRelativeSink(RelativeSink sink) noexcept {
+    std::lock_guard<std::mutex> guard(m_sinkLock);
+    m_relativeSink = std::move(sink);
+}
+
+void InputBridge::SetRelativeMouse(bool on) noexcept {
+    m_relative.store(on, std::memory_order_release);
+    ApplyCursor(on && m_forwarding.load(std::memory_order_acquire));
+}
+
+// ── Keyboard ────────────────────────────────────────────────────────────────
+
+bool InputBridge::ChordModifiersHeld() const noexcept {
+    if (!m_window) return false;
+    try {
+        const auto held = [this](VirtualKey key) {
+            return (m_window.GetKeyState(key) & CoreVirtualKeyStates::Down) ==
+                   CoreVirtualKeyStates::Down;
+        };
+        return held(VirtualKey::Control) && held(VirtualKey::Menu) && held(VirtualKey::Shift);
+    } catch (...) {
+        return false;
+    }
+}
+
+int32_t InputBridge::ModifierMask() const noexcept {
+    if (!m_window) return 0;
+    try {
+        const auto held = [this](VirtualKey key) {
+            return (m_window.GetKeyState(key) & CoreVirtualKeyStates::Down) ==
+                   CoreVirtualKeyStates::Down;
+        };
+        int32_t mask = 0;
+        if (held(VirtualKey::Shift))   mask |= kModShift;
+        if (held(VirtualKey::Control)) mask |= kModCtrl;
+        if (held(VirtualKey::Menu))    mask |= kModAlt;
+        if (held(VirtualKey::LeftWindows) || held(VirtualKey::RightWindows)) mask |= kModMeta;
+        return mask;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// The modifier keys travel as their own down/up packets; the mask beside every
+// key is the host's insurance for a modifier-down that was lost on the
+// unreliable channel -- it brackets the key with a synthetic press only when
+// it is not already holding that modifier (input.rs `inject_keyboard`).
+void InputBridge::OnKey(VirtualKey key, CorePhysicalKeyStatus const& status, bool down) noexcept {
+    const int32_t vk = SidedVirtualKey(key, status);
+
+    // A chord key that was consumed locally: its auto-repeats and its release
+    // stay local too, or the host would see an M-up it never had an M-down for
+    // (harmless) -- or worse, repeats of an M-down it never had (typing).
+    if (m_swallowedKey != 0 && vk == m_swallowedKey) {
+        if (!down) m_swallowedKey = 0;
+        return;
+    }
+
+    if (down && (vk == kChordRelativeMouse || vk == kChordOverlay) && ChordModifiersHeld()) {
+        m_swallowedKey = vk;
+        if (vk == kChordRelativeMouse) {
+            const bool on = !m_relative.load(std::memory_order_acquire);
+            m_relative.store(on, std::memory_order_release);
+            ApplyCursor(on && m_forwarding.load(std::memory_order_acquire));
+            RelativeSink sink;
+            {
+                std::lock_guard<std::mutex> guard(m_sinkLock);
+                sink = m_relativeSink;
+            }
+            if (sink) sink(on);
+        } else {
+            // The overlay parks forwarding, which sends release-all first, so
+            // the Ctrl+Alt+Shift the host is holding is lifted with it.
+            Gesture overlay;
+            {
+                std::lock_guard<std::mutex> guard(m_sinkLock);
+                overlay = m_overlay;
+            }
+            if (overlay) overlay();
+        }
+        return;
+    }
+
+    Emit(InputEvent{ kKey, vk, down ? 1 : 0, ModifierMask(), 0 });
+}
+
+// ── The console's cursor ────────────────────────────────────────────────────
+
+void InputBridge::ApplyCursor(bool hidden) noexcept {
+    const CoreCursor cursor = hidden ? CoreCursor{ nullptr } : m_arrow;
+    try {
+        if (m_window) {
+            auto window = m_window;
+            window.Dispatcher().RunAsync(CoreDispatcherPriority::High, [window, cursor] {
+                try { window.PointerCursor(cursor); } catch (...) {}
+            });
+        }
+    } catch (...) {
+    }
+    // The panel's input source owns the cursor over the video, and it belongs
+    // to the pointer thread. If the source does not exist yet, the pointer
+    // thread applies the current state itself when it creates it.
+    CoreIndependentInputSource source{ nullptr };
+    {
+        std::lock_guard<std::mutex> guard(m_pointerLock);
+        source = m_pointer;
+    }
+    try {
+        if (source) {
+            source.Dispatcher().RunAsync(CoreDispatcherPriority::High, [source, cursor] {
+                try { source.PointerCursor(cursor); } catch (...) {}
+            });
+        }
+    } catch (...) {
+    }
+}
+
 void InputBridge::RequestMouseMode(bool on) noexcept {
     // Just post it. The pad loop performs the transition — see the header, and
     // the mouse-mode section below for what that transition actually involves.
@@ -159,7 +303,13 @@ void InputBridge::Emit(InputEvent const& event) noexcept {
 
 void InputBridge::SetForwarding(bool on) noexcept {
     const bool was = m_forwarding.exchange(on, std::memory_order_acq_rel);
-    if (was == on || on) return;
+    if (was == on) return;
+
+    // The PC's cursor is in the video; a second one drawn by the console on
+    // top of it, a stream-latency ahead, is noise. Parked (overlay, dashboard)
+    // the console cursor comes back so the mouse can work the menus.
+    ApplyCursor(on && m_relative.load(std::memory_order_acquire));
+    if (on) return;
 
     // Turning forwarding OFF: whatever the host believes is held, it is not any
     // more. `release-all` is one packet that lifts every key and button. This is
@@ -213,8 +363,17 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
                         std::lock_guard<std::mutex> guard(m_pointerLock);
                         m_pointer = source;
                     }
+                    // Forwarding may have started before this source existed;
+                    // ApplyCursor could not reach it then.
+                    if (m_forwarding.load(std::memory_order_acquire) &&
+                        m_relative.load(std::memory_order_acquire)) {
+                        try { source.PointerCursor(nullptr); } catch (...) {}
+                    }
 
                     source.PointerMoved([this](auto&&, PointerEventArgs const& args) {
+                        m_pointerEvents.fetch_add(1, std::memory_order_relaxed);
+                        // Relative mode takes motion from MouseMoved instead.
+                        if (m_relative.load(std::memory_order_relaxed)) return;
                         const auto pos = args.CurrentPoint().Position();
                         // Absolute, not relative, and deliberately: this is a
                         // desktop on a television, so where the pointer sits on
@@ -231,6 +390,7 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
                     });
 
                     source.PointerPressed([this](auto&&, PointerEventArgs const& args) {
+                        m_pointerEvents.fetch_add(1, std::memory_order_relaxed);
                         const auto props = args.CurrentPoint().Properties();
                         int32_t button = 0;
                         if (props.IsLeftButtonPressed())        button = kLeft;
@@ -288,28 +448,75 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
 
         // The keyboard stays on the UI thread on purpose. It is the one input
         // whose latency nobody can feel — a keystroke is a discrete event that
-        // has already waited on a human — and `CoreWindow` is the only place
-        // UWP reports key state at all.
+        // has already waited on a human — and the CoreWindow's dispatcher is the
+        // only place UWP reports key state at all.
+        //
+        // ── AcceleratorKeyActivated, not CoreWindow::KeyDown ────────────────
+        //
+        // KeyDown/KeyUp never see the "system keys": Alt on its own, F10, and
+        // every Alt+key combination arrive only as SystemKeyDown/SystemKeyUp,
+        // which only this event reports. With KeyDown, Alt+Tab, Alt+F4 and
+        // every Alt shortcut silently never reached the PC. While forwarding,
+        // the event is marked Handled so XAML does not ALSO act on the key
+        // (Tab moving focus, Space pressing a hidden button); parked, it is
+        // left alone and the keyboard drives the menus as before.
         //
         // ── The controller is NOT a keyboard ────────────────────────────────
         //
-        // On Xbox the pad also raises CoreWindow key events — GamepadA,
-        // GamepadDPadUp, the thumbstick directions, and the Navigation* keys —
-        // auto-repeat included. Forwarding them sent every button press TWICE:
-        // once as the pad frame (PadLoop) and once as a key packet, which the
-        // host injects with SendInput because those VKs have no scan code. A
-        // game then saw a keyboard event beside every XInput press and flipped
-        // its prompts to keyboard/mouse (Crimson Desert). The pad's only route
-        // to the host is PadLoop; these are dropped here.
+        // On Xbox the pad also raises key events — GamepadA, GamepadDPadUp,
+        // the thumbstick directions, and the Navigation* keys — auto-repeat
+        // included. Forwarding them sent every button press TWICE: once as the
+        // pad frame (PadLoop) and once as a key packet, which the host injects
+        // with SendInput because those VKs have no scan code. A game then saw a
+        // keyboard event beside every XInput press and flipped its prompts to
+        // keyboard/mouse (Crimson Desert). The pad's only route to the host is
+        // PadLoop; these are not forwarded and not marked Handled, so XAML
+        // still gets them for its own focus and Accept handling.
         if (window) {
-            window.KeyDown([this](auto&&, KeyEventArgs const& args) {
-                if (IsControllerKey(args.VirtualKey())) return;
-                Emit(InputEvent{ kKey, static_cast<int32_t>(args.VirtualKey()), 1, 0, 0 });
-            });
-            window.KeyUp([this](auto&&, KeyEventArgs const& args) {
-                if (IsControllerKey(args.VirtualKey())) return;
-                Emit(InputEvent{ kKey, static_cast<int32_t>(args.VirtualKey()), 0, 0, 0 });
-            });
+            m_window = window;
+            try { m_arrow = window.PointerCursor(); } catch (...) {}
+            if (!m_arrow) m_arrow = CoreCursor(CoreCursorType::Arrow, 0);
+
+            m_keyToken = window.Dispatcher().AcceleratorKeyActivated(
+                [this](CoreDispatcher const&, AcceleratorKeyEventArgs const& args) {
+                    bool down = false;
+                    switch (args.EventType()) {
+                        case CoreAcceleratorKeyEventType::KeyDown:
+                        case CoreAcceleratorKeyEventType::SystemKeyDown: down = true; break;
+                        case CoreAcceleratorKeyEventType::KeyUp:
+                        case CoreAcceleratorKeyEventType::SystemKeyUp:   down = false; break;
+                        default: return;   // Character / DeadCharacter: not keys
+                    }
+                    const auto key = args.VirtualKey();
+                    if (IsControllerKey(key)) return;
+                    if (!m_forwarding.load(std::memory_order_acquire)) return;
+                    args.Handled(true);
+                    OnKey(key, args.KeyStatus(), down);
+                });
+
+            // ── Relative mouse: MouseDevice::MouseMoved ─────────────────────
+            //
+            // The only UWP source of raw, unaccelerated counts, and the only
+            // one that keeps reporting when the (hidden) pointer is pinned at
+            // the panel edge — pointer positions stop changing there, so deltas
+            // derived from them would stop the camera dead. It is a CoreWindow
+            // (view) event, so it fires on the UI thread rather than the
+            // pointer thread; that is the price of raw input here.
+            try {
+                m_mouse = Windows::Devices::Input::MouseDevice::GetForCurrentView();
+                m_mouseToken = m_mouse.MouseMoved(
+                    [this](Windows::Devices::Input::MouseDevice const&,
+                           Windows::Devices::Input::MouseEventArgs const& args) {
+                        m_rawMoves.fetch_add(1, std::memory_order_relaxed);
+                        if (!m_relative.load(std::memory_order_relaxed)) return;
+                        const auto delta = args.MouseDelta();
+                        if (delta.X == 0 && delta.Y == 0) return;
+                        Emit(InputEvent{ kMouseRelative, delta.X, delta.Y, 0, 0 });
+                    });
+            } catch (...) {
+                // Absolute still works; relative mode just has nothing to send.
+                m_mouse = nullptr;
+            }
         }
         return true;
     } catch (hresult_error const& e) {
@@ -324,6 +531,18 @@ bool InputBridge::Start(SwapChainPanel const& panel, CoreWindow const& window,
 void InputBridge::Stop() noexcept {
     m_running.store(false, std::memory_order_release);
     m_forwarding.store(false, std::memory_order_release);
+
+    // Both handlers capture `this`.
+    try {
+        if (m_window && m_keyToken) m_window.Dispatcher().AcceleratorKeyActivated(m_keyToken);
+    } catch (...) {
+    }
+    try {
+        if (m_mouse && m_mouseToken) m_mouse.MouseMoved(m_mouseToken);
+    } catch (...) {
+    }
+    m_keyToken = {};
+    m_mouseToken = {};
     if (m_padThread.joinable()) m_padThread.join();
 
     CoreIndependentInputSource source{ nullptr };

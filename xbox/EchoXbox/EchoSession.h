@@ -47,6 +47,16 @@ std::vector<SavedHost> LoadSavedHosts(std::string const& stateDir) noexcept;
 void SaveHostMac(std::string const& stateDir, std::wstring const& address,
                  std::wstring const& mac) noexcept;
 
+// Forget / Remove Server: delete everything this console knows about the
+// host at `address` (fingerprint, name, wake MAC). The card disappears, or
+// comes back as NOT PAIRED while mDNS can still see the PC.
+void ForgetHost(std::string const& stateDir, std::wstring const& address) noexcept;
+// The host proved the pairing is dead (a new certificate, or it no longer
+// trusts ours): drop the fingerprint so the card reads NOT PAIRED, keeping the
+// name and wake MAC for the re-pair. Only on an authenticated answer, never on
+// an mDNS record, which anyone on the LAN can forge.
+void ClearHostFingerprint(std::string const& stateDir, std::wstring const& address) noexcept;
+
 // Build the JSON `echo_pair` / `echo_connect` take. `identityDir` is
 // LocalState — it holds this console's private key.
 std::string BuildPairConfig(std::string const& identityDir,

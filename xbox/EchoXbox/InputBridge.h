@@ -38,6 +38,7 @@
 #include <string>
 #include <thread>
 
+#include <winrt/Windows.Devices.Input.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.System.Threading.h>
@@ -82,6 +83,11 @@ public:
     // (full-range u16, low = left/large, high = right/small). Answering 0/0 is
     // how a source says "stopped" -- including when there is no session.
     using RumbleSource = std::function<void(int32_t slot, uint16_t& low, uint16_t& high)>;
+    // Called on the UI thread when the KEYBOARD chord (Ctrl+Alt+Shift+M)
+    // switched the physical mouse between absolute and relative, so the page
+    // can persist it, move its toggle and say so. Not called for
+    // `SetRelativeMouse`, whose caller already knows.
+    using RelativeSink = std::function<void(bool relative)>;
 
     ~InputBridge();
 
@@ -125,6 +131,31 @@ public:
     // Only while forwarding and not in mouse mode: a parked dashboard or a pad
     // driving a cursor is not playing the game, so it should not feel it.
     void SetRumbleSource(RumbleSource source) noexcept;
+    void SetRelativeSink(RelativeSink sink) noexcept;
+
+    // ── A physical USB mouse: absolute (default) or relative ───────────────
+    //
+    // Absolute sends where the pointer is on the panel (kind 2), which is
+    // right for a desktop: the PC cursor lands where the hand put it. It is
+    // wrong for a game that captures the mouse (mouse-look): the host injects
+    // positions, a pinned cursor has no "further left", and the camera stops at
+    // the panel edge. Relative sends raw counts from `MouseDevice::MouseMoved`
+    // (kind 1), which is what the game's raw-input reader wants.
+    //
+    // The console's own cursor is hidden only in RELATIVE mode while forwarding.
+    // A null CoreWindow cursor is how UWP enters its pinned, relative-input
+    // state, so hiding it in absolute mode would risk freezing the very pointer
+    // positions absolute mode sends. Absolute keeps the console arrow visible
+    // over the PC's (cosmetic). Parked, the arrow always returns. Thread-safe.
+    void SetRelativeMouse(bool on) noexcept;
+    bool RelativeMouse() const noexcept { return m_relative.load(std::memory_order_acquire); }
+
+    // Raw arrival counts, taken before any mode or forwarding check, for the
+    // diagnostics line: pointer events (moves + presses) from the panel's
+    // independent input source, and MouseDevice::MouseMoved deltas. A USB
+    // mouse that does nothing shows WHICH layer is dead.
+    uint64_t PointerEvents() const noexcept { return m_pointerEvents.load(std::memory_order_relaxed); }
+    uint64_t RawMouseMoves() const noexcept { return m_rawMoves.load(std::memory_order_relaxed); }
 
     // How many times the pad loop changed the physical motors, for the
     // diagnostics line. Climbing with the host's rumble counters = working.
@@ -157,6 +188,18 @@ public:
 private:
     void PadLoop() noexcept;
     void Emit(InputEvent const& event) noexcept;
+    // UI thread: one physical key edge, already filtered of controller keys.
+    void OnKey(winrt::Windows::System::VirtualKey key,
+               winrt::Windows::UI::Core::CorePhysicalKeyStatus const& status,
+               bool down) noexcept;
+    // UI thread: Ctrl+Alt+Shift all held, on either side.
+    bool ChordModifiersHeld() const noexcept;
+    // UI thread: the GameStream modifier mask for the keys held right now.
+    int32_t ModifierMask() const noexcept;
+    // Any thread: hide or restore the console's cursor on both the CoreWindow
+    // and the independent input source (each must be touched on its own
+    // thread, so this posts to both).
+    void ApplyCursor(bool hidden) noexcept;
 
     InputSink m_input;
     PadSink   m_pad;
@@ -164,8 +207,11 @@ private:
     Gesture   m_accept;
     ModeSink  m_mouseModeSink;
     RumbleSource m_rumble;
+    RelativeSink m_relativeSink;
     std::mutex m_sinkLock;
     std::atomic<uint64_t> m_rumbleApplied{ 0 };
+    std::atomic<uint64_t> m_pointerEvents{ 0 };
+    std::atomic<uint64_t> m_rawMoves{ 0 };
 
     // Written by the pool thread, read by whoever calls Stop, so it is guarded.
     // `m_pointerDone` is how Stop knows the pool thread has actually left
@@ -189,6 +235,18 @@ private:
     // 0/1 = the state somebody wants. Consumed by the loop, which is what
     // makes an overlay press take the identical path the chord does.
     std::atomic<int32_t> m_mouseModeRequest{ -1 };
+
+    // Keyboard and physical mouse. All UI-thread objects; the tokens are
+    // removed in Stop.
+    winrt::Windows::UI::Core::CoreWindow m_window{ nullptr };
+    winrt::Windows::UI::Core::CoreCursor m_arrow{ nullptr };
+    winrt::Windows::Devices::Input::MouseDevice m_mouse{ nullptr };
+    winrt::event_token m_keyToken{};
+    winrt::event_token m_mouseToken{};
+    std::atomic<bool> m_relative{ false };
+    // The Ctrl+Alt+Shift chord key whose down was consumed locally, so its
+    // auto-repeats and its up are not sent either. UI thread only.
+    int32_t m_swallowedKey = 0;
 };
 
 }  // namespace echo
