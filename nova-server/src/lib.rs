@@ -731,7 +731,8 @@ pub async fn start_master_network() -> MasterHandles {
     echo::discovery::spawn(&mdns, &cfg.echo);
 
     let rtp_sender = Arc::new(Mutex::new(
-        rtp::RtpSender::new(ECHO_MEDIA_PORT)
+        rtp::RtpSender::bind_retrying(ECHO_MEDIA_PORT)
+            .await
             .expect("Failed to bind RTP socket on 47998"),
     ));
 
@@ -4999,7 +5000,8 @@ pub async fn run() -> Result<()> {
 
     // Bind to the GameStream video port (47998) so RTP packets arrive from the
     // port advertised in the RTSP SETUP response — Moonlight validates the source port.
-    let mut rtp_sender = crate::rtp::RtpSender::new(ECHO_MEDIA_PORT)
+    let mut rtp_sender = crate::rtp::RtpSender::bind_retrying(ECHO_MEDIA_PORT)
+        .await
         .expect("Failed to bind RTP socket on 47998");
 
     // Audio port (48000) — the audio session's send thread learns the client's
