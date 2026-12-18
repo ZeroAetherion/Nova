@@ -109,21 +109,69 @@ jobs:
           }
           if ($bad) { throw "$bad file(s) carry the wrong product name or version" }
 
-      # nvEncodeAPI64.dll must stay a DELAY import: a static one stops Nova
-      # from starting at all on an AMD- or Intel-only PC.
-      - name: Check nova_shim.dll does not import NVENC at load time
+      # Every load-time import of the three shipped binaries must be a DLL that
+      # a fresh Windows 10/11 install already has, or nova_shim.dll itself.
+      # This is what keeps Nova starting on a bare-metal PC:
+      #   - no VCRUNTIME140 / MSVCP140 / api-ms-win-crt-*: the C runtime is
+      #     linked statically (.cargo/config.toml +crt-static, the shim /MT),
+      #     so no Visual C++ Redistributable is needed. A C dependency that
+      #     ignores crt-static shows up here.
+      #   - GPU vendor runtimes are never load-time imports: nvEncodeAPI64.dll
+      #     is the one allowed DELAY import (a static one stops Nova starting
+      #     on an AMD- or Intel-only PC), nvcuda.dll / amfrt64.dll / the VPL
+      #     runtime are LoadLibrary'd and must not appear at all.
+      # A new import is fine if Windows ships it: add it to $inbox, with care.
+      - name: Check every import is part of Windows
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $imports = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /imports target\release\nova_shim.dll"
-          $delay = ($imports | Select-String -Pattern 'Section contains the following delay load imports' -SimpleMatch).LineNumber
-          if (-not $delay) { throw "nova_shim.dll has no delay-load imports: nvEncodeAPI64.dll is linked statically" }
-          $static = $imports[0..($delay - 2)] | Select-String -Pattern 'nvEncodeAPI64.dll' -SimpleMatch
-          if ($static) { throw "nova_shim.dll imports nvEncodeAPI64.dll at load time" }
-          "nvEncodeAPI64.dll is delay-loaded"
-          # NVENC-on-CUDA loads nvcuda.dll at run time (shim/cuda_driver.cpp).
-          if ($imports | Select-String -Pattern 'nvcuda.dll' -SimpleMatch) { throw "nova_shim.dll imports nvcuda.dll" }
-          "nvcuda.dll is not imported"
+          $inbox = @(
+            'kernel32.dll', 'ntdll.dll', 'advapi32.dll', 'user32.dll', 'gdi32.dll',
+            'ole32.dll', 'oleaut32.dll', 'shell32.dll', 'comctl32.dll', 'shlwapi.dll',
+            'ws2_32.dll', 'iphlpapi.dll', 'bcrypt.dll', 'bcryptprimitives.dll', 'crypt32.dll', 'secur32.dll', 'ncrypt.dll',
+            'avrt.dll', 'winmm.dll', 'cfgmgr32.dll', 'setupapi.dll', 'newdev.dll',
+            'wtsapi32.dll', 'userenv.dll', 'powrprof.dll', 'version.dll', 'dwmapi.dll', 'uxtheme.dll',
+            'd3d11.dll', 'dxgi.dll', 'd3dcompiler_47.dll', 'windowscodecs.dll'
+          )
+          $own = @('nova_shim.dll')
+          $delayAllowed = @('nvencodeapi64.dll')
+          $bad = 0
+          foreach ($f in 'nova-server.exe', 'nova_shim.dll', 'nova-relay.exe') {
+            $out = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /dependents target\release\$f"
+            if ($LASTEXITCODE) { throw "dumpbin failed on $f" }
+            $section = ''
+            $static = @(); $delay = @()
+            foreach ($line in $out) {
+              if ($line -match 'Image has the following dependencies') { $section = 'static'; continue }
+              if ($line -match 'Image has the following delay load dependencies') { $section = 'delay'; continue }
+              if ($line -match '^\s*Summary') { $section = ''; continue }
+              if ($section -and $line -match '^\s+(\S+\.dll)\s*$') {
+                if ($section -eq 'static') { $static += $Matches[1].ToLower() } else { $delay += $Matches[1].ToLower() }
+              }
+            }
+            "{0}`n  load time: {1}`n  delayed:   {2}" -f $f, ($static -join ', '), ($delay -join ', ')
+            foreach ($d in $static) {
+              if ($inbox -contains $d -or $own -contains $d -or $d -like 'api-ms-win-core-*') { continue }
+              "::error::$f imports $d at load time, which a fresh Windows install does not have"
+              $bad++
+            }
+            foreach ($d in $delay) {
+              if ($delayAllowed -contains $d) { continue }
+              "::error::$f delay-loads $d, which is not on the allowed list"
+              $bad++
+            }
+            if ($f -eq 'nova_shim.dll' -and -not ($delay -contains 'nvencodeapi64.dll')) {
+              "::error::nova_shim.dll does not delay-load nvEncodeAPI64.dll (is NVENC linked at all?)"
+              $bad++
+            }
+          }
+          if ($bad) { throw "$bad import(s) a bare-metal Windows PC cannot satisfy" }
+          "Every load-time import is part of Windows; the C runtime is static; NVENC is delay-loaded"
+
+      # The third-party installers nova.iss bundles (ViGEmBus), fetched from
+      # upstream and checked against a pinned SHA-256 and signer.
+      - name: Fetch the bundled third-party installers
+        run: ./build-support/fetch-redist.ps1
 
       # The installer ships upstream's signed driver files unmodified; a
       # checkout that altered them would produce a driver Windows refuses.

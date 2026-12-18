@@ -228,6 +228,16 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
     ];
 
     // ── Step 1: compile each .cpp → .obj ─────────────────────────────────────
+    //
+    // /MT, the static CRT, on every object (the libvpl ones below too): a
+    // fresh Windows install has no Visual C++ Redistributable, and a /MD shim
+    // imported MSVCP140/VCRUNTIME140(_1).dll, so Nova could not load at all
+    // there. The Rust binaries match it with `+crt-static`
+    // (.cargo/config.toml). The shim and the exe then each carry their own
+    // CRT and heap, which is safe because nothing allocated on one side of the
+    // FFI is ever freed on the other: every export fills caller-owned buffers
+    // or hands out Win32/COM handles. Keep it that way. CI fails if any
+    // vcruntime/msvcp import comes back.
     let mut objs: Vec<PathBuf> = Vec::new();
     for src in &srcs {
         let stem = Path::new(src)
@@ -241,7 +251,7 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
            .arg("/std:c++17")
            .arg("/EHsc")       // C++ exception handling
            .arg("/O2")         // optimise
-           .arg("/MD")         // link DLL-CRT (compatible with Rust's MSVCRT)
+           .arg("/MT")         // STATIC CRT: no vcruntime140/msvcp140 dependency (see below)
            .arg("/DWIN32")
            .arg("/D_WIN32")
            .arg("/DWIN32_LEAN_AND_MEAN");
@@ -290,7 +300,7 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         let stem = Path::new(src).file_stem().unwrap().to_str().unwrap();
         let obj = out_dir.join(format!("libvpl_{stem}.obj"));
         let mut cmd = cl.to_command();
-        cmd.arg("/nologo").arg("/c").arg("/std:c++17").arg("/EHsc").arg("/O2").arg("/MD")
+        cmd.arg("/nologo").arg("/c").arg("/std:c++17").arg("/EHsc").arg("/O2").arg("/MT")
            .arg("/W0")                       // third-party code: its warnings are upstream's
            .arg("/DWIN32").arg("/D_WINDOWS")
            .arg("/DMFX_DEPRECATED_OFF")

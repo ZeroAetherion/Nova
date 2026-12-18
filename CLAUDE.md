@@ -104,7 +104,64 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-17 (latest): **Linux port, Phase 6 — gamepads over uinput + the first Linux Preview release** (branch `feat/linux-phase6`)
+## 2026-12-18 (latest): **A bare-metal Windows PC: static CRT, firewall rules, bundled ViGEmBus** (branch `fix/windows-bare-metal-installer`)
+
+A fresh Windows 11 install could not run the installer's result at all.
+Measured from the Beta-3 binaries' import tables: **nova-server.exe,
+nova-relay.exe and nova_shim.dll all needed the Visual C++ Redistributable**
+(VCRUNTIME140; the shim also MSVCP140 + VCRUNTIME140_1), which a clean PC
+does not have. Everything else they import ships with Windows.
+
+- **The C runtime is linked statically.** `.cargo/config.toml` sets
+  `+crt-static` for `x86_64`/`aarch64-pc-windows-msvc`; `build.rs` compiles
+  the shim and libvpl `/MT`. Each module carries its own CRT and heap, which
+  is safe only because **nothing allocated on one side of the shim FFI is
+  freed on the other** (exports fill caller-owned buffers or hand out
+  Win32/COM handles) — keep it that way. A `RUSTFLAGS` env var replaces the
+  config's flags (`xbox/build-bridge.ps1` sets crt-static itself).
+- **CI: "Check every import is part of Windows"** replaces the shim-only NVENC
+  check. `dumpbin /dependents` on all three binaries; every load-time import
+  must be on an inbox allowlist (or `api-ms-win-core-*`, or `nova_shim.dll`).
+  `vcruntime*`, `msvcp*` and `api-ms-win-crt-*` fail it, so a C dependency
+  that ignores crt-static (the cmake-built `aws-lc-sys`, `audiopus_sys`) is
+  caught there. `nvEncodeAPI64.dll` is the only allowed delay import and must
+  be present; nvcuda/amfrt64/VPL must not appear at all.
+- **Firewall (`nova.iss` `ConfigureFirewall`).** NovaService runs as
+  LocalSystem, so Windows never shows its "allow this app" prompt and every
+  inbound packet was dropped silently. Four program-based inbound rules,
+  `profile=any`: `Nova Server (TCP)`, `Nova Server (UDP)`, `Nova Echo Relay
+  (TCP)`, `Nova Echo Relay (UDP)` (the relay is TCP-only today). Each is
+  deleted by name before it is added (no duplicates on upgrade) and
+  `[UninstallRun]` deletes all four. **The router rule is unchanged: never
+  forward 48011** — these open only the PC's own firewall.
+- **ViGEmBus 1.22.0 is bundled** (`build-support/fetch-redist.ps1` downloads
+  it into the gitignored `build-support/redist/`, checking SHA-256
+  `89220a78…014c6a` and the Nefarius signature; CI runs it before ISCC; **run
+  it before a local ISCC too**). Setup runs it `/exenoui /qn /norestart` only
+  when `HKLM\SYSTEM\CurrentControlSet\Services\ViGEmBus` is absent; 3010/1641
+  ⇒ `NeedRestart`. Uninstall leaves it (other software uses it). Notice:
+  `licenses/ViGEmBus-BSD-3-Clause.txt`. **The Worker's old MSI auto-installer
+  is gone** — its URL (`v1.22.0.0/ViGEmBusSetup_x64.msi`) was a 404, so it had
+  never worked; the startup prompt-and-download remains as the fallback.
+- **Setup no longer finishes silently on a dead service.**
+  `VerifyServiceStarted` (AfterInstall of `sc start`) waits ≤20 s for
+  NovaService to run, then ≤30 s for a `nova-server.exe` in the installer's
+  own session (the Worker: tray + PIN dialog), and shows which failed.
+- **UAC:** `PrivilegesRequired=admin` was already there, with no
+  `PrivilegesRequiredOverridesAllowed`; now documented as deliberate.
+- **CI-verified (run 50331006029):** static CRT works with every C dependency
+  (aws-lc-sys and audiopus_sys included), so **no vc_redist fallback was
+  needed**. Imports now — nova-server.exe: system DLLs + nova_shim.dll only;
+  nova_shim.dll: advapi32, dxgi, d3dcompiler_47, ole32, kernel32 (delay:
+  nvEncodeAPI64); nova-relay.exe: kernel32, ntdll, ws2_32, advapi32, bcrypt,
+  bcryptprimitives, one api-ms-win-core. Workspace tests pass crt-static.
+  **Not yet run on hardware:** the installer on a fresh PC (ViGEmBus's silent
+  switches, the firewall rules, the start check).
+- **Not bundled, by licence or nature:** VB-CABLE (Echo mic; not
+  redistributable) and Steam Streaming Speakers (the ghost sink; comes with
+  Steam). Without the latter the host's speakers keep playing during a stream.
+
+## 2026-12-17: **Linux port, Phase 6 — gamepads over uinput + the first Linux Preview release** (branch `feat/linux-phase6`)
 
 Phase 5 merged as PR #15 (`a6747b8`). Its CI first failed on a real bug the
 new `nova.log` check caught: the global `NvencCudaPipeline g_pipe`'s
