@@ -10,7 +10,7 @@ public issue.
 
 Use GitHub's private vulnerability reporting:
 
-**<https://github.com/Zero19-85/Nova/security/advisories/new>**
+**<https://github.com/ZeroAetherion/Nova/security/advisories/new>**
 
 (or the repository's **Security** tab → **Report a vulnerability**). Only you
 and the maintainer can see the report.

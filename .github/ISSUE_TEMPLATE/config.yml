@@ -1,0 +1,10 @@
+# Blank issues stay enabled: the tray's "Report an Issue…" opens a blank issue
+# already filled in (issues/new?title=…&body=…), and that flow must keep working.
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/ZeroAetherion/Nova/security/advisories/new
+    about: Nova's service runs as SYSTEM. Please report security problems privately.
+  - name: Questions and ideas
+    url: https://github.com/ZeroAetherion/Nova/discussions
+    about: Ask a question or talk an idea through with others.

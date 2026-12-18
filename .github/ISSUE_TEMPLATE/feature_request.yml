@@ -1,0 +1,34 @@
+name: Feature request
+description: An idea that would make Nova or Echo better.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! For an open-ended question or a rough idea you'd like to talk through first, [Discussions](https://github.com/ZeroAetherion/Nova/discussions) may be a better place.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: The situation you're in and what gets in your way. A story helps more than a solution.
+      placeholder: "I stream to the living-room TV while someone else uses the PC, and..."
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: Optional. Any shape of solution you have in mind.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part?
+      multiple: true
+      options:
+        - Nova host (Windows)
+        - Nova host (Linux)
+        - Echo for Xbox
+        - Echo for Android
+        - Moonlight compatibility
+        - Installer and setup
+        - Something else

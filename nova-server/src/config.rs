@@ -380,7 +380,12 @@ impl Default for NovaConfig {
 /// `[bugreport]` — or one where the field was blanked — still files against
 /// somewhere real instead of building a URL with an empty owner. (Moved here
 /// from `bugreport.rs`, which re-exports it as `DEFAULT_REPOSITORY`.)
-pub const DEFAULT_BUG_REPOSITORY: &str = "Zero19-85/Nova";
+pub const DEFAULT_BUG_REPOSITORY: &str = "ZeroAetherion/Nova";
+
+/// The project's tracker before the GitHub account was renamed. `nova.toml`s
+/// written by earlier versions still carry it; GitHub redirects it today, but
+/// only until somebody registers the old name, so it is read as the default.
+pub const FORMER_BUG_REPOSITORY: &str = "Zero19-85/Nova";
 
 impl Default for BugReportConfig {
     fn default() -> Self {
@@ -589,7 +594,7 @@ sdr_white_nits     = 280
 # encoded frame, then opens GitHub's issue form already filled in. You attach
 # the zip and press submit — nothing is uploaded by Nova, and there is no token
 # anywhere in this program.
-repository = "Zero19-85/Nova"  # owner/repo the issue is filed against
+repository = "ZeroAetherion/Nova"  # owner/repo the issue is filed against
 output_dir = ""                # where the .zip goes; empty = your Desktop
 "#;
 

@@ -82,5 +82,5 @@ children.
 If this policy changes, the new version will be published at this address and
 in the project repository, with a new effective date.
 
-Questions: open an issue at <https://github.com/Zero19-85/Nova/issues> or use
+Questions: open an issue at <https://github.com/ZeroAetherion/Nova/issues> or use
 the contact details at <https://origin1985.com>.
