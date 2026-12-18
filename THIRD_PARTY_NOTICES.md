@@ -26,6 +26,16 @@ directory.
 Thank you to MikeTheTech and the Virtual Display Driver contributors. Nova's
 headless streaming would not exist without their driver.
 
+### ViGEmBus
+- **What it does:** the virtual Xbox 360 controller bus that gamepad input is
+  injected through.
+- **Author:** Nefarius Software Solutions e.U., <https://github.com/nefarius/ViGEmBus>
+- **Version:** the official signed installer `ViGEmBus_1.22.0_x64_x86_arm64.exe`
+  (v1.22.0, SHA-256 `89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a`),
+  redistributed unmodified. The Nova installer runs it silently only when the
+  driver is not already installed, and does not keep a copy afterwards.
+- **Licence:** BSD 3-Clause, Copyright (c) 2016-2020 Nefarius Software Solutions e.U., [`licenses/ViGEmBus-BSD-3-Clause.txt`](licenses/ViGEmBus-BSD-3-Clause.txt)
+
 ### NVIDIA Video Codec SDK (headers and `NvEncoder` sample classes)
 - **Author:** NVIDIA Corporation
 - Compiled into `nova_shim.dll`. The `NvEncoder` classes are modified (for
@@ -119,7 +129,6 @@ these publishers.
 | Software | Publisher | What Nova uses it for |
 |---|---|---|
 | [VirtualHere](https://www.virtualhere.com/) USB Server and USB Client | VirtualHere | USB devices over the network, alongside a stream. Nova 2.0 plans per-session integration; VirtualHere will still have to be obtained and licensed from VirtualHere. |
-| [ViGEmBus](https://github.com/ViGEm/ViGEmBus) | Nefarius Software Solutions e.U. (BSD 3-Clause) | Virtual Xbox controllers for gamepad input. If it is missing, Nova offers to download the official installer from the ViGEmBus GitHub releases. It installs only if you agree. |
 | [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) | VB-Audio Software (donationware) | The PC-side endpoint for Echo's microphone passthrough |
 | Steam Streaming Speakers | Valve Corporation (installed with Steam) | Silent "ghost" audio output so game audio plays on the client only |
 | NVIDIA Virtual Audio | NVIDIA Corporation (installed with the NVIDIA driver) | Alternative ghost audio output |

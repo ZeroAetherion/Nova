@@ -535,11 +535,13 @@ output_dir = ""                # zip destination; empty = Desktop
 
 ## Installer
 
-`nova.iss` at the project root is the production Inno Setup script. It bundles the VDD package and installs the driver using the installer's own admin token — no UAC child-process suppression, no internet download required at runtime.
+`nova.iss` at the project root is the production Inno Setup script. It bundles everything a fresh Windows 10/11 PC needs (no Visual C++ Redistributable: the C runtime is linked statically, which CI enforces on every import) and installs the drivers using the installer's own admin token — no UAC child-process suppression, no internet download required at runtime.
 
 **Build steps:**
 ```powershell
-cargo build --release
+cargo build --release   # static CRT: .cargo/config.toml + the shim's /MT
+# The bundled ViGEmBus installer (downloaded, SHA-256 + signature checked):
+.\build-support\fetch-redist.ps1
 # Copy pre-extracted VDD package to project root:
 Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 # Open nova.iss in Inno Setup Compiler and press Compile
@@ -550,7 +552,7 @@ Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 1. Copies `nova-server.exe`, `nova_shim.dll`, `nova-relay.exe` + `install-relay.ps1`, `VirtualDisplayDriver\`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md`, `licenses\`) to `{app}`
 2. Runs `nova-server.exe --install-vdd` — Nova creates the `Root\MttVDD` device and installs `MttVDD.inf` itself through SetupAPI, under the installer's elevated token (no `devcon.exe`; an upgrade updates the existing device instead of adding a second). The uninstaller runs `--uninstall-vdd`.
 3. Runs `nova-server.exe --install-service` — registers **NovaService** (LocalSystem, auto-start) and removes any legacy scheduled task
-4. Starts the service, which spawns the Worker into the current session
+4. Installs **ViGEmBus 1.22.0** (virtual Xbox controllers) silently when it is missing, adds four inbound **Windows Defender Firewall** rules (`Nova Server (TCP/UDP)`, `Nova Echo Relay (TCP/UDP)`, program-based, every profile; deleted by name first so upgrades never duplicate them, removed on uninstall), then starts the service, which spawns the Worker (tray icon + PIN dialog) into the current session. Setup waits for both and reports either failure instead of finishing silently.
 5. Registers the Echo signalling relay (`NovaEchoRelay`) and fills `[echo.signaling]` in `nova.toml` only where it is blank
 
 **Network changes are disclosed and optional.** The installer's Tasks page lists the two system changes Nova makes on its own, both ticked by default: UPnP port forwarding on the router, and Wake-on-LAN on the PC's network adapter. Unticking either writes `upnp = false` or `wake_on_lan = false` to `nova.toml` (via `nova-server.exe --configure-network`) before the service first starts, so Nova never makes that change.
