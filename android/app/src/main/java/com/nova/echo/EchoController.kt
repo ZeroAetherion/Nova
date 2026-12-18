@@ -62,6 +62,13 @@ data class UiState(
      */
     val reconnecting: Boolean = false,
     val error: String? = null,
+    /**
+     * Set when the host proved the stored pairing is dead
+     * (`host_identity_changed` or `not_paired` on an error event). The
+     * dashboard consumes it by marking the active host unpaired, then calls
+     * [EchoController.pairingLostHandled].
+     */
+    val pairingLost: String? = null,
     val log: List<String> = emptyList(),
     /** The user's intent for the microphone; persists across sessions. */
     val micEnabled: Boolean = false,
@@ -123,6 +130,12 @@ class EchoController private constructor(private val context: android.content.Co
 
     private val lock = Any()
     private var handle: Long = 0
+    /**
+     * Whether [handle] is a PAIRING run rather than a stream. A pairing run
+     * ends on its own (`closed` after `verified`), and unlike a stream nobody
+     * calls [stop] for it — so the poller has to retire the handle itself.
+     */
+    private var handleIsPairing = false
     private var poller: Thread? = null
     private var player: VideoPlayer? = null
     private var mic: MicCapture? = null
@@ -413,7 +426,7 @@ class EchoController private constructor(private val context: android.content.Co
             return
         }
 
-        synchronized(lock) { handle = h }
+        synchronized(lock) { handle = h; handleIsPairing = pairing }
         // A streaming handle carries rumble; a pairing one never will.
         if (!pairing) gamepads.startRumble()
         post { it.copy(connected = true) }
@@ -424,10 +437,53 @@ class EchoController private constructor(private val context: android.content.Co
         poller = thread(name = "echo-events") { pollLoop(h) }
     }
 
+    /** The dashboard has marked the host unpaired; stop asking it to. */
+    fun pairingLostHandled() = post { it.copy(pairingLost = null) }
+
     /** Whether [handle] is still the session this thread is polling for. */
     private fun stillOurs(h: Long): Boolean = synchronized(lock) { handle } == h
 
+    /**
+     * Retire a finished pairing run. Returns false when [h] is not one, so the
+     * caller falls through to the stream's own `closed` handling.
+     *
+     * Without this the app hung after every successful pairing (2026-12-18,
+     * fresh-install test): the native run ended, but `connected` stayed true
+     * and the handle stayed set, so every card read "session starting…" until
+     * a double-tap's [stop] happened to clear it. Pairing is a setup step, not
+     * the start of a stream: it lands back on the host list with the card
+     * marked Paired (the dashboard stores the fingerprint from `verified`),
+     * and the user taps to launch.
+     */
+    private fun finishPairingRun(h: Long, paired: Boolean): Boolean {
+        synchronized(lock) {
+            if (handle != h || !handleIsPairing) return false
+            handle = 0
+            handleIsPairing = false
+        }
+        // The run has finished, so this frees memory and joins nothing that
+        // is still talking to the host. Safe from the poller: it is not a
+        // runtime thread.
+        EchoNative.nativeClose(h)
+        EchoService.stop(context)
+        post {
+            it.copy(
+                status = if (paired) "Paired — tap the PC to stream" else it.status,
+                pin = null,
+                connected = false,
+                streaming = false,
+                reconnecting = false,
+                transport = null,
+            )
+        }
+        return true
+    }
+
     private fun pollLoop(h: Long) {
+        // Set on this thread when the handshake is confirmed, so the `closed`
+        // that ends a pairing run knows how it went without reading `state`,
+        // which is written on the main thread and may not have caught up yet.
+        var pairedNow = false
         while (true) {
             // Checked before EVERY native call, not only after a timeout.
             // `stop()` clears the handle before it frees the pointer, so this is
@@ -454,6 +510,8 @@ class EchoController private constructor(private val context: android.content.Co
             val event = runCatching { JSONObject(json) }.getOrNull() ?: continue
             Log.i(TAG, json)
             post { it.copy(log = (it.log + describe(event)).takeLast(40)) }
+
+            if (event.optString("type") == "verified") pairedNow = true
 
             when (event.optString("type")) {
                 "awaiting_consent" -> post {
@@ -519,8 +577,18 @@ class EchoController private constructor(private val context: android.content.Co
                 // `closed` remains the one terminal event: the JNI layer emits
                 // it exactly once, after the supervisor has finished for good.
                 "ended" -> post { it.copy(streaming = false) }
-                "error" -> post { it.copy(status = "Failed", error = event.optString("message")) }
+                "error" -> {
+                    val code = event.optString("code").ifBlank { null }
+                    post {
+                        it.copy(
+                            status = if (code != null) "Pair with this PC again" else "Failed",
+                            error = event.optString("message"),
+                            pairingLost = code ?: it.pairingLost,
+                        )
+                    }
+                }
                 "closed" -> {
+                    if (finishPairingRun(h, pairedNow)) return
                     // The session is over for good, but nothing calls stop()
                     // here — so the rumble tick has to be ended explicitly, or
                     // it keeps waking the main thread for a session that is gone.
@@ -528,11 +596,19 @@ class EchoController private constructor(private val context: android.content.Co
                     // `transport` goes with the session. Leaving it set would
                     // leave a card claiming a live LAN path to a host nothing
                     // is connected to.
+                    //
+                    // `connected` goes too, for the same reason as a pairing
+                    // run's (see [finishPairingRun]): left true, a stream that
+                    // ended on an error kept every card on "session starting…".
+                    // The handle itself is freed by the next start's stop().
                     post {
                         it.copy(
-                            status = "Ended",
+                            // An error's own status ("Pair with this PC
+                            // again") is the one worth keeping on screen.
+                            status = if (it.pairingLost != null) it.status else "Ended",
                             streaming = false,
                             reconnecting = false,
+                            connected = false,
                             transport = null,
                         )
                     }
@@ -895,7 +971,7 @@ class EchoController private constructor(private val context: android.content.Co
         player = null
         // Clear the handle before closing, so the poller sees the change and a
         // second stop() cannot close the same pointer twice.
-        val h = synchronized(lock) { val current = handle; handle = 0; current }
+        val h = synchronized(lock) { val current = handle; handle = 0; handleIsPairing = false; current }
         if (h != 0L) EchoNative.nativeClose(h)
         poller?.join(1_500)
         poller = null

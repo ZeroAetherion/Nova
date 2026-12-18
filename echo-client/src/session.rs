@@ -619,8 +619,14 @@ pub async fn open_path(
     if let Some(endpoint) = &opts.lan_endpoint {
         match open_lan_path(identity, opts, endpoint, &socket, progress).await {
             Ok(peer) => return Ok(OpenPath { socket, peer, transport: Transport::Lan }),
-            // Never fatal. Every reason to abandon the LAN is a reason the relay
-            // exists, and the relay is the next thing this function does.
+            // The one fatal outcome: the host ANSWERED and the pairing is dead.
+            // The relay would reach the same host and hear the same answer,
+            // or fail to find it (a new identity registers under a new
+            // fingerprint) with a message that hides the real reason.
+            Err(reason) if control::pairing_error_code(&reason).is_some() => return Err(reason),
+            // Otherwise never fatal. Every other reason to abandon the LAN is
+            // a reason the relay exists, and the relay is the next thing this
+            // function does.
             Err(reason) => progress.event(Event::LanAbandoned { reason }),
         }
     }

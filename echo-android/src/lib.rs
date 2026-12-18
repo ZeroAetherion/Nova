@@ -1175,7 +1175,7 @@ fn start_session(config_json: &str) -> Result<jlong, String> {
                 run_session(&identity, connect, stream, &queue, &mut progress, stop_rx, uplink)
                     .await;
             if let Err(message) = outcome {
-                progress.raw(serde_json::json!({"type": "error", "message": message}));
+                progress.raw(echo_client::control::error_event(&message));
             }
             // Whatever happened, the feeder thread must stop waiting.
             queue.close();

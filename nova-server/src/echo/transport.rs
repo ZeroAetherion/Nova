@@ -476,6 +476,7 @@ async fn serve_tunnel(
             Ok(id) => id,
             Err(why) => {
                 println!("⛔ Echo WAN: {peer} denied — {why}");
+                rpc::refuse_unpaired(tls, why).await;
                 return;
             }
         };
