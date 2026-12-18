@@ -149,6 +149,14 @@ does not have. Everything else they import ships with Windows.
   own session (the Worker: tray + PIN dialog), and shows which failed.
 - **UAC:** `PrivilegesRequired=admin` was already there, with no
   `PrivilegesRequiredOverridesAllowed`; now documented as deliberate.
+- **CI-verified (run 50331006029):** static CRT works with every C dependency
+  (aws-lc-sys and audiopus_sys included), so **no vc_redist fallback was
+  needed**. Imports now — nova-server.exe: system DLLs + nova_shim.dll only;
+  nova_shim.dll: advapi32, dxgi, d3dcompiler_47, ole32, kernel32 (delay:
+  nvEncodeAPI64); nova-relay.exe: kernel32, ntdll, ws2_32, advapi32, bcrypt,
+  bcryptprimitives, one api-ms-win-core. Workspace tests pass crt-static.
+  **Not yet run on hardware:** the installer on a fresh PC (ViGEmBus's silent
+  switches, the firewall rules, the start check).
 - **Not bundled, by licence or nature:** VB-CABLE (Echo mic; not
   redistributable) and Steam Streaming Speakers (the ghost sink; comes with
   Steam). Without the latter the host's speakers keep playing during a stream.
