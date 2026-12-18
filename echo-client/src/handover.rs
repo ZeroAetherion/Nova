@@ -455,7 +455,7 @@ where
         // held frame rather than in place of it.
         progress.event(Event::PathInterrupted {
             reason: interruption.as_str().to_string(),
-            detail: interruption.to_string(),
+            detail: crate::control::without_pairing_tag(&interruption.to_string()),
             attempt: attempts,
             frames_this_attempt: live.frames(),
         });
@@ -696,6 +696,13 @@ fn classify(reason: String, started_epoch: u64) -> Interruption {
         // that no longer exists — including a refusal, which the host may well
         // not repeat once we ask again from the interface we actually have.
         return Interruption::NetworkChanged { epoch: now };
+    }
+    // A dead pairing is a refusal too: the host answered, and the answer will
+    // not change until someone pairs again. Retrying would bury it under a
+    // minute of "Reconnecting…". The tag stays in the reason so the frontend
+    // can still find it (`control::error_event`).
+    if crate::control::pairing_error_code(&reason).is_some() {
+        return Interruption::Refused { reason };
     }
     match reason.strip_prefix(session::REFUSED_PREFIX) {
         Some(refusal) => Interruption::Refused { reason: refusal.to_string() },
