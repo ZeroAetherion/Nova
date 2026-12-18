@@ -38,6 +38,72 @@ use nova_core::rudp::{drive, RudpStream};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+// ── Pairing that no longer holds ────────────────────────────────────────────
+//
+// Two failures mean "the pairing this client stored is dead, pair again":
+//
+// - The host presented a certificate that is not the pinned one. Nova (or
+//   Windows) was reinstalled and generated a new identity.
+// - The host does not trust our certificate. It was unpaired from the tray, or
+//   it is a fresh install that never saw us. The host answers the first request
+//   with the RPC code `not_paired` (`nova-server` `rpc::refuse_unpaired`).
+//
+// Errors in this crate are Strings that callers wrap with context
+// ("control tunnel: …", "stage 1: …"), so the code travels as a tag inside the
+// text and [`pairing_error_code`] finds it wherever it ended up. Frontends turn
+// it into a structured `code` on their error event. Only these two outcomes are
+// tagged, because only an authenticated answer can prove them. A dropped
+// connection or a relay that cannot find the host proves nothing, and
+// un-pairing on it would turn every network fault into a forced re-pair.
+
+/// The host's certificate is not the one stored at pairing.
+pub const HOST_IDENTITY_CHANGED: &str = "host_identity_changed";
+/// The host does not trust this client's certificate.
+pub const NOT_PAIRED: &str = "not_paired";
+
+fn tag(code: &str, message: impl std::fmt::Display) -> String {
+    format!("[echo:{code}] {message}")
+}
+
+/// The pairing-failure code carried by `message`, if any.
+pub fn pairing_error_code(message: &str) -> Option<&'static str> {
+    [HOST_IDENTITY_CHANGED, NOT_PAIRED]
+        .into_iter()
+        .find(|code| message.contains(&format!("[echo:{code}]")))
+}
+
+/// `message` without its pairing tag, for showing to a person.
+pub fn without_pairing_tag(message: &str) -> String {
+    let mut out = message.to_string();
+    for code in [HOST_IDENTITY_CHANGED, NOT_PAIRED] {
+        out = out.replace(&format!("[echo:{code}] "), "");
+    }
+    out
+}
+
+/// The error event a frontend emits for `message`: always `type` and
+/// `message`, plus `code` when the failure means the stored pairing is dead,
+/// so the UI can mark the host unpaired without parsing English.
+pub fn error_event(message: &str) -> Value {
+    let mut event = serde_json::json!({
+        "type": "error",
+        "message": without_pairing_tag(message),
+    });
+    if let Some(code) = pairing_error_code(message) {
+        event["code"] = Value::from(code);
+    }
+    event
+}
+
+/// Whether a TLS failure is the pinned verifier refusing the host's
+/// certificate (`nova_core::identity::PinnedCert`), as opposed to a network
+/// failure mid-handshake.
+fn is_pin_mismatch(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<tokio_rustls::rustls::Error>())
+        .is_some_and(|re| matches!(re, tokio_rustls::rustls::Error::General(m) if m.contains("does not match the configured pin")))
+}
+
 /// Longest response line accepted — the same bound the host applies to
 /// requests, for the same reason.
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -142,7 +208,19 @@ impl ControlChannel {
         let stream = connector
             .connect(name, transport)
             .await
-            .map_err(|e| format!("TLS handshake with {label}: {e} — is this fingerprint really this host?"))?;
+            .map_err(|e| {
+                if is_pin_mismatch(&e) {
+                    tag(
+                        HOST_IDENTITY_CHANGED,
+                        format!(
+                            "TLS handshake with {label}: {e}. This PC has a new identity \
+                             (was Nova or Windows reinstalled?), so pair with it again"
+                        ),
+                    )
+                } else {
+                    format!("TLS handshake with {label}: {e} — is this fingerprint really this host?")
+                }
+            })?;
 
         let (read, write) = tokio::io::split(Box::new(stream) as Stream);
         Ok(Self { write, read: BufReader::new(read), next_id: 1, local })
@@ -206,8 +284,11 @@ impl ControlChannel {
             ));
         }
         if !response.ok {
-            let err = response.error.map(|e| e.to_string()).unwrap_or_else(|| "unspecified".into());
-            return Err(err);
+            return Err(match response.error {
+                Some(e) if e.code == NOT_PAIRED => tag(NOT_PAIRED, e),
+                Some(e) => e.to_string(),
+                None => "unspecified".into(),
+            });
         }
         Ok(response.result.unwrap_or(Value::Null))
     }
@@ -309,5 +390,94 @@ mod tests {
 
         let err = ctl.call("stop_session", Map::new()).await.unwrap_err();
         assert!(err.contains("mismatch"), "expected a desync error, got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod pairing_failure_tests {
+    use super::*;
+
+    fn identity(name: &str) -> Identity {
+        let dir = std::env::temp_dir().join(format!(
+            "echo-control-test-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Identity::load_or_create(&dir, name, name).unwrap()
+    }
+
+    #[test]
+    fn codes_are_found_wherever_the_context_wrapped_them() {
+        let msg = format!("control tunnel: {}", tag(NOT_PAIRED, "denied (not_paired)"));
+        assert_eq!(pairing_error_code(&msg), Some(NOT_PAIRED));
+        assert_eq!(pairing_error_code("host closed the connection during hello"), None);
+        assert_eq!(without_pairing_tag(&msg), "control tunnel: denied (not_paired)");
+
+        let event = error_event(&tag(HOST_IDENTITY_CHANGED, "new cert"));
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["code"], HOST_IDENTITY_CHANGED);
+        assert_eq!(event["message"], "new cert");
+        assert!(error_event("timed out").get("code").is_none());
+    }
+
+    /// The host's answer to an untrusted certificate (`rpc::refuse_unpaired`)
+    /// becomes a tagged error, so the frontend can mark the host unpaired.
+    #[tokio::test]
+    async fn a_not_paired_reply_is_tagged() {
+        let (client, mut host) = tokio::io::duplex(4096);
+        let mut ctl = ControlChannel::over(Box::new(client));
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut host, &mut buf).await;
+            host.write_all(
+                b"{\"id\":1,\"ok\":false,\"error\":{\"code\":\"not_paired\",\"message\":\"client certificate ab\xe2\x80\xa6 is not paired with this host\"}}\n",
+            )
+            .await
+            .unwrap();
+            host.flush().await.unwrap();
+        });
+        let err = ctl.call("hello", Map::new()).await.unwrap_err();
+        assert_eq!(pairing_error_code(&err), Some(NOT_PAIRED), "got: {err}");
+    }
+
+    /// Any other refusal is NOT a dead pairing.
+    #[tokio::test]
+    async fn other_errors_are_not_tagged() {
+        let (client, mut host) = tokio::io::duplex(4096);
+        let mut ctl = ControlChannel::over(Box::new(client));
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut host, &mut buf).await;
+            host.write_all(b"{\"id\":1,\"ok\":false,\"error\":{\"code\":\"session_locked\",\"message\":\"busy\"}}\n")
+                .await
+                .unwrap();
+            host.flush().await.unwrap();
+        });
+        let err = ctl.call("start_session", Map::new()).await.unwrap_err();
+        assert_eq!(pairing_error_code(&err), None);
+    }
+
+    /// A host that comes back with a different certificate than the pinned
+    /// one (a reinstall) is reported as an identity change, through a real
+    /// TLS handshake against the real pinned verifier.
+    #[tokio::test]
+    async fn a_changed_host_certificate_is_tagged() {
+        let host_id = identity("host");
+        let old_host = identity("oldhost");
+        let client_id = identity("client");
+        let server = nova_core::identity::server_config_require_client_cert(&host_id).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+        let (client, host) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = acceptor.accept(host).await;
+        });
+        let pin = nova_core::identity::parse_fingerprint(&old_host.fingerprint).unwrap();
+        let err = match ControlChannel::handshake(Box::new(client), &client_id, pin, "test", None).await {
+            Ok(_) => panic!("the handshake must fail against the wrong pin"),
+            Err(e) => e,
+        };
+        assert_eq!(pairing_error_code(&err), Some(HOST_IDENTITY_CHANGED), "got: {err}");
     }
 }

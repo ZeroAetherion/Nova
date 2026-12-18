@@ -247,6 +247,12 @@ const E_NO_SESSION_LAYER: &str = "session_layer_unavailable";
 /// tunnel. Distinct from `unknown_command` for the same reason as above: the
 /// command exists, this door is the wrong one for it.
 const E_LAN_ONLY: &str = "lan_only";
+/// The client finished TLS with a certificate this host does not trust: never
+/// paired, unpaired from the tray, or paired with a previous install of Nova.
+/// Sent as the answer to its first request (see [`refuse_unpaired`]) so the
+/// client can tell "pair again" apart from a dropped connection. Without it
+/// the two look identical, a close during `hello`.
+pub(crate) const E_NOT_PAIRED: &str = "not_paired";
 
 // ── Display orchestration model ─────────────────────────────────────────────
 
@@ -1528,6 +1534,7 @@ pub(crate) fn spawn(cfg: &EchoConfig, handler: Arc<Handler>) {
                             }
                             Err(why) => {
                                 println!("⛔ Echo RPC {peer} denied — {why}");
+                                refuse_unpaired(tls, why).await;
                             }
                         }
                     }
@@ -1607,6 +1614,40 @@ async fn read_line_bounded(
             }
         }
     }
+}
+
+/// Turn away a client whose certificate is not in the trust store, telling it
+/// why.
+///
+/// The denial used to be a silent close, which the client read as "host
+/// closed the connection during hello", the same thing a network drop says.
+/// A console paired with a previous install (Windows or Nova reinstalled,
+/// or unpaired from the tray) then retried forever instead of offering to
+/// pair again. Answering its first request with [`E_NOT_PAIRED`] costs one
+/// line and grants nothing: the client has proven only that it holds *a*
+/// key, and learns only that this host does not know it. No command is ever
+/// dispatched. The read is bounded so a client that never speaks cannot hold
+/// the slot.
+pub(crate) async fn refuse_unpaired<S>(stream: S, why: String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    // The reply must carry the request's id: `ControlChannel::call` skips
+    // id-less lines as out-of-band notification failures.
+    let id = match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_line_bounded(&mut reader, MAX_LINE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => serde_json::from_str::<RpcRequest>(&line).ok().and_then(|r| r.id),
+        _ => None,
+    };
+    let resp = RpcResponse::err(id, E_NOT_PAIRED, why);
+    let _ = write_response(&mut write_half, &resp).await;
+    let _ = write_half.shutdown().await;
 }
 
 /// Serve NDJSON commands over any authenticated stream.
@@ -1692,6 +1733,24 @@ pub use ipc::ControlMsg as EchoControlMsg;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An untrusted client gets told why, on its first request's id, so
+    /// `ControlChannel::call` accepts the answer instead of skipping it as an
+    /// out-of-band notification failure.
+    #[tokio::test]
+    async fn an_unpaired_client_is_answered_not_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, host) = tokio::io::duplex(4096);
+        let refusal = tokio::spawn(refuse_unpaired(host, "client certificate ab… is not paired".into()));
+        client.write_all(b"{\"id\":7,\"command\":\"hello\"}\n").await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        refusal.await.unwrap();
+        let reply: Value = serde_json::from_str(reply.trim()).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"]["code"], E_NOT_PAIRED);
+    }
 
     #[derive(Default)]
     struct MockOrchestrator {
