@@ -134,6 +134,15 @@ assets with the release set (installer + APK + a `SHA256SUMS.txt` covering
 both), write the notes, and publish. Never re-push or re-run a tag after
 publishing.
 
+**The Android APK's signing key changed in 0.1.1.** The beta APKs were
+debug-signed on the old dev box (signer SHA-256 `31fb18e8…4317d55`); the
+rebuilt box has a new `~/.android/debug.keystore` (`bef5866d…2daaa78a`), so
+a beta install had to be uninstalled (losing its pairing) before 0.1.1 would
+install — the release notes say so. **Back up `~/.android/debug.keystore`
+now**: the next release must be signed with the same key or every user
+uninstalls again. Moving to a dedicated release keystore is a one-time change
+of the same kind, so do it before many users install, or not at all.
+
 Also in this release (PRs #18–#20): the host answers an untrusted Echo client
 with RPC code `not_paired` (`rpc::refuse_unpaired`) instead of closing
 silently; `echo-client` tags that and a changed host certificate as
