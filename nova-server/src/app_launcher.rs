@@ -6,12 +6,22 @@
 //! looking right in Moonlight's 3:4 vertical tile UI (dynamically-extracted
 //! Win32 icons were too small/square for that layout).
 
+// The launchers below `launch_app` are Windows programs (Steam's URI handler,
+// the Xbox app's AUMID, a portable RetroArch). The app ids, routing rule and
+// box art above them are what `/applist` serves on every platform, so this
+// module is gated item by item rather than twinned (Linux Phase 0).
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
 };
@@ -43,6 +53,7 @@ pub const APP_ID_VIRTUAL_DESKTOP: u32 = 5;
 /// The one thing this gives up: there is no longer any setting that runs
 /// Desktop headless. Nothing asked for one, and the app whose name is the
 /// physical screen is the wrong place to discover you had enabled it.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub fn uses_virtual_display(app_id: u32, headless_for_all: bool) -> bool {
     if app_id == APP_ID_DESKTOP {
         return false;
@@ -96,6 +107,7 @@ pub fn get_box_art(app_id: u32) -> &'static [u8] {
 /// happens later, from `lib.rs`'s connect handler, via
 /// `VirtualDisplay::activate_for_stream` (gated on [`uses_virtual_display`])
 /// once capture has moved onto the virtual output.
+#[cfg(windows)]
 pub fn launch_app(app_id: u32) {
     match app_id {
         APP_ID_STEAM => launch_steam_big_picture(),
@@ -105,6 +117,16 @@ pub fn launch_app(app_id: u32) {
     }
 }
 
+/// Linux (Phase 0): nothing to launch yet. Desktop and Virtual Desktop are
+/// no-ops on Windows too; Steam/RetroArch launchers arrive with the Linux host.
+#[cfg(target_os = "linux")]
+pub fn launch_app(app_id: u32) {
+    if matches!(app_id, APP_ID_STEAM | APP_ID_XBOX | APP_ID_RETROARCH) {
+        println!("🚀 App {app_id}: launching apps is not implemented on Linux yet — streaming the desktop");
+    }
+}
+
+#[cfg(windows)]
 fn launch_steam_big_picture() {
     println!("🚀 Launching Steam in Big Picture mode");
     if let Err(e) = Command::new("cmd")
@@ -127,6 +149,7 @@ fn launch_steam_big_picture() {
 /// the Start menu uses), then — once it's had a moment to come to the
 /// foreground — replay Win+F11 via `input::send_win_f11` to flip it into
 /// fullscreen/immersive mode.
+#[cfg(windows)]
 fn launch_xbox_app() {
     println!("🚀 Launching Xbox app (immersive)");
     match resolve_xbox_aumid() {
@@ -151,6 +174,7 @@ fn launch_xbox_app() {
     }
 }
 
+#[cfg(windows)]
 fn resolve_xbox_aumid() -> Option<String> {
     let output = Command::new("powershell")
         .args([
@@ -179,10 +203,12 @@ fn resolve_xbox_aumid() -> Option<String> {
 /// confirmed present at this exact path via the directory index at
 /// https://buildbot.libretro.com/stable/ as of 2026. Bump the version
 /// segment here when a newer stable release replaces 1.22.2.
+#[cfg(windows)]
 const RETROARCH_DOWNLOAD_URL: &str =
     "https://buildbot.libretro.com/stable/1.22.2/windows/x86_64/RetroArch.7z";
 
 /// `<exe_dir>/RetroArch` — where RetroArch is expected/installed.
+#[cfg(windows)]
 fn retroarch_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -193,6 +219,7 @@ fn retroarch_dir() -> PathBuf {
 /// Launch RetroArch in fullscreen, downloading the portable bundle first if
 /// `retroarch.exe` isn't present yet. Runs off-thread since the download can
 /// take a while and `/launch` must return to Moonlight immediately.
+#[cfg(windows)]
 fn launch_retroarch() {
     std::thread::spawn(|| {
         let dir = retroarch_dir();
@@ -228,6 +255,7 @@ fn launch_retroarch() {
 /// Shows a Yes/No prompt on the host's screen asking whether to download and
 /// install RetroArch. Blocks (this runs off the main/HTTP thread) until the
 /// person at the host responds — Nova won't silently pull ~200MB and run it.
+#[cfg(windows)]
 fn confirm_retroarch_install() -> bool {
     let result = unsafe {
         MessageBoxW(
@@ -243,6 +271,7 @@ fn confirm_retroarch_install() -> bool {
 /// Searches `dir` (up to 3 levels deep) for `retroarch.exe` — the bundle's
 /// internal folder layout isn't fixed, so we don't assume `dir/retroarch.exe`
 /// directly.
+#[cfg(windows)]
 fn find_retroarch_exe(dir: &Path) -> Option<PathBuf> {
     fn search(dir: &Path, depth: u32) -> Option<PathBuf> {
         if depth > 3 {
@@ -276,6 +305,7 @@ fn find_retroarch_exe(dir: &Path) -> Option<PathBuf> {
 ///
 /// Nova won't fetch a third-party unzip tool from an unverified URL just to
 /// bootstrap this — if neither is available, it logs instructions instead.
+#[cfg(windows)]
 fn download_and_extract_retroarch(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -304,6 +334,7 @@ fn download_and_extract_retroarch(dir: &Path) -> bool {
     extracted
 }
 
+#[cfg(windows)]
 fn extract_7z(archive: &Path, dir: &Path) -> bool {
     // bsdtar (built into Windows 10 1803+) can read 7z/LZMA2 archives.
     if let Ok(status) = Command::new("tar")

@@ -1048,6 +1048,21 @@ impl Handler {
     /// [`SessionManager::start`], which checks before it touches anything —
     /// see that method for why "denied" and "partially applied" can never be
     /// the same outcome.
+    /// Give a punch the client already saw succeed time to be recorded here
+    /// before `start_session` is judged (see `SessionManager::await_path`).
+    /// Bounded by the LAN punch's own patience.
+    async fn await_path_for_start(&self) {
+        let Some(mgr) = &self.sessions else { return };
+        if let Some(waited) = mgr.await_path(crate::echo::wan::LAN_PUNCH_TIMEOUT).await {
+            if waited >= std::time::Duration::from_millis(20) {
+                println!(
+                    "⏳ Echo: start_session arrived {} ms before its punch was recorded here — waited for it",
+                    waited.as_millis()
+                );
+            }
+        }
+    }
+
     fn handle_start_session(
         &self,
         id: Option<u64>,
@@ -1639,6 +1654,9 @@ where
         let (expects_reply, response) = match serde_json::from_str::<RpcRequest>(trimmed) {
             Ok(req) => {
                 let expects_reply = req.id.is_some();
+                if req.command == "start_session" {
+                    handler.await_path_for_start().await;
+                }
                 (expects_reply, handler.dispatch(req, identity, origin))
             }
             Err(e) => (true, RpcResponse::err(None, E_BAD_REQUEST, format!("malformed request: {e}"))),

@@ -1,17 +1,17 @@
 # Nova — Native Rust GameStream Host
 
-A zero-copy, native Rust + C++ NVENC game-streaming host that speaks the Moonlight/GameStream protocol. Goal: replace Sunshine with a portable, minimal single executable.
+A zero-copy, native Rust + C++ game-streaming host that speaks the Moonlight/GameStream protocol and encodes on NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) GPUs. Goal: replace Sunshine with a portable, minimal single executable.
 
 ---
 
 ## Current State — production (Session-Survival Architecture, Phase 17)
 
-Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
+Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. The current release is **[Beta 3](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3)** (NVIDIA, AMD and Intel GPUs, automatic AV1 detection). Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
 
 | Client | Platform | Where to get it |
 |---|---|---|
 | **Echo Stream Client** | Xbox Series X\|S (UWP) | **Live on the Microsoft Store** — Store ID [`9NBGGQF3D377`](https://apps.microsoft.com/detail/9NBGGQF3D377) |
-| Echo | Android | APK built from `android/` (sideload) |
+| Echo | Android | `echo-android-v0.1.apk` on [GitHub Releases](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3) (sideload) |
 | Moonlight | Any (Android, iOS, Windows, macOS, Linux, Xbox, …) | Unmodified — Nova speaks GameStream |
 
 What shipped, in short:
@@ -21,6 +21,7 @@ What shipped, in short:
 - **Sessions that outlive the client.** A client that drops keeps its display for ten minutes, and Echo hands a live stream between Wi-Fi and cellular without ending it.
 - **Zero-config WAN for Echo.** Nova asks the router for its port mappings over UPnP, publishes the public endpoint, and the client picks LAN or WAN per connection. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan).
 - **Controller rumble, two-way audio, Wake-on-LAN**, plus the input and audio routing covered below.
+- **NVIDIA, AMD and Intel GPUs.** Nova picks the encoding GPU by itself (or follows `[stream] encoder` in `nova.toml`), starts without an NVIDIA driver, and offers AV1 only when the encoding GPU can encode it.
 
 | Layer | Status |
 |---|---|
@@ -30,7 +31,8 @@ What shipped, in short:
 | RTSP handshake (OPTIONS/DESCRIBE/SETUP×3/ANNOUNCE/PLAY) | ✅ Working |
 | H.264 video (NVENC CBR, infinite GOP, intra-refresh) | ✅ Working |
 | HEVC Main8 / Main10 | ✅ Shipped — 4K@120, validated to ~84 Mbps continuous |
-| AV1 Main8 (SDR, low-overhead OBU) | ✅ Working (Pixel 9 Pro confirmed) |
+| AV1 Main8 (SDR, low-overhead OBU) | ✅ Working (Pixel 9 Pro confirmed); offered only when the encoding GPU has an AV1 encoder |
+| Encoders: NVIDIA NVENC, AMD AMF, Intel Quick Sync (oneVPL), automatic GPU choice | ✅ Shipped in Beta 3 |
 | HDR10 (HEVC Main10, BT.2020 PQ, MDCV/CLL SEI, configurable SDR white level) | ✅ Shipped — Xbox (4K120) and Android |
 | 120 Hz negotiation (CCD-committed refresh) | ✅ Working |
 | Strict frame pacing (duplicate P-frames on a static desktop) | ✅ Working |
@@ -332,7 +334,7 @@ WGC BGRA8 → typed-RTV pixel shaders (BT.709 full→limited) → NV12 → NVENC
 WGC R16G16B16A16_Float (FP16 scRGB, VDD Advanced Color) → pixel shaders (scRGB→P010 BT.2020 PQ) → NVENC HEVC Main10 + HDR10 MDCV/CLL SEI
 
 ### AV1 notes
-Confirmed working end-to-end (Moonlight Android, Pixel 9 Pro). Nova emits the low-overhead OBU bitstream Moonlight expects (`TD → SEQ_HDR → FRAME` on keyframes) — the NVIDIA SDK sample class's default IVF container wrapping is disabled, which was the root cause of AV1 being undecodable in earlier builds. Currently 8-bit SDR (Main8, `0x1000`); AV1 Main10/HDR is a planned follow-up. **NVENC AV1 encode requires an RTX 40-series (Ada) or newer GPU.**
+Confirmed working end-to-end (Moonlight Android, Pixel 9 Pro). Nova emits the low-overhead OBU bitstream Moonlight expects (`TD → SEQ_HDR → FRAME` on keyframes) — the NVIDIA SDK sample class's default IVF container wrapping is disabled, which was the root cause of AV1 being undecodable in earlier builds. Currently 8-bit SDR (Main8, `0x1000`); AV1 Main10/HDR is a planned follow-up. **NVENC AV1 encode requires an RTX 40-series (Ada) or newer GPU.** Nova checks the encoding GPU at startup and advertises AV1 only when it passes (log line `🎞️ AV1 probe`); on any other GPU, clients negotiate HEVC or H.264 instead.
 
 ---
 
@@ -364,7 +366,7 @@ Nova manages the [VirtualDrivers/Virtual-Display-Driver](https://github.com/Virt
 
 ## Download
 
-Installers are published on the [GitHub Releases page](https://github.com/Zero19-85/Nova/releases).
+Installers are published on the [GitHub Releases page](https://github.com/ZeroAetherion/Nova/releases). The latest is [Beta 3](https://github.com/ZeroAetherion/Nova/releases/tag/Beta-3): `Nova_Setup.exe`, the Echo for Android APK, and `SHA256SUMS.txt` (the files are not code-signed yet, so check the checksums).
 Echo for Xbox is on the [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377).
 
 Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
@@ -406,6 +408,56 @@ On first run Nova creates `nova.toml` in the exe directory. Edit it to change bi
 
 ---
 
+## Linux (preview)
+
+The Linux host is the same protocol core as the Windows one (pairing, RTSP, control, RTP + FEC, QoS, Echo) running in **one process**, with Linux capture, encoding, input and audio underneath. **It has streamed on real hardware**: Ubuntu 24.04.5 LTS Desktop (GNOME), booted from a live USB on a Ryzen 7 9800X3D — first through its integrated Radeon GPU, then with Secure Boot off and NVIDIA's own driver installed for the RTX 5070.
+
+| Piece | Linux backend | State |
+|---|---|---|
+| Video encoding | VA-API through `libnova_vaapi.so` (a minimal FFmpeg, loaded at run time) | ✅ **Confirmed on hardware**: AMD `radeonsi`, H.264 + HEVC |
+| Video encoding, NVIDIA | NVENC through CUDA, compiled into `nova-server`; the NVIDIA driver's libraries are loaded at run time | ✅ **Streamed on hardware** (RTX 5070, Ubuntu 24.04 live USB with NVIDIA's driver); H.264, HEVC and AV1 with lost-frame repair by reference invalidation tested through WSL's GPU passthrough |
+| Screen capture | `xdg-desktop-portal` ScreenCast + PipeWire, permission remembered after the first approval | ✅ **Confirmed on hardware**: ScreenCast portal v5 (GNOME) |
+| Audio capture | PipeWire monitor of the default output → Opus | ✅ **Confirmed on hardware** |
+| Host speakers muted while streaming | a PipeWire "ghost" null sink made the default output for the session, then the user's output put back | ✅ Tested against a live PipeWire + WirePlumber (CI runs it); ⚠️ not yet checked on a desktop |
+| Keyboard + mouse | `/dev/uinput` virtual devices | ✅ **Confirmed on hardware** (needs the bundled udev rule) |
+| Pairing | a PIN dialog that opens when a client pairs (zenity or kdialog), or `nova-server pin <PIN>` | ✅ `pin` **confirmed on hardware**; the dialog is new |
+| Log file | `~/.config/nova/nova.log`, every line time-stamped, rotated at 16 MB; also copied to the terminal or the journal | ✅ Tested in CI (the end-to-end run checks it); ⚠️ new |
+| Tray icon | a StatusNotifierItem with a dbusmenu menu: stream state, End Stream, Pair Device, View Log, Open Log Folder, Start Nova When I Sign In, Clear Paired Devices, Quit | ✅ Tested in CI against a stand-in tray host; ⚠️ not yet seen on a desktop. GNOME needs the AppIndicator extension (on by default in Ubuntu) |
+| Start at sign-in | a `systemd --user` unit, bound to `graphical-session.target` | ✅ `systemd-analyze` accepts it (CI); ⚠️ new |
+| Intel GPUs (`iHD`), KDE Plasma, AV1 | same backends | ⚠️ Built, not yet tested on hardware |
+| Gamepads | virtual Xbox 360 pads through `/dev/uinput`, declared as the kernel's own `xpad` driver declares one (so SDL, Steam and Proton map them with no setup); rumble back to the client; controller mouse mode (Start+Select) as on Windows | ✅ Tested in CI against the real kernel: the pad reads back through evdev, udev tags it a joystick, rumble a game uploads reaches the client path; ⚠️ not yet played with |
+| HDR, zero-copy capture into NVENC, DualSense | — | 🔜 Not started |
+
+**Getting it.** The **Linux Preview** on the [Releases](https://github.com/ZeroAetherion/Nova/releases) page carries the bundle and its checksums; if something goes wrong, attach `~/.config/nova/nova.log` to an issue. Each CI run on GitHub Actions also uploads a `nova-linux-test` artifact containing `nova-linux-test.tar.gz`: `nova-server`, `libnova_vaapi.so`, `test-probe.sh`, a udev rule, click-to-run helpers, a README and checksums. It is built on Ubuntu 24.04 and needs glibc 2.39 or newer (Ubuntu 24.04 and its derivatives such as Linux Mint 22, Fedora 40, Debian 13, Arch) plus standard desktop libraries: `libpipewire-0.3`, `libopus`, `libva` + `libva-drm`, and a VA-API driver (`mesa-va-drivers` for AMD, `intel-media-va-driver` for Intel). NVENC needs NVIDIA's own driver (not nouveau), but no NVIDIA library is needed to start: the same binary runs on every GPU.
+
+**Without a terminal:** extract the archive, right-click `nova-setup.sh` → *Run as a Program*. Nova Setup installs the missing VA-API packages (and zenity, for dialogs), the udev rule for remote input, installs Nova for your user in `~/.local/lib/nova`, adds **Nova Host**, **Nova Pair**, **Nova Log** and **Nova Probe** launchers (right-click any of them for *View Log* and *Open Log Folder*), offers to run Nova in the background at every sign-in, then runs the probe. Run it again from a newer bundle to update; `nova-uninstall.sh` undoes it (pairings and the log are kept). The same steps by hand:
+
+```bash
+tar xzf nova-linux-test.tar.gz && cd nova-linux-test   # in your home folder, not on a FAT/NTFS stick
+./test-probe.sh            # PASS/FAIL per check; READY (0), PARTIAL = test pattern only (1), NOT READY (2)
+./nova-server              # first start asks for screen-share permission on the desktop
+./nova-server pin 1234     # in a second terminal, with the PIN the client shows
+./nova-server log-path     # where nova.log is
+./nova-server service install   # start at sign-in (a systemd user unit), and now
+```
+
+**On an Ubuntu 24.04 live USB** ("Try Ubuntu"), the image leaves out three packages a normal install usually has. `test-probe.sh` reports them; install them and run it again:
+
+```bash
+sudo apt update && sudo apt install libva2 libva-drm2 mesa-va-drivers
+```
+
+**Remote keyboard and mouse** need the bundled udev rule, once:
+
+```bash
+sudo cp 60-nova-uinput.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo modprobe uinput && sudo udevadm trigger
+```
+
+**Which GPU encodes.** `[stream] encoder` in `~/.config/nova/nova.toml` is `"auto"` (NVENC when NVIDIA's driver is there, else VA-API), `"nvenc"` or `"vaapi"`. A PC with an NVIDIA card on nouveau (an Ubuntu live USB, for example) has no NVIDIA encoder; enable the integrated GPU in the BIOS to stream through VA-API there. With `host_audio` off (Moonlight's "play audio on host" unchecked, the default), the host's speakers go quiet for the stream and come back after it.
+
+---
+
 ## Configuration — `nova.toml`
 
 Auto-generated on first run alongside `nova-server.exe`:
@@ -417,6 +469,9 @@ height               = 1080
 bitrate_kbps         = 15000
 fps                  = 60
 codec                = "h264"  # "h264" | "hevc" | "av1"
+encoder              = "auto"  # "auto" | "nvenc" | "amf" | "qsv" — which GPU encodes.
+                               # auto = the primary GPU if its vendor runtime is
+                               # installed, else NVIDIA → AMD → Intel
 enable_hdr           = false   # force HDR10 even if VDD capability query is slow
 headless_for_all_apps = true   # route apps 2-4 through the VDD (app 5 is always
                                # headless; app 1 always mirrors the physical monitor)
@@ -480,11 +535,13 @@ output_dir = ""                # zip destination; empty = Desktop
 
 ## Installer
 
-`nova.iss` at the project root is the production Inno Setup script. It bundles the VDD package and installs the driver using the installer's own admin token — no UAC child-process suppression, no internet download required at runtime.
+`nova.iss` at the project root is the production Inno Setup script. It bundles everything a fresh Windows 10/11 PC needs (no Visual C++ Redistributable: the C runtime is linked statically, which CI enforces on every import) and installs the drivers using the installer's own admin token — no UAC child-process suppression, no internet download required at runtime.
 
 **Build steps:**
 ```powershell
-cargo build --release
+cargo build --release   # static CRT: .cargo/config.toml + the shim's /MT
+# The bundled ViGEmBus installer (downloaded, SHA-256 + signature checked):
+.\build-support\fetch-redist.ps1
 # Copy pre-extracted VDD package to project root:
 Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 # Open nova.iss in Inno Setup Compiler and press Compile
@@ -495,7 +552,7 @@ Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 1. Copies `nova-server.exe`, `nova_shim.dll`, `nova-relay.exe` + `install-relay.ps1`, `VirtualDisplayDriver\`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md`, `licenses\`) to `{app}`
 2. Runs `nova-server.exe --install-vdd` — Nova creates the `Root\MttVDD` device and installs `MttVDD.inf` itself through SetupAPI, under the installer's elevated token (no `devcon.exe`; an upgrade updates the existing device instead of adding a second). The uninstaller runs `--uninstall-vdd`.
 3. Runs `nova-server.exe --install-service` — registers **NovaService** (LocalSystem, auto-start) and removes any legacy scheduled task
-4. Starts the service, which spawns the Worker into the current session
+4. Installs **ViGEmBus 1.22.0** (virtual Xbox controllers) silently when it is missing, adds four inbound **Windows Defender Firewall** rules (`Nova Server (TCP/UDP)`, `Nova Echo Relay (TCP/UDP)`, program-based, every profile; deleted by name first so upgrades never duplicate them, removed on uninstall), then starts the service, which spawns the Worker (tray icon + PIN dialog) into the current session. Setup waits for both and reports either failure instead of finishing silently.
 5. Registers the Echo signalling relay (`NovaEchoRelay`) and fills `[echo.signaling]` in `nova.toml` only where it is blank
 
 **Network changes are disclosed and optional.** The installer's Tasks page lists the two system changes Nova makes on its own, both ticked by default: UPnP port forwarding on the router, and Wake-on-LAN on the PC's network adapter. Unticking either writes `upnp = false` or `wake_on_lan = false` to `nova.toml` (via `nova-server.exe --configure-network`) before the service first starts, so Nova never makes that change.
@@ -521,8 +578,14 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 
 ## System Requirements
 
-- **OS:** Windows 10 1803+ / Windows 11
-- **GPU:** NVIDIA with NVENC — RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
+- **OS:** Windows 10 1803+ / Windows 11, or Linux as a preview (see [Linux (preview)](#linux-preview))
+- **GPU:** one with a hardware video encoder and its vendor's driver:
+  - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
+  - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *A Ryzen 7 9800X3D's integrated Radeon streams 4K HDR10 HEVC at about 50 fps; integrated Radeon graphics suit up to 4K60 or 1440p120.*
+  - **Intel (Quick Sync, oneVPL)** — Arc and Xe integrated graphics with a current Intel driver (oneVPL API 2.10+).
+  - **AV1 is offered only when your GPU can encode it.** At startup Nova asks the encoding GPU whether it has an AV1 encoder (NVIDIA RTX 40-series and newer, AMD RDNA 3 and newer, Intel Arc and Core Ultra). If it does not, clients are offered H.264 and HEVC only and pick one of those automatically, so you never get a session that fails because AV1 was negotiated on hardware without it.
+  - **Recovering from packet loss:** NVENC repairs most lost frames without a keyframe. AMD and Intel have no equivalent, so a lost frame costs a keyframe. To keep that from flooding the network, a repair that arrives within 250 ms of the previous keyframe waits until 250 ms have passed (it is never dropped). Sessions from Nova's own Echo clients also get a rolling intra-refresh that gradually heals minor damage in between.
+  - Ran into a quirk? Choose **Report an Issue…** from Nova's tray icon; it saves a log zip to your Desktop and opens a GitHub issue form to attach it to.
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
 - **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)
@@ -565,6 +628,12 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | 17 | Sign-out stream recovery, detached sessions with hot reconnect, per-session bitrate budget, physical display-mode baseline | ✅ Complete |
 | 17.x | Stream integrity (filler off, repair ladder, keyframe-storm gate), 4K120 HDR10 at ~84 Mbps, controller rumble, duplicate input filtering, Wake-on-LAN, boot monitor-wake fix, non-blocking logger, scheduling priority | ✅ Shipped |
 | 17.x | 4K120 HDR still screens stay sharp: the still-screen keyframe fires only after real motion, not every 10 s on a ticking clock | ✅ Shipped |
+| 17.x | **Beta 3:** AMD AMF and Intel Quick Sync encoders beside NVENC with automatic GPU choice, AV1 capability detection, rate-limited repair keyframes and an H.264 intra-refresh fix on AMD | ✅ Shipped |
+| Linux 0–3 | **Linux host**: protocol core on Linux, PipeWire/portal capture, VA-API encoding, uinput, PipeWire audio; NVENC session split for CUDA input. **Streamed on real hardware** (AMD `radeonsi`, Ubuntu 24.04) | ✅ Preview |
+| Linux 4 | **NVENC on Linux** through CUDA (with reference-invalidation repair), **ghost audio sink**, click-to-run setup and launchers | ✅ Streamed on hardware (RTX 5070, live USB) |
+| Linux 5 | **Log file**, **tray icon**, **`systemd` user unit**, per-user install with launchers and uninstall | 🧪 Built and tested in CI, desktop run owed |
+| Linux 6 | **Gamepads** (virtual Xbox 360 pads, rumble, controller mouse mode), the first **Linux Preview** release | 🧪 Built and tested in CI |
+| Linux 7 | Zero-copy DMA-BUF into NVENC, HDR | 🔜 After the first real-world logs |
 | **Split** | **Echo (Xbox + Android clients) moves to its own repository**, so the Store package builds from client-only code and the host can move toward 2.0 independently | 🔜 Next |
 | **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
 | Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |
@@ -638,7 +707,8 @@ is dual licensed as above, without any additional terms or conditions.
 Nova stands on other people's work. The headless virtual monitor is the
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 by MikeTheTech and contributors (MIT). NVENC encoding uses NVIDIA's Video Codec
-SDK (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
+SDK (MIT), AMD encoding uses AMD's AMF headers (MIT) and Intel encoding uses
+Intel's libvpl dispatcher (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
 encodes the microphone with [Opus](https://opus-codec.org) (BSD). Hundreds of
 open-source Rust crates do the rest. Every component, its licence and its
 authors are listed in **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**.
@@ -663,7 +733,9 @@ Nova's service runs as SYSTEM, so please report vulnerabilities privately; see
 [SECURITY.md](SECURITY.md). Nova and Echo collect no data; see
 [PRIVACY.md](PRIVACY.md).
 
-NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; Xbox
-and Windows are trademarks of Microsoft. Nova is an independent project, not
-affiliated with or endorsed by NVIDIA, Microsoft, VirtualHere or the Moonlight
+NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; AMD,
+Radeon and Ryzen are trademarks of Advanced Micro Devices, Inc.; Intel, Arc and
+Quick Sync are trademarks of Intel Corporation; Xbox and Windows are trademarks
+of Microsoft. Nova is an independent project, not affiliated with or endorsed by
+NVIDIA, AMD, Intel, Microsoft, VirtualHere or the Moonlight
 project.

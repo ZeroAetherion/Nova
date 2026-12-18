@@ -66,8 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETMOUSESPEED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, XBUTTON1, XBUTTON2,
 };
 
-const MULTI_CONTROLLER_MAGIC_GEN5: u32 = 0x0000_000C;
-const PACKET_LEN: usize = 34;
+use crate::input_types::MULTI_CONTROLLER_MAGIC_GEN5;
 const MAX_PADS: usize = 4;
 
 // ---------------------------------------------------------------------
@@ -119,46 +118,12 @@ const MODIFIER_CTRL: u8 = 0x02;
 const MODIFIER_ALT: u8 = 0x04;
 const MODIFIER_META: u8 = 0x08;
 
-/// Public so `gamepad_mouse` can inspect a pad frame before it reaches the
-/// virtual controller, and synthesise a neutral one to replace it.
-#[derive(Debug, Clone, Copy)]
-pub struct ControllerInput {
-    pub controller_number: u8,
-    pub active_gamepad_mask: u16,
-    pub button_flags: u16,
-    pub left_trigger: u8,
-    pub right_trigger: u8,
-    pub left_stick_x: i16,
-    pub left_stick_y: i16,
-    pub right_stick_x: i16,
-    pub right_stick_y: i16,
-}
+// `ControllerInput` and `MouseButton` live in `input_types.rs` (Linux Phase 0)
+// so `gamepad_mouse` and the Linux input backend share them; re-exported so
+// every `crate::input::X` path is unchanged.
+pub use crate::input_types::{is_gamepad_packet, ControllerInput, MouseButton};
+use crate::input_types::parse_multi_controller;
 
-/// Parse the payload of a 0x0206 INPUT_DATA message (i.e. everything after
-/// the `[u16 type][u16 len]` control envelope header) as a
-/// NV_MULTI_CONTROLLER_PACKET. Returns `None` for short/unrecognized packets
-/// (e.g. the older GEN4 layout without buttonFlags2, which we don't bother
-/// translating).
-fn parse_multi_controller(payload: &[u8]) -> Option<ControllerInput> {
-    if payload.len() < PACKET_LEN {
-        return None;
-    }
-    let magic = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-    if magic != MULTI_CONTROLLER_MAGIC_GEN5 {
-        return None;
-    }
-    Some(ControllerInput {
-        controller_number: i16::from_le_bytes(payload[10..12].try_into().unwrap()) as u8,
-        active_gamepad_mask: u16::from_le_bytes(payload[12..14].try_into().unwrap()),
-        button_flags: u16::from_le_bytes(payload[16..18].try_into().unwrap()),
-        left_trigger: payload[18],
-        right_trigger: payload[19],
-        left_stick_x: i16::from_le_bytes(payload[20..22].try_into().unwrap()),
-        left_stick_y: i16::from_le_bytes(payload[22..24].try_into().unwrap()),
-        right_stick_x: i16::from_le_bytes(payload[24..26].try_into().unwrap()),
-        right_stick_y: i16::from_le_bytes(payload[26..28].try_into().unwrap()),
-    })
-}
 
 // ── Rumble: the one thing that flows back out of the virtual pad ─────────────
 //
@@ -375,69 +340,15 @@ fn manager() -> &'static Mutex<Option<GamepadManager>> {
     MANAGER.get_or_init(|| Mutex::new(None))
 }
 
-/// Pinned ViGEmBus release used by the auto-installer. Locked to v1.22.0.0 —
-/// the last stable release compatible with vigem-client 0.3.x. Update when
-/// bumping the vigem-client crate version.
-const VIGEMBUS_MSI_URL: &str =
-    "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0.0/ViGEmBusSetup_x64.msi";
-
-/// Downloads and silently installs the ViGEmBus kernel driver MSI.
-/// Nova runs with `requireAdministrator` in its manifest, so the spawned
-/// `msiexec` child process inherits the elevated token — no UAC prompt.
-/// The MSI is downloaded to the system TEMP directory and removed after install.
-fn auto_install_vigembus() -> Result<(), String> {
-    let msi_path = std::env::temp_dir().join("ViGEmBusSetup_x64.msi");
-
-    // PowerShell 5.1 (Windows default) negotiates TLS 1.0 by default.
-    // GitHub enforces TLS 1.2+ and drops TLS 1.0 connections with
-    // "The connection was closed unexpectedly". Explicitly set TLS 1.2
-    // before Invoke-WebRequest so the download succeeds on stock Windows.
-    let ps_download = format!(
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-         $ProgressPreference='SilentlyContinue'; \
-         Invoke-WebRequest -Uri '{url}' -OutFile '{out}' -UseBasicParsing",
-        url = VIGEMBUS_MSI_URL,
-        out = msi_path.display(),
-    );
-    println!("📦 Downloading ViGEmBus from {VIGEMBUS_MSI_URL}");
-    let dl = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_download])
-        .status()
-        .map_err(|e| format!("PowerShell spawn failed: {e}"))?;
-    if !dl.success() {
-        return Err(format!("ViGEmBus download failed (powershell exit {:?})", dl.code()));
-    }
-    if !msi_path.exists() {
-        return Err(format!("MSI not found at {} after download", msi_path.display()));
-    }
-
-    println!("🔧 Installing ViGEmBus silently (msiexec /qn /norestart)…");
-    let install = std::process::Command::new("msiexec")
-        .args(["/i", &msi_path.to_string_lossy(), "/qn", "/norestart"])
-        .status()
-        .map_err(|e| format!("msiexec spawn failed: {e}"))?;
-
-    let _ = std::fs::remove_file(&msi_path);
-
-    if install.success() {
-        println!("✅ ViGEmBus installed successfully");
-        Ok(())
-    } else {
-        Err(format!(
-            "msiexec exited {:?} — try installing manually from https://github.com/nefarius/ViGEmBus/releases",
-            install.code()
-        ))
-    }
-}
-
 /// Connect to ViGEmBus for a new streaming session.
 ///
-/// On `BusNotFound` (driver not installed), spawns a background thread to
-/// download and silently install the official ViGEmBus MSI. The current
-/// session proceeds without gamepad support; controller passthrough is
-/// available automatically on the next client connection. This keeps the
-/// streaming startup path non-blocking — the download (≈3 MB) and MSI
-/// install run entirely off the capture / network threads.
+/// The installer (`nova.iss`) bundles ViGEmBus 1.22.0 and installs it
+/// silently when it is missing, so `BusNotFound` here means it was removed
+/// afterwards or its install failed. The session then runs without gamepad
+/// support and says so; `check_vigem_driver_at_startup` is the one place that
+/// offers to fetch the driver. (This function used to download a
+/// `ViGEmBusSetup_x64.msi` from a release tag that never existed — a 404 —
+/// so that path never worked on a fresh PC and is gone.)
 pub fn start_session() {
     // Before any gamepad work, because it must happen even if ViGEm is absent
     // and this function returns early below.
@@ -454,41 +365,16 @@ pub fn start_session() {
                 return;
             }
             Err(vigem_client::Error::BusNotFound) => {
-                println!("⚠️  ViGEm: ViGEmBus driver not found — \
-                    launching background installer (gamepad passthrough \
-                    will be active on the next client connection)");
-                // guard is intentionally dropped here so the background
-                // thread can re-acquire it after the install completes.
+                println!("⚠️  ViGEm: ViGEmBus driver not found — gamepad passthrough disabled \
+                    for this session. Re-run the Nova installer (it installs ViGEmBus) or \
+                    install it from {VIGEMBUS_RELEASES_URL}");
             }
             Err(e) => {
                 println!("⚠️  ViGEm: could not connect to ViGEmBus ({e:?}) — gamepad passthrough disabled. \
                     Install the ViGEmBus driver (https://github.com/ViGEm/ViGEmBus) to enable split-seat controller support.");
-                return;
             }
         }
-    } // lock released before background thread starts
-
-    std::thread::spawn(|| {
-        match auto_install_vigembus() {
-            Ok(()) => {
-                // Brief settle: the ViGEmBus kernel service starts
-                // asynchronously after the MSI completes.
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                let mut guard = manager().lock().unwrap();
-                if guard.is_none() {
-                    match GamepadManager::connect() {
-                        Ok(m) => {
-                            println!("🎮 ViGEm: connected after auto-install — \
-                                gamepad passthrough ready for next session");
-                            *guard = Some(m);
-                        }
-                        Err(e) => println!("⚠️  ViGEm: still could not connect after install ({e:?})"),
-                    }
-                }
-            }
-            Err(e) => println!("⚠️  ViGEmBus auto-install failed: {e}"),
-        }
-    });
+    }
 }
 
 /// Unplug any virtual controllers and drop the ViGEmBus connection at the
@@ -875,21 +761,6 @@ fn send_input_synced(input: INPUT) {
 /// Count of injections the OS refused even after a desktop re-sync — drives
 /// the rate-limited diagnostic in [`send_input_synced`].
 static INPUT_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// True if this INPUT_DATA payload is a gamepad packet (dispatched to
-/// ViGEmBus rather than `SendInput`).
-///
-/// Master uses this to keep gamepad traffic on the Worker even while
-/// mouse/keyboard is detoured to the SYSTEM input helper: ViGEmBus is a kernel
-/// bus device and was never subject to the UIPI swallow (gamepad input was
-/// never among the symptoms), and routing it to the helper would have the
-/// helper connect its OWN ViGEm client — a second virtual pad appearing, and
-/// the Worker's going idle, every time the screen locked.
-pub fn is_gamepad_packet(payload: &[u8]) -> bool {
-    payload.len() >= 8
-        && u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
-            == MULTI_CONTROLLER_MAGIC_GEN5
-}
 
 /// Handle a decrypted 0x0206 INPUT_DATA payload (control.rs): dispatches on
 /// the NV_INPUT_HEADER magic (offset 4, LE u32) to gamepad passthrough
@@ -1746,13 +1617,6 @@ mod tests {
 // than duplicated there because every one of these has an invariant attached to
 // it — the desktop resync in `send_mouse_input`, the relative-motion rule below
 // — and a second copy is a second place for those to drift.
-
-/// Which mouse button a controller trigger stands in for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MouseButton {
-    Left,
-    Right,
-}
 
 /// Press or release a mouse button, addressed by name rather than by an
 /// NV_MOUSE_BUTTON_PACKET. Same injection path as a real client click,

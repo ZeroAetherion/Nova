@@ -26,12 +26,43 @@ directory.
 Thank you to MikeTheTech and the Virtual Display Driver contributors. Nova's
 headless streaming would not exist without their driver.
 
+### ViGEmBus
+- **What it does:** the virtual Xbox 360 controller bus that gamepad input is
+  injected through.
+- **Author:** Nefarius Software Solutions e.U., <https://github.com/nefarius/ViGEmBus>
+- **Version:** the official signed installer `ViGEmBus_1.22.0_x64_x86_arm64.exe`
+  (v1.22.0, SHA-256 `89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a`),
+  redistributed unmodified. The Nova installer runs it silently only when the
+  driver is not already installed, and does not keep a copy afterwards.
+- **Licence:** BSD 3-Clause, Copyright (c) 2016-2020 Nefarius Software Solutions e.U., [`licenses/ViGEmBus-BSD-3-Clause.txt`](licenses/ViGEmBus-BSD-3-Clause.txt)
+
 ### NVIDIA Video Codec SDK (headers and `NvEncoder` sample classes)
 - **Author:** NVIDIA Corporation
 - Compiled into `nova_shim.dll`. The `NvEncoder` classes are modified (for
   example, the IVF container wrapping is disabled for AV1).
 - **Licence:** MIT, Copyright (c) 2010-2024 NVIDIA Corporation, [`licenses/NVIDIA-Video-Codec-SDK-MIT.txt`](licenses/NVIDIA-Video-Codec-SDK-MIT.txt)
 - Encoding needs an NVIDIA GPU and driver, which are not part of Nova.
+
+### AMD Advanced Media Framework (AMF) headers
+- **Author:** Advanced Micro Devices, Inc., <https://github.com/GPUOpen-LibrariesAndSDKs/AMF>
+- **Version:** the public headers (`amf/public/include`, core and encoder
+  components) from AMF v1.5.3, commit `57ee0cf`, unmodified, in
+  `nova-server/shim/third_party/amf`. They are compiled into `nova_shim.dll`.
+  None of the AMF SDK's samples or libraries are included, so the FFmpeg
+  sentence in AMD's licence file does not apply to Nova.
+- **Licence:** MIT, Copyright (c) 2016 Advanced Micro Devices, Inc., [`licenses/AMD-AMF-MIT.txt`](licenses/AMD-AMF-MIT.txt)
+- Encoding on AMD needs an AMD GPU and its display driver (`amfrt64.dll`),
+  which are not part of Nova. AMD's notice that it grants no licence to codec
+  standards applies here as it does to every encoder.
+
+### Intel Video Processing Library (libvpl) dispatcher and API headers
+- **Author:** Intel Corporation, <https://github.com/intel/libvpl>
+- **Version:** libvpl 2.17.0, commit `ec718e8`: the API headers and the
+  dispatcher sources, unmodified, in `nova-server/shim/third_party/libvpl`.
+  The dispatcher is compiled from source into `nova_shim.dll`.
+- **Licence:** MIT, Copyright (c) 2020 Intel Corporation, [`licenses/Intel-libvpl-MIT.txt`](licenses/Intel-libvpl-MIT.txt)
+- Encoding on Intel needs an Intel GPU and its display driver (the oneVPL GPU
+  runtime), which are not part of Nova.
 
 ### Rust crates
 `nova-server.exe` and `nova-relay.exe` are built from about 220 open-source Rust
@@ -98,7 +129,6 @@ these publishers.
 | Software | Publisher | What Nova uses it for |
 |---|---|---|
 | [VirtualHere](https://www.virtualhere.com/) USB Server and USB Client | VirtualHere | USB devices over the network, alongside a stream. Nova 2.0 plans per-session integration; VirtualHere will still have to be obtained and licensed from VirtualHere. |
-| [ViGEmBus](https://github.com/ViGEm/ViGEmBus) | Nefarius Software Solutions e.U. (BSD 3-Clause) | Virtual Xbox controllers for gamepad input. If it is missing, Nova offers to download the official installer from the ViGEmBus GitHub releases. It installs only if you agree. |
 | [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) | VB-Audio Software (donationware) | The PC-side endpoint for Echo's microphone passthrough |
 | Steam Streaming Speakers | Valve Corporation (installed with Steam) | Silent "ghost" audio output so game audio plays on the client only |
 | NVIDIA Virtual Audio | NVIDIA Corporation (installed with the NVIDIA driver) | Alternative ghost audio output |
@@ -123,7 +153,9 @@ code from them is included in Nova.
 ## Trademarks
 
 NVIDIA, GeForce, GeForce Experience, GameStream and NVENC are trademarks of
-NVIDIA Corporation. Microsoft, Windows, Xbox and Microsoft Store are trademarks
+NVIDIA Corporation. AMD, Radeon and Ryzen are trademarks of Advanced Micro
+Devices, Inc. Intel, Arc and Quick Sync are trademarks of Intel Corporation.
+Microsoft, Windows, Xbox and Microsoft Store are trademarks
 of the Microsoft group of companies. Android is a trademark of Google LLC.
 Steam is a trademark of Valve Corporation. All other trademarks are the property
 of their respective owners. They are used here only to describe compatibility.

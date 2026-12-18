@@ -179,7 +179,13 @@ fn resp_describe(cseq: u32, is_hdr: bool) -> Vec<u8> {
     // attribute we were sending previously is NOT what Sunshine sends and is ignored by corever=1 clients.
     sdp.extend_from_slice(b"sprop-parameter-sets=AAAAAU\n");
     // AV1 capability (Sunshine rtsp.cpp:796-798: `if (active_av1_mode != 1) ss << "a=rtpmap:98 AV1/90000"`).
-    sdp.extend_from_slice(b"a=rtpmap:98 AV1/90000\n");
+    // Gated like Sunshine's: moonlight-common-c only negotiates AV1 when the
+    // DESCRIBE reply carries this line, so withholding it (as /serverinfo
+    // withholds the SCM bit) keeps a GPU without AV1 encode from being handed
+    // an AV1 session by a client working from a stale /serverinfo.
+    if crate::encoder::av1_encode_supported() {
+        sdp.extend_from_slice(b"a=rtpmap:98 AV1/90000\n");
+    }
     // stereo: channelCount=2, streams=1, coupledStreams=1, mapping=[0,1]
     sdp.extend_from_slice(b"a=fmtp:97 surround-params=21101\n");
     if is_hdr {
@@ -192,14 +198,15 @@ fn resp_describe(cseq: u32, is_hdr: bool) -> Vec<u8> {
     // Reference-frame invalidation (Sunshine rtsp.cpp:788-789). This line is
     // what makes moonlight-common-c send PT_INVALIDATE_REF_FRAMES ranges for
     // loss instead of full IDR requests — without it the whole RFI path is
-    // dead. Gated on the feature flag ONLY, deliberately NOT on
-    // the shim's `RfiSupported` probe: this SDP is built in the Master process, which never
+    // dead. Gated on `encoder::rfi_enabled()` (Windows: always; Linux: only
+    // when the NVENC backend streams) and deliberately NOT on the shim's
+    // `RfiSupported` probe: this SDP is built in the Master process, which never
     // creates an encoder, so its shim's capability probe is always false — the
     // real probe lives in the Worker. The Worker's shim still guards the actual
     // invalidation on its own probe and falls back to an IDR if unsupported, so
     // advertising here is safe even on the (vanishingly rare, pre-Kepler) GPU
     // that lacks RFI. See run_worker for the Worker-side gate.
-    if crate::encoder::RFI_ENABLED {
+    if crate::encoder::rfi_enabled() {
         sdp.extend_from_slice(b"a=x-nv-video[0].refPicInvalidation:1\n");
     }
 

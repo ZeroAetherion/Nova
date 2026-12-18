@@ -317,12 +317,40 @@ impl SessionRequest {
                 self.codec.as_str());
         }
 
+        // AV1 only from a GPU that was probed and encodes it (Ada+, RDNA 3+,
+        // Arc). Otherwise grant HEVC: Echo clients build their decoder from
+        // the GRANT, never the request, so this is a clean downgrade and not a
+        // stream the client cannot decode. HDR stays as decided above for the
+        // codec the client asked for (an AV1 request was SDR).
+        let codec = if self.codec == Codec::Av1 && !crate::encoder::av1_encode_supported() {
+            println!("🎞️  Echo: AV1 requested but the encoder GPU cannot encode AV1 — granting HEVC");
+            Codec::Hevc
+        } else {
+            self.codec
+        };
+
+        // Linux: grant what the chosen video backend encodes (the codec
+        // ceiling: H.264 alone for the test pattern, the probed codecs for a
+        // VA-API GPU), and SDR — the VA-API path is 8-bit.
+        #[cfg(target_os = "linux")]
+        let (codec, hdr) = {
+            let granted = linux_grant(codec, crate::encoder::codec_mode_ceiling());
+            if granted != codec {
+                println!("🎞️  Echo: {} requested — this Linux host's encoder cannot; granting {}",
+                    codec.as_str(), granted.as_str());
+            }
+            if hdr {
+                println!("🎨 Echo: HDR10 requested — the Linux encoder is 8-bit; granting SDR");
+            }
+            (granted, false)
+        };
+
         Ok(StreamParams {
             width,
             height,
             fps,
             hdr,
-            codec: self.codec,
+            codec,
             bitrate_kbps: budget.video_kbps,
             app_id: self.app_id,
             host_audio: self.host_audio,
@@ -331,6 +359,18 @@ impl SessionRequest {
             min_fec_packets: DEFAULT_MIN_FEC_PACKETS,
         })
     }
+}
+
+/// The codec a Linux host grants: the request if its `ServerCodecModeSupport`
+/// bit is in `ceiling`, else H.264 (always encodable).
+#[cfg(target_os = "linux")]
+fn linux_grant(codec: Codec, ceiling: u32) -> Codec {
+    let bit = match codec {
+        Codec::H264 => 0x0001,
+        Codec::Hevc => 0x0100,
+        Codec::Av1 => crate::encoder::SCM_AV1_MAIN8,
+    };
+    if ceiling & bit != 0 { codec } else { Codec::H264 }
 }
 
 /// A live Echo session.
@@ -962,6 +1002,30 @@ impl SessionManager {
     /// request leaves the pipeline byte-for-byte as it was. That is what makes
     /// "deny while Moonlight is streaming" a real guarantee rather than a
     /// window: there is no partial application to unwind.
+    /// Wait, at most `limit`, for a punched path to be recorded; how long it
+    /// took, or `None` if none was.
+    ///
+    /// A client can finish its punch before the host does: it declares the
+    /// path open on the host's first probe, while the host latches the peer
+    /// only when the client's answer is drained from the media socket (on
+    /// `media_supervisor`'s 500 ms tick — see `wan::spawn_gatherer`). On a fast
+    /// LAN the client's `start_session` then lands in that gap and was refused
+    /// `no_path` (seen every time on one CI runner, 2026-12-17). The RPC layer
+    /// awaits this before dispatching `start_session`, so the gap costs a wait
+    /// instead of a failed connect; a path that never appears is still refused.
+    pub async fn await_path(&self, limit: Duration) -> Option<Duration> {
+        let begin = tokio::time::Instant::now();
+        loop {
+            if self.latched.lock().unwrap().is_some() {
+                return Some(begin.elapsed());
+            }
+            if begin.elapsed() >= limit {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub fn start(
         &self,
         device: &EchoIdentity,
@@ -1637,6 +1701,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn start_waits_for_a_punch_the_host_has_not_recorded_yet() {
+        let latched: LatchedPeer = Arc::new(Mutex::new(None));
+        let mgr = SessionManager::new(
+            Arc::new(Arc::new(MockPlane::default())),
+            Arc::new(Mutex::new(None)),
+            latched.clone(),
+            SessionPolicy { audio_reserve_kbps: 0, detach_grace: Duration::from_secs(600) },
+        );
+        // Recorded already: no wait.
+        *latched.lock().unwrap() = Some(peer());
+        assert!(mgr.await_path(Duration::from_millis(500)).await.unwrap() < Duration::from_millis(20));
+
+        // Recorded 120 ms after the client asked: the wait covers the gap.
+        *latched.lock().unwrap() = None;
+        let late = latched.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            *late.lock().unwrap() = Some(peer());
+        });
+        let waited = mgr.await_path(Duration::from_millis(1500)).await.expect("path appeared");
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(mgr.start(&device("Phone", 3), SessionRequest::default()).is_ok());
+
+        // Never recorded: gives up at the limit, and start still refuses.
+        *latched.lock().unwrap() = None;
+        assert_eq!(mgr.await_path(Duration::from_millis(60)).await, None);
+    }
+
     #[test]
     fn a_punched_path_becomes_a_session_with_keys() {
         let f = fixture(Some(peer()));
@@ -1784,13 +1877,54 @@ mod tests {
     /// say what the Worker will encode -- and the Worker encodes HDR10 for HEVC
     /// only. A grant that said `hdr` over an SDR AV1 stream would have the client
     /// configure a PQ decoder and show a washed-out picture with no error.
+    /// No unit test ever probes a GPU, so AV1 encode is "unknown" here, which
+    /// must read as unsupported: an AV1 request is granted HEVC (the client
+    /// builds its decoder from the grant) rather than a session whose encoder
+    /// open would fail. Nothing in the unit tests may call
+    /// `encoder::set_av1_encode_supported`, or this stops meaning anything.
     #[test]
+    #[cfg(windows)]
+    fn av1_request_is_granted_hevc_without_a_probed_av1_encoder() {
+        assert!(!crate::encoder::av1_encode_supported());
+        let req = SessionRequest { codec: Codec::Av1, hdr: false, ..SessionRequest::default() };
+        assert_eq!(req.validate(512).unwrap().codec, Codec::Hevc);
+        let req = SessionRequest { codec: Codec::H264, ..SessionRequest::default() };
+        assert_eq!(req.validate(512).unwrap().codec, Codec::H264, "other codecs are untouched");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn hdr_is_granted_for_hevc_only() {
         let with = |codec| SessionRequest { hdr: true, codec, ..SessionRequest::default() };
         assert!(with(Codec::Hevc).validate(512).unwrap().hdr);
         assert!(!with(Codec::Av1).validate(512).unwrap().hdr);
         assert!(!with(Codec::H264).validate(512).unwrap().hdr);
         assert!(!SessionRequest::default().validate(512).unwrap().hdr);
+    }
+
+    /// Linux with the default ceiling (the test pattern: H.264 only) grants
+    /// H.264 SDR whatever is asked. No unit test may widen the ceiling, or
+    /// this stops meaning anything; `linux_grant` covers the wider cases.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_grants_h264_sdr_whatever_is_requested() {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let grant = SessionRequest { hdr: true, codec, ..SessionRequest::default() }
+                .validate(512)
+                .unwrap();
+            assert_eq!(grant.codec, Codec::H264);
+            assert!(!grant.hdr);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_grants_a_codec_only_inside_the_ceiling() {
+        assert_eq!(linux_grant(Codec::Hevc, 0x0101), Codec::Hevc);
+        assert_eq!(linux_grant(Codec::Hevc, 0x0001), Codec::H264);
+        assert_eq!(linux_grant(Codec::Av1, 0x1101), Codec::Av1);
+        assert_eq!(linux_grant(Codec::Av1, 0x0101), Codec::H264, "validate turns an unprobed AV1 into HEVC first");
+        assert_eq!(linux_grant(Codec::H264, 0x0001), Codec::H264);
     }
 
     #[test]

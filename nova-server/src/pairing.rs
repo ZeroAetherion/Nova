@@ -41,18 +41,10 @@ const PAIRED_PATH:        &str = "nova_paired.json";
 const CERT_VERSION_PATH: &str = "nova_cert.version";
 const CERT_VERSION:       u8  = 8;
 
-/// All data files are stored next to the running executable so the paths are
-/// stable regardless of the current working directory (service runs, shells
-/// started from different locations, etc.).  Relative paths break when Nova is
-/// launched as a Windows service because the SCM sets CWD to System32.
-fn data_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-}
-
-fn data_file(name: &str) -> std::path::PathBuf { data_dir().join(name) }
+/// All data files live in [`config::data_dir`]: beside the executable on
+/// Windows (stable whatever the working directory — the SCM sets CWD to
+/// System32), the user's config directory on Linux.
+fn data_file(name: &str) -> std::path::PathBuf { crate::config::data_dir().join(name) }
 
 // ── JSON paired-device store ───────────────────────────────────────────────
 // Format (one device per line, keyed by the SHA-256 fingerprint of the
@@ -909,6 +901,10 @@ async fn handle_request(
     tray_tx: Arc<std::sync::mpsc::SyncSender<crate::tray::TrayCmd>>,
     global_pin: Arc<Mutex<(String, String)>>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    // `codec_mode_support` is the ceiling of what Nova implements; what is
+    // SERVED drops AV1 unless the encoder GPU was probed and can encode it.
+    // Read per request: the Worker's report can arrive after this server binds.
+    let codec_mode_support = crate::encoder::advertised_codec_modes(codec_mode_support);
     let full_uri = req.uri().to_string();
     if !full_uri.contains("/serverinfo") {
         println!("📥 {} Moonlight Request: {}", port_tag, full_uri);

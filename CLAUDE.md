@@ -104,7 +104,704 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-16: **The still-screen keyframe needs real motion** (deployed, Xbox test owed) + **the repo split is next**
+## 2026-12-18 (latest): **A bare-metal Windows PC: static CRT, firewall rules, bundled ViGEmBus** (branch `fix/windows-bare-metal-installer`)
+
+A fresh Windows 11 install could not run the installer's result at all.
+Measured from the Beta-3 binaries' import tables: **nova-server.exe,
+nova-relay.exe and nova_shim.dll all needed the Visual C++ Redistributable**
+(VCRUNTIME140; the shim also MSVCP140 + VCRUNTIME140_1), which a clean PC
+does not have. Everything else they import ships with Windows.
+
+- **The C runtime is linked statically.** `.cargo/config.toml` sets
+  `+crt-static` for `x86_64`/`aarch64-pc-windows-msvc`; `build.rs` compiles
+  the shim and libvpl `/MT`. Each module carries its own CRT and heap, which
+  is safe only because **nothing allocated on one side of the shim FFI is
+  freed on the other** (exports fill caller-owned buffers or hand out
+  Win32/COM handles) — keep it that way. A `RUSTFLAGS` env var replaces the
+  config's flags (`xbox/build-bridge.ps1` sets crt-static itself).
+- **CI: "Check every import is part of Windows"** replaces the shim-only NVENC
+  check. `dumpbin /dependents` on all three binaries; every load-time import
+  must be on an inbox allowlist (or `api-ms-win-core-*`, or `nova_shim.dll`).
+  `vcruntime*`, `msvcp*` and `api-ms-win-crt-*` fail it, so a C dependency
+  that ignores crt-static (the cmake-built `aws-lc-sys`, `audiopus_sys`) is
+  caught there. `nvEncodeAPI64.dll` is the only allowed delay import and must
+  be present; nvcuda/amfrt64/VPL must not appear at all.
+- **Firewall (`nova.iss` `ConfigureFirewall`).** NovaService runs as
+  LocalSystem, so Windows never shows its "allow this app" prompt and every
+  inbound packet was dropped silently. Four program-based inbound rules,
+  `profile=any`: `Nova Server (TCP)`, `Nova Server (UDP)`, `Nova Echo Relay
+  (TCP)`, `Nova Echo Relay (UDP)` (the relay is TCP-only today). Each is
+  deleted by name before it is added (no duplicates on upgrade) and
+  `[UninstallRun]` deletes all four. **The router rule is unchanged: never
+  forward 48011** — these open only the PC's own firewall.
+- **ViGEmBus 1.22.0 is bundled** (`build-support/fetch-redist.ps1` downloads
+  it into the gitignored `build-support/redist/`, checking SHA-256
+  `89220a78…014c6a` and the Nefarius signature; CI runs it before ISCC; **run
+  it before a local ISCC too**). Setup runs it `/exenoui /qn /norestart` only
+  when `HKLM\SYSTEM\CurrentControlSet\Services\ViGEmBus` is absent; 3010/1641
+  ⇒ `NeedRestart`. Uninstall leaves it (other software uses it). Notice:
+  `licenses/ViGEmBus-BSD-3-Clause.txt`. **The Worker's old MSI auto-installer
+  is gone** — its URL (`v1.22.0.0/ViGEmBusSetup_x64.msi`) was a 404, so it had
+  never worked; the startup prompt-and-download remains as the fallback.
+- **Setup no longer finishes silently on a dead service.**
+  `VerifyServiceStarted` (AfterInstall of `sc start`) waits ≤20 s for
+  NovaService to run, then ≤30 s for a `nova-server.exe` in the installer's
+  own session (the Worker: tray + PIN dialog), and shows which failed.
+- **UAC:** `PrivilegesRequired=admin` was already there, with no
+  `PrivilegesRequiredOverridesAllowed`; now documented as deliberate.
+- **CI-verified (run 50331006029):** static CRT works with every C dependency
+  (aws-lc-sys and audiopus_sys included), so **no vc_redist fallback was
+  needed**. Imports now — nova-server.exe: system DLLs + nova_shim.dll only;
+  nova_shim.dll: advapi32, dxgi, d3dcompiler_47, ole32, kernel32 (delay:
+  nvEncodeAPI64); nova-relay.exe: kernel32, ntdll, ws2_32, advapi32, bcrypt,
+  bcryptprimitives, one api-ms-win-core. Workspace tests pass crt-static.
+  **Not yet run on hardware:** the installer on a fresh PC (ViGEmBus's silent
+  switches, the firewall rules, the start check).
+- **Not bundled, by licence or nature:** VB-CABLE (Echo mic; not
+  redistributable) and Steam Streaming Speakers (the ghost sink; comes with
+  Steam). Without the latter the host's speakers keep playing during a stream.
+
+## 2026-12-17: **Linux port, Phase 6 — gamepads over uinput + the first Linux Preview release** (branch `feat/linux-phase6`)
+
+Phase 5 merged as PR #15 (`a6747b8`). Its CI first failed on a real bug the
+new `nova.log` check caught: the global `NvencCudaPipeline g_pipe`'s
+destructor ran `Close()` at every process exit, and `Close()` asked for the
+CUDA driver unconditionally — on a box without NVIDIA that loaded libcuda at
+exit and printed `[CUDA] libcuda.so.1 is not installed` to stdout, even for
+`nova-server log-path`. `Close()` now looks the driver up only with a context
+(`a2463dd`; shared with Windows' `g_cuda`, same behaviour there).
+
+- **`src/linux/gamepad.rs` — virtual Xbox 360 pads.** One per controller the
+  client plugs in (`activeGamepadMask`, `MAX_PADS` = 4, Windows' number),
+  declared **exactly as the kernel's `xpad` declares a wired 360 pad**: name
+  `Microsoft X-Box 360 pad`, `BUS_USB` 045e:028e version 0x0110, BTN_A…
+  BTN_THUMBR, sticks ±32768 (fuzz 16, flat 128), triggers ABS_Z/ABS_RZ 0..255,
+  d-pad as HAT0X/HAT0Y, **Y axes inverted with a bitwise NOT** (xpad's `~`).
+  That identity is the compatibility story: SDL, Steam Input, Proton and
+  browsers map by vendor/product id, and udev's `ID_INPUT_JOYSTICK` tag hands
+  the signed-in user the event node (`uaccess`). **Do not give it Nova's
+  vendor id** like the keyboard/mouse devices have — a pad nobody recognises
+  needs a mapping nobody has.
+- **Rumble** = uinput force feedback (`FF_RUMBLE`, 16 effects). A thread per
+  pad (`nova-padN-ff`) polls the uinput fd and answers `UI_FF_UPLOAD` /
+  `UI_FF_ERASE` (`UI_BEGIN_*` → `UI_END_*` ioctls) and plays `EV_FF`; the
+  motors' speeds (playing effects summed, saturating; timed effects expire)
+  go to `input::set_rumble_sink` → the Linux Worker → `ControlMsg::Rumble` →
+  the Master's existing fan-out (Moonlight 0x010b, Echo 0xE7). `low` =
+  strong motor, `high` = weak. **The thread must keep answering**: a game's
+  `EVIOCSFF` blocks until it does. SDL changes speed by re-uploading the same
+  id while it plays — handled (speeds change, end time kept). Logs: `🎮
+  uinput: plugged in virtual Xbox 360 controller #N (inputM)`, `📳 uinput: a
+  game is rumbling controller #N`.
+- **Controller mouse mode is live on Linux**: `linux/input.rs` gives
+  `gamepad_mouse::intercept` first refusal on every pad frame, as Windows
+  does; `release_all` (every Deactivate) also calls
+  `gamepad_mouse::stop_session` and `gamepad::unplug_all`. The `Worker-side`
+  dead-code markers for it are gone.
+- **`parse_multi_controller` moved to `input_types.rs`** (verbatim) so both
+  platforms parse the pad packet with one function.
+- **`uinput.rs`** gained absolute axes with ranges, force-feedback bits,
+  `create_with_id`, `sysname()` (`UI_GET_SYSNAME`), and opens `/dev/uinput`
+  read-write (FF requests arrive on it).
+- **DualSense deliberately not done**: motion, touchpad and light bar need a
+  HID device (`/dev/uhid`) and GameStream's pad packet carries none of them —
+  Windows offers only the 360 pad too. It becomes worth doing with Sunshine's
+  controller-arrival / motion / touchpad packets, on both platforms.
+- **Tested:** unit tests (button map, xpad Y inversion, hat, effect
+  bookkeeping, packet parse); live as root in WSL and **as root on CI**
+  (`uinput devices and gamepads`, `NOVA_REQUIRE_EVDEV=1`): a Moonlight packet
+  through `handle_input_packet` plugs a pad whose evdev node reads back
+  045e:028e with every button, FF_RUMBLE, the held button, the inverted Y and
+  trigger values, udev tags it `ID_INPUT_JOYSTICK` (CI), and a "game"
+  uploading, playing, re-uploading, timing out and erasing a rumble effect
+  produces exactly the expected reports. **Not yet played with a real game.**
+- **Linux Preview release:** a GitHub release whose tag is deliberately not
+  `v*` (the CI release job leaves it alone, as with Beta-3), carrying
+  `nova-linux-test.tar.gz` + `SHA256SUMS` from `main`'s CI and a note asking
+  for `~/.config/nova/nova.log` with any issue.
+- **Left for after the first real-world logs:** zero-copy DMA-BUF into NVENC,
+  HDR.
+
+## 2026-12-17: **Linux port, Phase 5 — nova.log, the tray icon, start at sign-in, a per-user install** (branch `feat/linux-phase5`, PR #15)
+
+Phase 4 merged as PR #14 (`71b9bc7`). **Phase 4 streamed on real hardware the
+same day:** the operator booted the Ubuntu 24.04 live USB with **Secure Boot
+off and NVIDIA's proprietary driver installed** and the screen streamed
+cleanly. Not captured: the log (so which encoder `auto` chose is inferred —
+it probes NVENC first — not read), the ghost sink, and audio. That is why
+this phase starts with a log file.
+
+- **`nova.log` (`src/linux/log.rs`, mounted as `crate::debug`).** The host
+  writes `data_dir()/nova.log` (`~/.config/nova/nova.log`; `nova-server
+  log-path` prints it). Windows' design, for Windows' reason: fds 1 and 2 are
+  `dup2`'d onto a pipe (`O_CLOEXEC`, 1 MiB), `nova-log-drain` fills an 8 MB
+  backlog, `nova-log-writer` alone touches the file — **no printing thread
+  ever waits on the disk**. Redirecting the fds, not `println!`, also catches
+  the C++ NVENC shim and FFmpeg in `libnova_vaapi.so`. Differences from
+  Windows: every line in the file starts with local `HH:MM:SS.mmm`; output is
+  still copied to the old stdout (Nova Host's terminal, or the journal under
+  systemd); `flush_log` may ask the pipe `FIONREAD` (Linux does not serialise
+  it behind the blocked read, unlike the 2026-11-15 Windows hang). 16 MB
+  rotation, 2 generations, file mode 0600. Only the host logs to the file;
+  `pin`/`probe`/`browse` print. `linux::main` flushes before exit.
+- **Tray (`src/linux/tray.rs`).** A StatusNotifierItem +
+  `com.canonical.dbusmenu`, **hand-written on the `zbus` 6 already linked**
+  (feature `service` added) — **not `ksni`**: ksni 0.3.9, the newest, is built
+  on zbus 5, so it would have compiled a second D-Bus stack. Icon = `nova.ico`'s
+  BMP entries decoded at run time (no image crate), a green dot while
+  streaming. Menu (ids stable, `Entry`): status line, End Stream (→
+  `ControlMsg::EndSession`), Pair Device…, View Log, Open Log Folder, **Start
+  Nova When I Sign In** (checkbox = the unit's enable link), Clear Paired
+  Devices… (→ `ClearPaired`; refused without a dialog to confirm), Quit
+  (`tray::Request::Quit` ends `host::serve`'s select, exit 0). Dialogs:
+  zenity, else kdialog. **A client's pairing request opens a PIN dialog**
+  (`ControlMsg::OpenPairDialog` → `tray::open_pair_dialog`, one at a time,
+  the PIN goes down the same channel as `nova-server pin`); with no display
+  or dialog tool it prints the `pin` command, as before. Registers with
+  `org.kde.StatusNotifierWatcher` and **re-registers on its NameOwnerChanged**
+  (GNOME restarts extensions at every lock). No watcher / no session bus = a
+  log line, never a failure. `crate::stats` is now fed by the Linux Worker
+  (`session_started` on configure, `sample` once a second, `session_ended`).
+- **systemd user unit (`src/linux/service.rs`).** `nova-server service
+  install|uninstall|status`; `~/.config/systemd/user/nova.service`,
+  `Type=exec`, `ExecStart=` this binary (systemd-quoted), `After=`/`PartOf=`/
+  `WantedBy=graphical-session.target`, `Restart=on-failure`,
+  **`RestartPreventExitStatus=3`**. **Exit 3 = a host already runs for this
+  user** (`service::EXIT_ALREADY_RUNNING`): checked by connecting to
+  `pin.sock` *before* the log opens (so a second start never writes into the
+  running host's log), with the socket lock as the backstop. The tray toggles
+  `enable`/`disable` only — unticking never stops the running host.
+- **Per-user install (`packaging/linux/`).** `nova-setup.sh` now also copies
+  the bundle to `~/.local/lib/nova` (copy + rename, so a running binary is not
+  overwritten in place), links `~/.local/bin/nova-server`, writes **Nova Host,
+  Nova Pair, Nova Log, Nova Probe** launchers there (desktop too, except the
+  probe) each with `[Desktop Action]`s **View Log** / **Open Log Folder**,
+  and asks (default yes) to `service install`, then `try-restart`s the unit
+  so re-running setup from a newer bundle **is** the update. New:
+  `nova-log.sh` (`--folder`, `--follow`), `nova-uninstall.sh` (keeps
+  `~/.config/nova` and the system changes), `nova.png` (the 48 px ICO entry).
+  `nova-host.sh`: unit installed ⇒ `systemctl --user start` + `tail -F` the
+  log (closing the window leaves Nova running); else foreground, and exit 3 ⇒
+  follow the running host's log. No more `nova-host.log` beside the bundle.
+- **Tested:** Linux release build warning-free; nova-server 229 unit tests
+  (+ the logger's child-process test of fds 1/2 and raw-fd stderr reaching
+  the file); `tray_live` on a private `dbus-run-session` bus with a stand-in
+  watcher (registration, `IconPixmap`/`ToolTip`/`Menu`, `GetLayout(0,-1,[])`
+  children decode as `(ia{sv}av)`, `GetGroupProperties`, a Quit click reaches
+  the host); `systemd-analyze verify --user` on the unit; the e2e script now
+  checks `nova.log` too; setup → service → uninstall in a scratch `$HOME` with
+  stubbed `sudo`/`systemctl`. CI runs `tray_live` + the unit check (new step
+  "Tray icon and sign-in unit") and `bash -n` on every bundled script.
+- **Not yet seen on a desktop:** the icon in GNOME's AppIndicator extension
+  or Plasma, the zenity PIN dialog, the unit starting at a real sign-in.
+
+## 2026-12-17: **Linux port, Phase 4 — NVENC on Linux, the ghost sink, click-to-run helpers** (branch `feat/linux-phase4`, PR #14)
+
+Phase 3 merged as PR #13 (`c540d37`). Three pieces, each tested as far as
+this box allows; **none has run on a native Linux desktop yet.**
+
+- **NVENC on Linux through CUDA (v1: shared-memory frames).** `build.rs` now
+  compiles the shim's portable half on Linux (`build_linux_nvenc`: NvEncoder,
+  NvEncoderCuda, nvenc_session, encode_requests, cuda_driver, the new
+  `nvenc_cuda.cpp` and the Linux-only `nvenc_linux.cpp`) straight into
+  `nova-server`, with **libstdc++ linked statically** (`cpp_link_stdlib(None)`
+  + `static:-bundle=stdc++` from `g++ -print-file-name`). CI fails if
+  `libstdc++` appears in `readelf -d`, beside the existing vendor check;
+  `libcuda.so.1` / `libnvidia-encode.so.1` stay `dlopen`'d. NEEDED is now
+  libpipewire, libopus, libgcc_s, libm, libc and `ld-linux-x86-64.so.2`
+  (static libstdc++ pulls the loader in; it is always present).
+  - **`NvencCudaPipeline`** (`nvenc_cuda.{h,cpp}`, portable): CUDA context,
+    `NvEncoderCuda` + `NvencSession`, and an ARGB path for the Worker — the
+    captured frame is copied host→device, then a **hand-written PTX kernel**
+    (no nvcc on the dev box; `.target sm_50`, JIT-compiled by the driver via
+    `cuModuleLoadData`) scales it bilinearly into the encoder-sized picture
+    with black letterbox, optional R/B swap. The picture is held, so a
+    duplicate re-encodes it. **Windows' CUDA exports now use the same class**
+    (`shim.cpp` `g_cuda`); `nvenc_cuda_smoke` and `hwenc_smoke_nvenc` are
+    byte-identical to the Phase 3 baseline, `nvcuda.dll` still not imported.
+  - **NVENC does the RGB→YUV conversion, and it is BT.709 limited range** —
+    measured, not assumed: colour bars encoded through the ARGB path and
+    decoded with PyAV matched BT.709 limited range with **zero error** for
+    H.264, HEVC and AV1 (and with the R/B swap). That is exactly what the
+    session's VUI says, so no colour-description change was needed. Re-check
+    with bars if a driver ever changes it.
+  - **`src/linux/nvenc.rs`** — FFI over `nova_nvenc_*` (`nvenc_linux.cpp`);
+    the encoder **encodes with the wire frame index** (`next_index`), so RFI,
+    LTR acks and repair ranges line up with what the Master sent. A frame
+    larger than the buffer is collected again (`nova_nvenc_copy_last`), never
+    dropped; a failed encode asks for an IDR.
+  - **`RFI_ENABLED` is per encoder now: `encoder::rfi_enabled()`** (Windows:
+    the const, unchanged; Linux: true only on the NVENC backend, set by
+    `host::choose_backend` before the Master starts). Used by `control.rs`,
+    `rtsp.rs` and both lib.rs sites. On NVENC, `queue_repair` goes to the
+    shim's RFI → LTR → IDR ladder; `ControlMsg::LtrAck` reaches it; bitrate
+    changes are `Reconfigure` in place (no keyframe, unlike VA-API's reopen).
+  - **Backend choice:** `[stream] encoder = "auto" | "nvenc" | "vaapi"` (amf /
+    qsv map to vaapi). `auto` probes NVENC first. Log: `🎥 Video: … → NVENC on
+    <GPU> … losses repaired by reference invalidation`. `probe` prints an
+    `✅ NVENC:` or `➖ NVENC:` line; a missing `libnova_vaapi.so` is only fatal
+    (exit 2) when NVENC is unavailable too. Capture offers DMA-BUF only to
+    VA-API (`Capture::start(.., allow_dmabuf)`); NVENC takes shm for v1.
+  - **Verified on the RTX 5070 through WSL** (`/usr/lib/wsl/lib` exposes
+    `libcuda.so.1` + `libnvidia-encode.so.1`): ignored test
+    `nvenc_linux_smoke` (`LD_LIBRARY_PATH=/usr/lib/wsl/lib`) scales a
+    2560x1440 frame to 1080p and passes H.264, HEVC and AV1 — keyframe first,
+    a loss **repaired by RFI** without a keyframe, in-place reconfigure, an
+    oversized frame collected, no DKIF. A real desktop needs NVIDIA's driver,
+    which a Secure Boot live USB usually cannot load.
+  - **Next for NVENC:** zero-copy (import the portal's DMA-BUF into CUDA),
+    HDR, and a native-desktop run.
+- **PipeWire ghost sink (`src/linux/audio.rs`).** With `host_audio = false`
+  (Moonlight's default) the audio thread creates a `support.null-audio-sink`
+  node `nova_ghost_sink` on its own connection (`object.linger = false`, so
+  it dies with Nova), sets the session manager's `default` metadata key
+  `default.configured.audio.sink` to it (previous value saved to
+  `data_dir()/audio_default_before_stream`), captures **the ghost's monitor
+  by name** (`target.object`), and restores the previous value at session
+  end. `heal_default_output()` runs at host start and restores a leftover
+  after a crash. No session manager ⇒ a warning and the old behaviour (host
+  keeps playing). Logs: `🔇 Audio: the host's speakers are muted …`, `🔊
+  Audio: the host's default output is back`. **Tested against a real
+  PipeWire + WirePlumber** (unpacked into a user dir in WSL, no sudo): the
+  ignored test `ghost_sink_live` checks the swap, that WirePlumber's
+  effective `default.audio.sink` follows it, Opus packets from the monitor,
+  the restore, the crash heal and `host_audio = true`. **CI runs it** in a new
+  Linux step (pipewire + wireplumber under `dbus-run-session`).
+- **Click-to-run bundle helpers** (`nova-server/packaging/linux/`, packed by
+  `package_linux_test.sh`): `nova-setup.sh` (installs missing libva2 /
+  libva-drm2 / mesa-va-drivers / intel-media-va-driver / zenity via apt,
+  prints the command on dnf/pacman/zypper; installs the uinput rule + module;
+  adds **Nova Host**, **Nova Pair** (zenity PIN dialog) and **Nova Probe**
+  `.desktop` launchers to the app grid and the desktop, marked trusted; runs
+  the probe), `nova-host.sh`, `nova-pair.sh`, `nova-probe.sh`,
+  `nova-term.sh` (each script reopens itself in the desktop's terminal when
+  started without one), and `Nova Setup.desktop` (`Exec=sh -c … %k`, launch
+  verified with `gio launch` from a path with a space). README-test.txt leads
+  with "the quick way": extract, right-click `nova-setup.sh` → *Run as a
+  Program* (GNOME Files does not launch `.desktop` files from a folder).
+
+## 2026-12-17: **Linux CONFIRMED ON REAL HARDWARE** — the test bundle streamed from an Ubuntu 24.04 live USB
+
+The CI-built `nova-linux-test.tar.gz` (branch `feat/nvenc-split`, glibc 2.39
+floor) ran end to end on the dev box booted from an **Ubuntu 24.04.5 LTS
+Desktop live USB** (GNOME, Ubuntu's default desktop), Ryzen 7 9800X3D with the
+**Radeon iGPU enabled in the BIOS**. Operator-confirmed:
+
+| Piece | Result |
+|---|---|
+| VA-API encode, AMD `radeonsi` on `renderD129` | ✅ H.264 + HEVC probed and streaming (no AV1: this iGPU has no AV1 encoder) |
+| ScreenCast portal **v5** | ✅ approved once; the `restore_token` was saved and reused |
+| PipeWire audio capture → Opus | ✅ |
+| `/dev/uinput` keyboard + mouse | ✅ after `60-nova-uinput.rules` + `udevadm control --reload` / `trigger` |
+| Pairing via `nova-server pin <PIN>` | ✅ |
+| Live stream | ✅ "worked great" |
+
+- **The live ISO lacks three runtime packages** that a normal install usually
+  has: `libva2`, `libva-drm2`, `mesa-va-drivers`. `test-probe.sh` named all
+  three (its per-line `ldd` / VA-API hints) and after `sudo apt install` of
+  them `libnova_vaapi.so` resolved cleanly. Documented in the bundle README
+  and the repo README's Linux section; **not** worked around by bundling them
+  (the `.so` must stay linked to the system libva and the system's driver).
+- **Still unproven on hardware:** Intel (`iHD`), KDE Plasma, AV1 on Linux,
+  which capture path the session negotiated (DMA-BUF LINEAR vs shm — the log
+  says; not captured this time), and anything NVIDIA on a native desktop (the
+  5070 ran under nouveau, which has no encode; NVENC-on-Linux landed in
+  Phase 4 above and has run only through WSL).
+
+## 2026-12-17 (evening): **Linux port, Phase 3 — the `shim.cpp` NVENC split (Windows first) + a Linux test bundle** (branch `feat/nvenc-split`)
+
+Phase 2 merged as PR #12 (`eb8ed25`). **The NVENC session no longer knows
+where its pictures come from.** Everything Nova decides about an NVENC
+session moved out of `shim.cpp`, verbatim (same settings, same log lines),
+into files that compile on Linux too:
+
+- **`shim/nvenc_session.{h,cpp}` — `NvencSession`**: Sunshine's recipe, the
+  DPB tiers (`dpb_depth_for_geometry`), the intra-refresh tiers, LTR, AQ and
+  preset, the RFI → LTR → IDR ladder (`RepairWithoutKeyframe`,
+  `RetireReferencesNewerThanLtr`), per-frame picture parameters, HDR SEI,
+  `Reconfigure`. It talks to the SDK's device-agnostic **`NvEncoder` base
+  class** and owns the adapter. `kNovaVbvFrames` (4) lives here; AMF/QSV read
+  it through shim.cpp's `kVbvFrames`.
+- **`shim/encode_requests.{h,cpp}` (`nova::`)**: the forced-IDR flag, the
+  repair queue (`QueueRepair` / `DrainRepairQueue(alreadyIdr, ladder)`), the
+  fallback-IDR counter and the last-encoded / last-IDR indices, shared by
+  NVENC, AMF and QSV. AMF/QSV drain with **no ladder**, which is how they get
+  "every repair is an IDR" (the 250 ms repair gate is unchanged).
+- **Two input adapters, both thin**: `NvEncoderD3D11` (capture path,
+  unchanged) and the new **`shim/NvEncoder/NvEncoderCuda.{h,cpp}`** (pitched
+  device memory in a CUDA context, host or device uploads). **CUDA is never
+  linked**: `shim/cuda_driver.{h,cpp}` loads `nvcuda.dll` / `libcuda.so.1`
+  at run time and declares the dozen driver-API entry points it uses. On
+  Linux `NvEncoder.cpp::LoadNvEncApi` now `dlopen`s `libnvidia-encode.so.1`
+  (Windows path byte-identical; still delay-loaded). CI also fails if
+  `nova_shim.dll` ever imports `nvcuda.dll`.
+- **shim.cpp** keeps the D3D11 conversion, `InitEncoder` (builds
+  `NvEncoderD3D11` + `NvencSession`, registers the bench recon texture through
+  a callback), `EncodeFrame` (convert → `Encode` → `DeliverNvencPackets`) and
+  every export, same names and signatures. New exports: `NvencCudaAvailable`,
+  `OpenNvencCuda`, `NvencCudaEncodeHostFrame`, `CloseNvencCuda`;
+  `ReconfigureBitrate`, `RequestIdrFrame`, `QueueRepair` and the recovery
+  queries work on whichever adapter is open (only one session at a time).
+- **Verified on the RTX 5070**: `hwenc_smoke_nvenc` output is **byte-identical**
+  to the pre-split baseline (every IDR/P size, first bytes, AV1 probe) and its
+  log differs only in the PID; `encode_bench` passes with every size,
+  PSNR and convergence figure identical to the baseline (its timing tables
+  were not comparable: the installed host was streaming on the same NVENC);
+  new ignored test **`nvenc_cuda_smoke`** passes H.264/HEVC/HEVC HDR10/AV1
+  from host NV12/P010 (keyframe first, IDR on demand, a frame-100 loss
+  **repaired by RFI** through the CUDA adapter, reconfigure, no DKIF;
+  2.6-2.7 ms/frame upload + encode). The portable files pass
+  `g++ -fsyntax-only` on Linux. Guardrails untouched: P1, AQ off,
+  `intra_refresh = true`, `StaticRefine::MAX_FULL_RATE = 60`.
+- **Not yet done:** a Linux NVENC Worker backend (CUDA import of the portal's
+  DMA-BUF, `RFI_ENABLED` per backend), and building the shim's portable half
+  on Linux at all — `build.rs` still builds nothing off Windows.
+
+**A Master race CI found on this branch (fixed, shared Windows + Linux code).**
+An Echo session could be granted, its path open, and **zero frames** reach the
+client: `media_supervisor` drops frames until it learns the client's video
+target and then refuses to open the stream on a P-frame, and both opening IDRs
+(the encoder's first frame, the one after the config hold) go out within a
+frame or two — a client whose first ping lands later had both dropped, and
+under an infinite GOP nothing ever opened the stream. Real clients re-request
+keyframes, which hid it. `OpeningIdr` (lib.rs) now asks the Worker for an IDR
+whenever it drops a P-frame for want of one, at most every 250 ms (log:
+`🔑 Master: the client's stream has no opening IDR yet`). On Windows this can
+add one IDR at a Moonlight session's start.
+
+**Linux test bundle.** `.github/scripts/package_linux_test.sh` assembles
+`nova-linux-test.tar.gz` (nova-server, libnova_vaapi.so, `test-probe.sh`,
+`60-nova-uinput.rules`, README, `BUILD-INFO.txt` with the glibc floor and
+NEEDED lists, SHA256SUMS); the CI Linux job builds it on **ubuntu-24.04
+(glibc 2.39 floor)** and uploads artifact `nova-linux-test`. **Do not build
+the bundle in the dev box's WSL** — it is Ubuntu 26.04 (glibc 2.43).
+`nova-server/packaging/linux/test-probe.sh` is POSIX sh (dash-tested):
+bundle, `ldd` per binary with per-distro package hints, render nodes and their
+kernel driver, VA-API drivers, then `nova-server probe` as PASS/FAIL lines;
+exit codes mirror `probe` (0 READY, 1 test pattern, 2 cannot run). On the dev
+box, Linux VA-API needs the **Radeon iGPU enabled** — nouveau has no encode
+and NVENC-on-Linux is not wired yet.
+
+## 2026-12-17 (later): **Linux port, Phase 2 — a real Worker: portal capture, VA-API, uinput, PipeWire audio** (branch `feat/linux-phase2`)
+
+**Superseded the same day: Phase 2 ran on real hardware (AMD radeonsi, GNOME,
+Ubuntu 24.04.5 live USB) — see the top Linux section.** As written at the time:
+Phase 1 merged as PR #11 (`4c74086`). **Nothing in this phase has run on
+real Linux hardware**: there is still no Linux box, WSL has no `/dev/dri`, no
+portal and no uinput access. What is proven is that it builds warning-free,
+its unit tests pass (nova-server 221 on Linux), `libnova_vaapi.so` loads and
+passes its ABI check, the host falls back to the test pattern by itself when
+hardware is missing (CI asserts it), and Windows is untouched (249 tests, the
+NVENC delay-load intact). Treat the first run on a KDE/GNOME machine with an
+AMD or Intel GPU as the real test; `nova-server probe` is where to start.
+
+- **`fake_worker.rs` became `linux/worker.rs`** (`git mv`): `Backend::
+  {TestPattern, Vaapi}`, chosen once by `host::choose_backend()` before the
+  Master starts. `NOVA_CAPTURE=test-pattern` forces the pattern; **any**
+  failure (no library, no render node, no H.264 encoder, no portal, the
+  permission dialog declined) falls back to it, so a host always comes up.
+  The Vaapi session streams black until capture is live, then runs the real
+  `QosController`, `StaticRefine` and `StillKeyframe` from lib.rs (their
+  `Worker-side` markers are gone, with those on `EncoderConfig`, the bitrate
+  atomics and `qos.rs`).
+- **`linux/portal.rs`** (zbus 6, tokio, no futures crate): ScreenCast
+  `CreateSession → SelectSources → Start → OpenPipeWireRemote`, one monitor,
+  embedded cursor when offered, `persist_mode = 2` with the `restore_token`
+  saved to `data_dir()/screencast_restore_token`. The first run with no
+  token asks **interactively at host start** (the dialog appears on the
+  Linux desktop, 120 s); later starts are silent. Request paths are
+  predicted and subscribed before the call, as the portal docs require.
+- **`linux/capture.rs`** (pipewire 0.10, thread `nova-pw-video`): offers
+  DMA-BUF **LINEAR only** (the one modifier every driver both exports and
+  imports) and shm BGRx/BGRA/RGBx/RGBA as the fallback. A DMA-BUF buffer is
+  held until the last `Arc<Frame>` drops and is then re-queued through the
+  PipeWire loop's channel; shm frames are copied and re-queued at once.
+- **`nova-server/vaapi/`** — `nova_vaapi.{c,h}` + `exports.map` + `build.sh`
+  (pinned FFmpeg 7.1.6, checksum-verified, configured with only the
+  h264/hevc/av1 VA-API encoders, linked statically into the `.so`). The C
+  ABI is 9 `nova_vaapi_*` functions (ABI 1); FFmpeg's symbols are hidden.
+  `probe` reads `vaQueryConfigEntrypoints` per codec plus VPP (scaling /
+  RGB→NV12 on the GPU). **`linux/vaapi.rs` dlopens it**: `$NOVA_VAAPI_LIB`
+  → beside the exe → `../lib/nova/` → the bare name; the render node is
+  `$NOVA_RENDER_NODE` or the `/dev/dri/renderD*` with the most codecs.
+  `nova-server`'s own NEEDED: libpipewire, libopus, libgcc_s, libm, libc —
+  **never libva/libcuda/libnvidia-encode** (CI). The `.so` NEEDS only
+  libva, libva-drm, libm, libc and the loader, and CI checks its exports.
+- **Repairs are IDR-only, as with AMF/QSV**: `linux/encoder.rs`'s `IdrGate`
+  defers a repair landing within 250 ms of the last IDR (never drops it;
+  forced IDRs are never delayed; the first IDR does not start the clock).
+  FFmpeg's VA-API encoders emit rate control only with IDRs, so **a bitrate
+  change reopens the encoder (= an IDR)**: `BitratePolicy` applies a cut at
+  once and holds a raise until an IDR is due anyway or 10 s have passed.
+  `RFI_ENABLED` stays false.
+- **Codec ceiling is now runtime on Linux**: `encoder::codec_mode_ceiling()`
+  (Windows: the const `0x1301`, unchanged) is an atomic set from the probed
+  GPU (`0x1` always, `0x100` HEVC, `0x1000` AV1). `/serverinfo` uses it, and
+  `echo/session.rs` grants an Echo codec only inside it. **SDR only** on
+  Linux for now (`hdr = false` in every grant).
+- **Input (`linux/uinput.rs`, `keymap.rs`, `input.rs`)**: three uinput
+  devices — keyboard, relative mouse (hi-res wheel), absolute pointer
+  (0..65535, a tablet, not a touchscreen) — created lazily on the first
+  packet. VK → evdev table in `keymap.rs`. Pads and touch are dropped with
+  one log line each (gamepad is the next input step). Access needs
+  `nova-server/packaging/linux/60-nova-uinput.rules` (`uaccess`).
+- **Audio (`linux/audio.rs`, thread `nova-pw-audio`)**: PipeWire
+  `stream.capture.sink` monitor of the default output, F32 48 kHz stereo →
+  the same Opus settings as Windows → `MediaMsg::AudioFrame`. Unlike
+  Windows there is **no ghost sink**: the host keeps playing out loud.
+- **`nova-server probe`** reports library / GPU / portal / uinput. Exit 0 =
+  hardware mode available, 1 = test pattern, 2 = the library is missing or
+  its ABI check failed.
+- **CI (Linux job)** adds `libopus-dev`, builds `libnova_vaapi.so` (the
+  FFmpeg build is cached — the one cache in the workflow, allowed because
+  this job produces no release artifact), checks its NEEDED + exports, runs
+  `probe` (exit 1 expected), creates the real uinput devices when the runner
+  has `/dev/uinput`, and the e2e script asserts the test-pattern fallback.
+- **WSL tip:** the Windows checkout is CRLF, so run `.github/scripts/*`
+  through `tr -d '\r'` first; WSL has no `ffmpeg` binary for the decode step.
+
+**Next (Phase 3):** run it on real KDE/GNOME hardware (AMD + Intel) and fix
+what that finds; then uinput gamepads (Xbox/DualSense), a ghost sink for
+audio, HDR, the tray/`systemd --user` unit, and NVENC-on-CUDA after the
+Windows `shim.cpp` split.
+
+## 2026-12-17: **Linux port, Phase 1 — the real Master runs on Linux, fed by a test-pattern Worker** (branch `feat/linux-phase1`)
+
+Phase 0 (below) merged as PR #10. Phase 1 runs the **same Master code** the
+Windows service runs — `start_master_network`, `session_watcher`,
+`control_supervisor`, `media_supervisor`, pairing, RTSP, ENet control, RTP,
+mDNS, Echo RPC — in one Linux process, joined to an in-process **fake Worker**
+over the real Unix-socket IPC (not `tokio::io::duplex`: the point was to prove
+the transport too). **Windows behaviour is unchanged**: the Master items were
+un-gated, not rewritten, and every Windows test and the delay-load check pass.
+
+- **The crate-wide Linux `allow(dead_code)` is gone.** What the Linux Worker
+  still owes is marked item by item with
+  `#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: …` —
+  **grep that string for the Linux Worker's to-do list**, and delete each
+  marker as the real capture/encode Worker starts calling the item. The
+  `readelf -d` CI gate now checks a ~10 MB binary that links the whole
+  protocol core (NEEDED: libgcc_s, libm, libc only).
+- **`src/linux/host.rs`** (Master + PIN socket + Worker adoption),
+  **`src/linux/fake_worker.rs`** (`WorkerReady` → `WorkerCapabilities`,
+  honours `ConfigureStart`/`RequestIdr`/`InvalidateRefFrames`/
+  `SetDisplayMode`/`Deactivate`, injects input through the Linux input twin),
+  **`src/linux/test_pattern.rs`** (a hand-written H.264 Constrained Baseline
+  encoder: grey I_16x16 background + a bouncing block of I_PCM tiles, P_Skip
+  elsewhere — no codec library, decodes in FFmpeg with `-xerror`).
+- **Shared pieces moved, re-exported in place:** `audio_tx.rs`
+  (`AudioTxState`, AES-CBC), `input_types::is_gamepad_packet`,
+  `ipc::WorkerStream` (NamedPipeServer / UnixStream), `config::data_dir()`
+  (Windows: exe dir, unchanged; Linux: `$NOVA_DATA_DIR` → `$XDG_CONFIG_HOME/nova`
+  → `~/.config/nova`, mode 0700 — pairing's store lives there too).
+- **Linux offers H.264 SDR only** until a real encoder exists:
+  `encoder::CODEC_MODE_CEILING` is `0x1301` on Windows, `0x0001` on Linux, and
+  `echo/session.rs validate` grants H.264 SDR whatever an Echo client asks.
+  Linux drops the input-helper channel (no secure desktop) and has no mic
+  passthrough yet.
+- **CLI:** `nova-server` (host), `nova-server pin <PIN> [NAME]` (answers a
+  pairing request through `$XDG_RUNTIME_DIR/nova/pin.sock`, peer-UID checked —
+  the Linux stand-in for the tray PIN dialog), `nova-server browse [secs]`
+  (mDNS check for `_nvstream` + `_echo`), `--version`, `--help`. SIGINT/SIGTERM
+  stop cleanly and release UPnP mappings.
+- **CI end to end** (`.github/scripts/linux_e2e.sh`, Linux job): starts the
+  host, sees both mDNS records, pairs `echo-client` through the PIN socket,
+  streams an Echo session (`echo-client stream --dump`), runs a stdlib-only
+  Moonlight-protocol client (`gamestream_smoke.py`: HTTPS serverinfo, launch,
+  full RTSP, RTP reassembly — first frame IDR with index 1, ≥80% of frames),
+  decodes both dumps with `ffmpeg -xerror` (`check_test_pattern.py`: the block
+  is there and moves), then SIGTERM. `echo-client stream` gained `--dump`.
+
+**Next (Phase 2):** the real Worker — portal/PipeWire capture into the VA-API
+(`libnova_vaapi.so`, dlopen'd) encoder, removing the `Worker-side` markers as
+it goes; then uinput, PipeWire audio, tray/systemd.
+
+## 2026-12-16 (late): **Linux port, Phase 0 — the protocol core builds and tests on Linux** (branch `feat/linux-phase0`)
+
+**Decisions (operator, 2026-12-16):** VA-API through a minimal FFmpeg
+(VA-API encoders only) inside a `dlopen`'d `libnova_vaapi.so`, behind the
+shim's `NovaHwEncoder` seam (IDR-only repairs under the existing 250 ms gate);
+NVENC on Linux via CUDA after the `shim.cpp` NVENC split is done **on Windows
+first**; KDE Plasma + GNOME (Wayland, portal capture) first, gamescope/SteamOS
+later via KMS; ONE process on Linux (Master tasks + Worker thread), with only a
+small `CAP_SYS_ADMIN` `nova-kms` helper passing DMA-BUFs over `SCM_RIGHTS`.
+No Linux test box yet, so **the bar is CI on `ubuntu-24.04`**.
+
+**What Phase 0 did:** pairing, RTSP, ENet control, RTP + FEC, QoS, Echo, UPnP
+and IPC now compile and pass their tests on Linux (190 tests). Windows
+behaviour is unchanged (same 267 test functions, delay-load check intact). The layout, which
+`nova-server/src/linux/mod.rs` documents in full:
+- **Neutral types moved out, re-exported in place:** `encoder_state.rs`
+  (Codec, EncoderConfig, bitrate/congestion/storm atomics, AV1 offer),
+  `input_types.rs` (ControllerInput, MouseButton), `tray_types.rs` (TrayCmd,
+  TrayAction); `DEFAULT_BUG_REPOSITORY` now lives in `config.rs`. Every
+  `crate::encoder::X` / `input::X` / `tray::X` path is unchanged on Windows.
+- **Linux twins at the same crate path** (`#[path]` in `lib.rs`):
+  `src/linux/{encoder,input,tray,wol,mic}.rs`, stubs today. **Linux
+  `RFI_ENABLED` is `false`** (VA-API has none; must become per-backend when
+  NVENC-on-CUDA arrives).
+- **Mostly-neutral files gated item by item:** `app_launcher.rs`, `rtp.rs`
+  (send-thread priority), `ipc.rs`, `lib.rs` (the Master/Worker/`run()` loops
+  are `#[cfg(windows)]`; StaticRefine, StillKeyframe, SendDropLog,
+  detach-grace, frame-deadline logic and their tests stay portable). Linux has
+  a crate-level `allow(dead_code)` **until the Linux Master calls the core —
+  remove it then.**
+- **`ipc.rs` Unix transport:** sockets in `$XDG_RUNTIME_DIR/nova`
+  (fallback `<tmp>/nova-<uid>`), adopted only if a real dir, owned by us,
+  mode `0700`; peer UID checked on every accept (`SO_PEERCRED`); one Master
+  per dir by `flock` (stale sockets reclaimed safely, a live Master never
+  stolen — no probe connection). `send_*`/`recv_*` were already generic.
+- **Build:** `windows`, `vigem-client`, `tray-icon`, `audiopus` are
+  `cfg(windows)` deps; Linux adds only `libc` (already in the lockfile).
+  `build.rs` builds nothing off Windows. The Linux binary prints that it has
+  nothing to host and exits 1 (`--version` exits 0).
+- **CI `linux` job** (independent of the release): installs the PipeWire, DRM,
+  VA-API, libclang and cmake headers for later phases, runs
+  `cargo test -p nova-core -p nova-server`, builds release, and **fails if
+  `readelf -d` shows `libnvidia-encode`, `libcuda` or `libva*` as NEEDED**:
+  the Linux twin of the NVENC delay-load rule. Vendor runtimes are `dlopen`'d.
+- **Local Linux checks:** WSL Ubuntu on the dev box has rustup (no sudo); use
+  `CARGO_TARGET_DIR=$HOME/nova-linux-target` and `cargo +1.96.0` against the
+  `/mnt/c` checkout.
+
+**Next (Phase 1):** run the Master on Linux with a fake test-pattern Worker
+joined by `tokio::io::duplex`, to prove pairing/mDNS/RTSP/Echo end to end.
+
+## 2026-12-16 (later): **AMD AMF + Intel VPL encoders** (AMF CONFIRMED on hardware, VPL awaiting hardware) + **Nova 2.0 is back on**
+
+**Status first.** Nova 2.0 (multi-seat concurrent Windows sessions with
+VirtualHere USB isolation) is back on, alongside the longer-term Sovereign OS /
+Aetherion work. **The repo split below is ON HOLD** until Beta-2 has been tested
+on the Xbox and multi-vendor GPU support has shipped. The checklist is approved;
+do not start it early.
+
+**Both follow-up gaps closed (2026-12-16, `ddf3c55`, merged to `main` as `0fde6d3`): AV1 is
+advertised only when the encoder GPU is probed and can encode it, and AMF/QSV
+repair keyframes are rate-limited. NVENC verified by the smoke test; the AMF/QSV
+halves are compile- and logic-verified only (the Radeon iGPU stays disabled, no
+Intel GPU).** Details in the two "Limits" bullets below.
+
+**SHIPPED as GitHub Release `Beta-3` (2026-12-16, Latest), built from `main`
+`0fde6d3` (PR #9 merge; branch deleted).** Tag deliberately NOT `v*`, so the
+CI release job leaves the hand-written notes and checksums alone. Assets:
+`Nova_Setup.exe` (Inno Setup 7, `ISCC /Odist\beta-3 /FNova_Setup nova.iss`,
+SHA-256 `246249472aefdc42b7a7c5244c909147e4510b09d7d161fef5880d2bd4f13663`),
+`echo-android-v0.1.apk` (byte-identical to Beta-2's; no Android change since
+`a7c4e90`; SHA-256 `d1bafa34717d5bbecc01bc8957d528aaac804c120fdff5a340352dfde77134f2`)
+and `SHA256SUMS.txt`; staging copy in `dist/beta-3/` (gitignored). The notes
+carry no hardware-coverage disclaimers by the operator's choice and point users
+at the tray's **Report an Issue…** instead, so **the honest coverage record
+lives here, not in the notes**: VPL has never run on hardware, and the AMF/QSV
+repair gate + H.264 two-reference fix are not hardware-measured. **Deployed
+live on the dev box** the same evening (`deploy.ps1 -SkipBuild`; previous pair
+kept as `*.hotpatch-20261216-204541`): `🎛️ Encoder GPU: … RTX 5070`,
+`🎞️ AV1 probe (NVENC): the encoder GPU encodes AV1`, Master `av1=true` →
+`AV1 is now offered (0x1301)`. The Radeon iGPU is visible with its AMF runtime
+and `auto` still picks NVENC. Multi-vendor has shipped, so the remaining gate
+on the repo split is the Beta-2 Xbox test.
+
+**What landed (`464c4cf`; merged to `main` via PR #9, released as Beta-3; deployed to the dev box, running `auto` = NVENC):** `[stream] encoder =
+"auto" | "nvenc" | "amf" | "qsv"` (default `auto`). **The NVENC path is
+unchanged** (preset, AQ, intra-refresh tiering, LTR/RFI, `StaticRefine`); the
+smoke test below re-runs it as the control.
+
+- **`nova_shim.dll` delay-loads `nvEncodeAPI64.dll`** (`/DELAYLOAD` +
+  `delayimp.lib`). Before this, Nova could not START on a PC without an
+  NVIDIA driver. `NvencRuntimeAvailable()` (LoadLibraryEx from System32) guards
+  every NVENC entry, because a missing delay-loaded DLL raises an SEH exception
+  that `/EHsc` cannot catch (`InitEncoder` returns -30). **Rule: never add a
+  static import of a vendor runtime to the shim.** CI checks this with dumpbin,
+  and the CI NVENC stub is gone (the test executables now start with no GPU
+  runtime at all).
+- **`src/gpu.rs` picks the adapter before the ONE D3D11 device is created**
+  (`WgcCapturer::create_d3d11_device` → `gpu::encoder_adapter()`). Capture and
+  encode share that device, so the backend is decided when the adapter is chosen;
+  `Encoder::new` then reads the device's vendor (0x10DE / 0x1002 / 0x8086).
+  `auto` = adapter 0 if its runtime is installed, else NVIDIA → AMD → Intel. An
+  explicit preference that cannot be met falls back to `auto` and logs why.
+  Logs: `🖥️ GPU i …`, `🎛️ Encoder GPU: …`. Adapter 0 keeps the original
+  device-creation call byte for byte. Cross-adapter capture works: WGC delivers
+  on any device, and DDA already copies through the CPU.
+- **Shim:** the colour conversion is shared, split out of `InitColorConversion`
+  and `EncodeFrame` into `SetConversionGeometry`, `InitConversionPipeline` and
+  `ConvertFrameIntoEncoderInput` (code moved, not changed). AMF and QSV live
+  behind `hwenc.h`'s `NovaHwEncoder` (`amf_encoder.cpp`, `vpl_encoder.cpp`) and
+  the exports `OpenHwEncoder`, `HwEncodeFrame`, `HwReconfigureBitrate`,
+  `CleanupHwEncoder` and `HwEncoderRuntimeAvailable`. Both new backends use CBR
+  with a 4-frame VBV and no filler, an infinite GOP, one reference, an
+  intra-refresh sweep about every 2.5 s, BT.709 limited range for SDR and
+  BT.2020 PQ full range with mastering-display and CLL metadata for HDR10, and
+  IDR on demand.
+- **AMF:** vendored MIT headers (`shim/third_party/amf`, v1.5.3), with
+  `amfrt64.dll` loaded at run time. Input is wrapped zero-copy with
+  `CreateSurfaceFromDX11Native`, using ULTRA_LOW_LATENCY usage.
+- **VPL:** the libvpl 2.17 dispatcher is compiled from source by `build.rs` (no
+  Intel SDK needed) and finds the GPU runtime itself. Input goes through
+  `ImportFrameSurface` (API 2.10+), with `WriteIVFHeaders` OFF for AV1 (the
+  same IVF trap as NVENC AV1, 2026-07-11). Older Media-SDK-only iGPUs are refused
+  with a log line.
+- **Limits, stated honestly:**
+  - AMF and QSV have no RFI or LTR, so every repair is an IDR (`DrainRepairQueue`
+    falls through, and the IDR fallback is still charged as congestion).
+    **Closed 2026-12-16 — repair IDRs are rate-limited** in `HwEncodeFrame`:
+    a QUEUED repair arriving within `kHwRepairIdrMinGapMs` (250 ms = the storm
+    gate's 4/s) of the previous IDR is deferred, never dropped — it stays in the
+    queue, later reports merge into it, ranges the next IDR supersedes are
+    dropped as stale. **Only the repair queue is gated**; `g_force_idr`
+    (session start, rebinds, explicit client keyframe requests — already
+    storm-gated in the Master — and the Master's mandatory IDR after a config
+    hold) is never delayed, since some of those follow frames the client never
+    received. The session's first IDR does not start the clock. Logs: `⏳ AMF:
+    repair keyframe deferred`, `🔑 AMF: deferred repair keyframe sent … after N
+    frame(s)`. NVENC's `EncodeFrame` is untouched.
+    **The intra-refresh sweep stays Echo-only on AMF/QSV**, the NVENC rule of
+    2026-10-12 (Moonlight asks for an IDR on every loss; the sweep only paints
+    a line). Audit found one real misconfiguration: **AMF H.264's
+    `IntraRefreshNumMBsPerSlot` needs `MaxOfReferenceFrames > 1`** (AMD's
+    H.264 API doc), so with one reference the sweep was accepted and never ran
+    — H.264 now uses 2 references when the sweep is on. Both backends now log
+    the sweep the session ACCEPTED (AMF `GetProperty`, VPL `GetVideoParam`)
+    instead of repeating the request. AMF AV1 stripes are documented only as
+    "how many stripes in a frame": kept at one per 64-px row, i.e. a ~0.3 s
+    cycle at 4K120, faster than NVENC's 2.5 s; untuned without AV1-capable VCN.
+  - **AV1 is advertised only when probed — closed 2026-12-16.** Shim export
+    `ProbeEncodeCodec(backend, device, codec)` opens a throwaway session:
+    NVENC `nvEncGetEncodeGUIDs`, AMF `CreateComponent` + a 720p ULL `Init`,
+    VPL `MFXVideoENCODE_Query`. The **Worker** probes its encoder device
+    (`encoder::probe_av1_encode`) and reports `av1_encode` as a trailing byte on
+    `ControlMsg::WorkerCapabilities` (absent = false); the **Master** stores it
+    (`encoder::set_av1_encode_supported`). `0x1301` is now a CEILING:
+    `/serverinfo` serves `encoder::advertised_codec_modes(0x1301)`, RTSP
+    DESCRIBE emits `a=rtpmap:98 AV1/90000` only when supported (Sunshine
+    parity), and an Echo AV1 request is granted HEVC (clients build their
+    decoder from the grant). **Unknown = not offered**, so a client asking
+    before the Worker reports gets HEVC. The monolithic `run()` probes its own
+    device. Logs: `🎞️ AV1 probe (NVENC): …`, `🎞️ AV1 is now offered …`,
+    `🧩 Master: worker capabilities — … av1=true`. The smoke test asserts the
+    probe agrees with whether the AV1 session actually opened (RTX 5070:
+    `Some(true)`, opened).
+  - **AMF is confirmed on real hardware** (2026-12-16, Ryzen 7 9800X3D Radeon
+    iGPU, 2 CUs, Adrenalin 32.0.21045, `amfrt64` v1.4.37). Smoke test at
+    1080p120: H.264 5.4 ms, HEVC 5.2 ms, HEVC HDR10 6.0 ms per frame; AV1 is
+    `AMF_CODEC_NOT_SUPPORTED` on this iGPU. **Live:** an Echo/Xbox 4K120 HEVC
+    HDR10 session at ~67 Mbps ran with zero stalls and zero errors, but peaked at
+    **~50-55 fps** under motion (the iGPU's 4K encode cost, est. 18-20 ms/frame).
+    Recommend up to **4K60 / 1440p120** on this class of iGPU. Cross-adapter
+    capture worked: the VDD desktop was captured by WGC on the AMD device.
+    Removing `encoder = "amf"` put `auto` back on the RTX 5070
+    (`🎛️ Encoder GPU: system default adapter ("NVENC" …)`).
+  - **Intel VPL has not run on hardware** — no Intel GPU on the dev box.
+- **Smoke test** (ignored, release build): `cargo test -p nova-server --release
+  --lib --locked hwenc_smoke -- --ignored --nocapture --test-threads=1` runs
+  `hwenc_smoke_{nvenc,amf,qsv}`. Each encodes H.264, HEVC, HEVC HDR10 and AV1 at
+  1080p120, then checks the first-frame keyframe, an IDR on demand at frame 60,
+  a reconfigure, and no `DKIF` in AV1; it also checks the AV1 probe against the
+  AV1 open and, on AMF/QSV only, that a repair queued at frame 62 is deferred
+  and lands as the IDR on frame 64 after a 300 ms pause. **NVENC passes on the
+  RTX 5070** (re-run 2026-12-16 after the probe/gate change: P1, AQ off, the IR
+  tiers and every codec unchanged).
+
+## 2026-12-16: **The still-screen keyframe needs real motion** (deployed, Xbox test owed) + **the repo split (now on hold, see above)**
 
 **Symptom:** on a 4K120 HDR10 Echo/Xbox session the picture periodically
 went soft, "as if the signal got weak", then sharpened again. **Measured
@@ -126,7 +823,7 @@ per session, each one second after motion stops, not one every 10 s.
 **Signature to recognise:** `🧊` lines at a steady 10 s cadence with
 `🎞 Encoder output` at ~10-30 Kbps between them.
 
-**Roadmap: Nova and Echo become separate repositories.** Echo's clients
+**Roadmap: Nova and Echo become separate repositories** (on hold, see the section above). Echo's clients
 (`echo-xbox` + `xbox/`, `echo-android` + `android/`) move to their own repo so
 the Microsoft Store package builds from a tree that contains no host code,
 service, drivers or SYSTEM-level components, and so the host can grow toward

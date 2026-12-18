@@ -23,8 +23,17 @@
 //   <UserId> scoped to the installing account and a 5-second startup delay
 //   so DWM/WGC have time to initialise before Nova binds its capture session.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+// Linux (Phase 0): everything below `main` is the Windows deployment model
+// described above, and is gated to it. The Linux entry point is
+// `nova_server::linux::main`.
+#[cfg(target_os = "linux")]
+fn main() {
+    std::process::exit(nova_server::linux::main());
+}
+
+#[cfg(windows)]
 fn main() {
     // ── DPI awareness ─────────────────────────────────────────────────────────
     // The manifest already declares PerMonitorV2 awareness (nova-server.manifest,
@@ -326,6 +335,7 @@ fn main() {
 
 /// Runs the host (tokio runtime + `nova_server::run()`), exiting 1 on a clean
 /// startup failure. Shared by the no-arg launch and the `--system-token` launch.
+#[cfg(windows)]
 fn run_host() -> ! {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     match rt.block_on(nova_server::run()) {
@@ -345,6 +355,7 @@ fn run_host() -> ! {
 /// thread-local state (`input.rs`), so its recv→inject loop must never migrate
 /// between OS threads. A single-threaded reactor also keeps this short-lived
 /// process about as light as a Windows process gets.
+#[cfg(windows)]
 fn run_input_helper() -> ! {
     nova_server::debug::init_input_helper_logger();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -362,6 +373,7 @@ fn run_input_helper() -> ! {
 
 /// Runs the Worker (tokio runtime + `nova_server::run_worker()`). Same
 /// exit-code convention as `run_host()`.
+#[cfg(windows)]
 fn run_worker() -> ! {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     match rt.block_on(nova_server::run_worker()) {
@@ -376,10 +388,12 @@ fn run_worker() -> ! {
 // ── Task identity ─────────────────────────────────────────────────────────────
 
 /// The canonical scheduled-task name registered by --install.
+#[cfg(windows)]
 const TASK_NAME: &str = "NovaServerBoot";
 
 /// Legacy names from previous install strategies.  Swept during both --install
 /// (to avoid leaving a defunct ghost task) and --uninstall (belt-and-suspenders).
+#[cfg(windows)]
 const TASK_NAMES_LEGACY: &[&str] = &[
     "Nova Game Streaming",
     "NovaServer",
@@ -388,6 +402,7 @@ const TASK_NAMES_LEGACY: &[&str] = &[
 
 // ── Scheduled-task install ────────────────────────────────────────────────────
 
+#[cfg(windows)]
 fn install_task() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Cannot resolve exe path: {e}"))?;
@@ -447,6 +462,7 @@ fn install_task() -> Result<(), String> {
 ///     duplicate Nova processes if the task fires more than once.
 ///   • `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>` — no automatic timeout;
 ///     Nova is a long-running tray process and must not be killed by the scheduler.
+#[cfg(windows)]
 fn register_task_xml(task_name: &str, exe_path: &str) -> Result<(), String> {
     // Resolve the current user as DOMAIN\Username (works for local, MS-account,
     // and domain accounts — matches what Task Scheduler expects in <UserId>).
@@ -549,6 +565,7 @@ fn register_task_xml(task_name: &str, exe_path: &str) -> Result<(), String> {
 }
 
 /// Escapes the five XML predefined entities in a string.
+#[cfg(windows)]
 fn xml_escape(s: &str) -> String {
     s.replace('&',  "&amp;")
      .replace('<',  "&lt;")
@@ -562,6 +579,7 @@ fn xml_escape(s: &str) -> String {
 // nova_shim.dll and removes any copies found.  Runs with admin rights (the UAC
 // manifest on the exe requests requireAdministrator) so the deletion succeeds.
 
+#[cfg(windows)]
 fn ghost_protocol_purge_dll() {
     let win_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let candidates = [
@@ -589,6 +607,7 @@ fn ghost_protocol_purge_dll() {
 
 // ── Scheduled-task uninstall ──────────────────────────────────────────────────
 
+#[cfg(windows)]
 fn uninstall_task() -> Result<(), String> {
     // Kill the running instance first so Inno Setup can delete the files.
     // Excludes THIS process (uninstall_task is also called from --install-service).
@@ -622,6 +641,7 @@ fn uninstall_task() -> Result<(), String> {
 /// killed before `CreateServiceW`). The `PID ne <self>` filter excludes us.
 /// End every other `nova-server.exe`. Returns taskkill's exit code (0 = it
 /// ended something; 128 = none were running), or `None` if it could not run.
+#[cfg(windows)]
 fn kill_other_nova_instances() -> Option<i32> {
     let filter = format!("PID ne {}", std::process::id());
     run_hidden("taskkill", &["/F", "/IM", "nova-server.exe", "/FI", &filter])
@@ -635,6 +655,7 @@ fn kill_other_nova_instances() -> Option<i32> {
 /// it has no console of its own.  Without `CREATE_NO_WINDOW`, Windows creates a
 /// new console window for every console-subsystem child process (schtasks, sc,
 /// taskkill, powershell) — visible as brief black flashes during install.
+#[cfg(windows)]
 fn run_hidden(program: &str, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

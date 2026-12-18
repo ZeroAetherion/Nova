@@ -94,11 +94,17 @@ pub struct StreamConfig {
     pub nvenc_aq: String,
     /// Spatial AQ strength 1..=15; 0 lets the driver choose.
     pub nvenc_aq_strength: u8,
+    /// Hardware encoder: "auto" (default), "nvenc", "amf" or "qsv". Decides
+    /// which GPU the capture/encode device is created on; see `gpu.rs`.
+    /// The `nvenc_*` settings above apply to NVENC only.
+    pub encoder: String,
 }
 
 /// AQ bit for [`StreamConfig::nvenc_aq_mode`]; matches the shim's kAqSpatial.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub const AQ_SPATIAL: i32 = 1;
 /// AQ bit for [`StreamConfig::nvenc_aq_mode`]; matches the shim's kAqTemporal.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub const AQ_TEMPORAL: i32 = 2;
 
 /// Default for [`StreamConfig::detach_grace_secs`] — 10 minutes.
@@ -126,12 +132,14 @@ impl StreamConfig {
     }
 
     /// The configured NVENC preset, clamped to 1..=7.
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
     pub fn nvenc_preset(&self) -> i32 {
         i32::from(self.nvenc_preset.clamp(1, 7))
     }
 
     /// `nvenc_aq` as shim bits. An unrecognised value is treated as "off" and
     /// reported, rather than guessed at.
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
     pub fn nvenc_aq_mode(&self) -> i32 {
         match parse_aq(&self.nvenc_aq) {
             Some(bits) => bits,
@@ -144,6 +152,7 @@ impl StreamConfig {
     }
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn parse_aq(value: &str) -> Option<i32> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "off" | "none" => Some(0),
@@ -365,10 +374,18 @@ impl Default for NovaConfig {
     }
 }
 
+/// The project's issue tracker.
+///
+/// A constant rather than only a config default, so a `nova.toml` that predates
+/// `[bugreport]` — or one where the field was blanked — still files against
+/// somewhere real instead of building a URL with an empty owner. (Moved here
+/// from `bugreport.rs`, which re-exports it as `DEFAULT_REPOSITORY`.)
+pub const DEFAULT_BUG_REPOSITORY: &str = "Zero19-85/Nova";
+
 impl Default for BugReportConfig {
     fn default() -> Self {
         Self {
-            repository: crate::bugreport::DEFAULT_REPOSITORY.into(),
+            repository: DEFAULT_BUG_REPOSITORY.into(),
             // Empty = the user's Desktop, resolved at report time. Not resolved
             // here: a Worker respawned under the SYSTEM fallback has no user
             // profile, and a path baked in at startup would point at whichever
@@ -424,6 +441,7 @@ impl Default for StreamConfig {
             nvenc_preset:         1,
             nvenc_aq:             "off".to_string(),
             nvenc_aq_strength:    0,
+            encoder:              "auto".to_string(),
         }
     }
 }
@@ -491,6 +509,13 @@ nvenc_aq             = "off"   # adaptive quantisation: "off" | "spatial" |
                                 # busy texture into flat areas (less banding in
                                 # skies and shadows, slightly softer foliage).
 nvenc_aq_strength    = 0       # spatial AQ strength 1..15; 0 = driver default
+encoder              = "auto"  # "auto" | "nvenc" | "amf" | "qsv". auto = the
+                                # default GPU's own encoder (NVIDIA NVENC, AMD
+                                # AMF, Intel Quick Sync), or the first GPU
+                                # whose driver has one. A named backend picks
+                                # that vendor's GPU, e.g. "amf" for a Radeon
+                                # iGPU beside an NVIDIA card. nvenc_* above
+                                # applies to NVENC only. Read at Worker start.
 
 [audio]
 endpoint_override = ""  # Windows audio endpoint friendly name or GUID;
@@ -645,11 +670,36 @@ impl NovaConfig {
     }
 
     fn config_path() -> PathBuf {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(CONFIG_FILENAME)))
-            .unwrap_or_else(|| PathBuf::from(CONFIG_FILENAME))
+        data_dir().join(CONFIG_FILENAME)
     }
+}
+
+/// Where Nova keeps its state: `nova.toml`, the pairing certificate and the
+/// paired-device store.
+///
+/// Windows: beside the executable, so paths do not depend on the working
+/// directory (the SCM starts services in System32).
+#[cfg(windows)]
+pub fn data_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Linux: `$NOVA_DATA_DIR`, else `$XDG_CONFIG_HOME/nova`, else
+/// `~/.config/nova` — never beside the binary, which lives in a read-only
+/// `/usr/bin` once packaged. Created `0700`: it holds the host's private key.
+#[cfg(target_os = "linux")]
+pub fn data_dir() -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let non_empty = |v: &str| std::env::var_os(v).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let dir = non_empty("NOVA_DATA_DIR")
+        .or_else(|| non_empty("XDG_CONFIG_HOME").map(|d| d.join("nova")))
+        .or_else(|| non_empty("HOME").map(|h| h.join(".config").join("nova")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    dir
 }
 
 /// Set `key = value` inside `[section]` of a TOML document, preserving the

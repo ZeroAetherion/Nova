@@ -9,12 +9,21 @@
 #include <fcntl.h>    // _O_APPEND, _O_TEXT
 #include <vector>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 #include "nvEncodeAPI.h"
 #include "NvEncoderD3D11.h"
+#include "NvEncoderCuda.h"
+#include "cuda_driver.h"
+#include "nvenc_cuda.h"
+#include "nvenc_session.h"
+#include "encode_requests.h"
 #include "snapshot.h"
 #include "recorder.h"
+#include "hwenc.h"   // AMD AMF / Intel QSV backends (amf_encoder.cpp, vpl_encoder.cpp)
+
+extern "C" __declspec(dllexport) int NvencRuntimeAvailable();
 
 // ==================== SHIM FILE LOGGER ====================
 // Writes to the same nova.log as the Rust side.
@@ -183,242 +192,17 @@ static ID3D11VideoProcessorOutputView* g_vpOutView     = nullptr;
 // ==================== ENCODER GLOBALS ====================
 static ID3D11Device*        g_device    = nullptr;
 static ID3D11DeviceContext* g_context   = nullptr;
-static NvEncoderD3D11*      g_nvEncoder = nullptr;
-static std::atomic<bool>    g_force_idr{false};
-// Nova RFI (reference-frame invalidation) state.
-//   g_rfiSupported          — set by InitEncoder from NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION.
-//   g_refFramesInDpb        — DPB depth (must match the maxNumRefFrames* config below);
-//                             an invalidation range at least this large can't be honoured
-//                             (no good older reference survives) → caller forces an IDR.
-//   g_lastEncodedFrameIndex — most recent wire index handed to NVENC; an invalidation
-//                             expands its range up to this (Sunshine nvenc_base parity).
-static bool                 g_rfiSupported = false;
-static uint32_t             g_refFramesInDpb = 5;
+// The NVENC session, whatever feeds it: the D3D11 adapter (InitEncoder, the
+// capture path) or the CUDA adapter (OpenNvencCuda). Never both at once.
+// The session core -- rate control, DPB tiers, LTR, intra refresh and the
+// RFI -> LTR -> IDR repair ladder -- lives in nvenc_session.cpp; the forced-IDR
+// flag and the repair queue every backend shares live in encode_requests.cpp.
+static NvencSession*        g_nvSession = nullptr;
 // Whether this host is permitted to ask for a DPB deep enough to require
 // HEVC level 6.0 at 1440p. OFF by default, and that default is the product
-// decision, not a placeholder -- see SetDeepDpbAuthorized.
+// decision, not a placeholder -- see SetDeepDpbAuthorized and
+// dpb_depth_for_geometry in nvenc_session.cpp.
 static bool                 g_deepDpbAuthorized = false;
-
-// How many reference frames the DPB may hold at a given picture size.
-//
-// This is a DECODER limit, not an encoder preference: both H.264 and HEVC cap
-// the DPB by level AND picture size, and a stream that asks for more than the
-// client's level allows is rejected outright rather than degraded. So the
-// number is derived, never tuned.
-//
-//   HEVC A.4.2: MaxDpbSize collapses to maxDpbPicBuf (6) once
-//   PicSizeInSamplesY exceeds 3/4 of the level's MaxLumaPs. At 3840x2160
-//   (8,294,400 samples) against level 5.1's MaxLumaPs of 8,912,896 that
-//   threshold is 6,684,672 -- so 4K is hard-capped at 6, and we stay one
-//   under it. At 2560x1440 (3,686,400) the picture fits inside MaxLumaPs/2
-//   (4,456,448), which yields min(2 * 6, 16) = 12.
-//
-//   H.264 A.3.1 lands in the same place by a different route: MaxDpbMbs /
-//   FrameSizeInMbs is 184320/32400 = 5 at 4K and 184320/14400 = 12 at 1440p.
-//
-//   AV1 has exactly 8 reference slots, so it clamps there regardless.
-//
-// Why this matters (measured live 2026-08-22, 4K120): an invalidation can only
-// be honoured while the lost frames are still in the DPB. The client reports
-// loss ~10 frames after it happens, so a DPB of 5 refused 297 of 300 requests
-// and every one became an IDR. Twelve covers that pipeline comfortably; five
-// cannot, at any latency we can reach. Hence: RFI does real work at <=1440p
-// and falls back honestly at 4K, instead of being uniformly useless.
-static uint32_t dpb_depth_for_geometry(int width, int height, const GUID& codecGuid,
-                                       bool deepAuthorized) {
-    const uint64_t pixels = (uint64_t)(width > 0 ? width : 0)
-                          * (uint64_t)(height > 0 ? height : 0);
-    // 2560x1440. Anything at or below this has the level headroom for a deep
-    // DPB; anything above it (4K and up) does not.
-    const uint64_t kDeepDpbPixelLimit = 3686400ull;
-    uint32_t depth = (pixels != 0 && pixels <= kDeepDpbPixelLimit) ? 12u : 5u;
-    // 16 needs level 6.0 at 1440p (the picture then fits inside MaxLumaPs/4,
-    // giving min(4 * 6, 16)). Level 5.1 decoders -- Apple TV, Raspberry Pi,
-    // budget Android -- cannot hold it, and a DPB the decoder cannot honour
-    // is not a degraded stream, it is a refused one. So the deep tier is
-    // opt-in and 12 stays the universal default.
-    if (deepAuthorized && depth == 12u) {
-        depth = 16u;
-    }
-    if (codecGuid == NV_ENC_CODEC_AV1_GUID && depth > 8u) {
-        depth = 8u; // AV1 has 8 reference slots, full stop
-    }
-    return depth;
-}
-static std::atomic<uint64_t> g_lastEncodedFrameIndex{0};
-//   g_rfiConfirm         — set true when an invalidation succeeds; the NEXT
-//                          encoded frame is the recovery frame.
-//   g_lastFrameRecovery  — whether the most recently encoded frame WAS that
-//                          recovery frame; Rust reads it to mark the wire
-//                          frame type 5 (post-RFI), which the client needs to
-//                          decode a P-frame whose reference was re-pointed.
-static std::atomic<bool>    g_rfiConfirm{false};
-static std::atomic<bool>    g_lastFrameRecovery{false};
-
-// ── The repair queue: every repair decision is made ON THE ENCODE THREAD ──────
-//
-// Invalidation used to run on whichever thread delivered the client's request
-// (the Worker's IPC reader, or control.rs in the monolithic host) while the
-// capture thread was encoding. It widened the range to g_lastEncodedFrameIndex
-// as read AT CALL TIME -- so a frame that was mid-encode in NVENC, not yet
-// stamped into that variable, escaped the invalidation and became a reference
-// for the "recovery" frame after it. Sunshine queues invalidations onto its
-// encode thread for exactly this reason (nvenc_base / video.cpp).
-//
-// Now QueueRepair only records the range. EncodeFrame drains it before it
-// builds the picture parameters, when the newest encoded frame is known
-// exactly, and walks the whole ladder there: RFI, then LTR, then an IDR.
-//
-// Doing it here also lets the queue throw away a request that is already
-// answered. A range that ends before the most recent IDR describes damage that
-// IDR repaired -- the client simply had not seen the IDR when it asked. Live
-// 2026-10-07, every Xbox session start: the client reported frames 2, 3, 4 one
-// at a time, the first report bought an IDR at frame 10, and the next two
-// bought IDRs at frames 13 and 16 for losses frame 10 had already healed.
-static std::mutex           g_repairMutex;
-static bool                 g_repairPending = false;
-static uint64_t             g_repairFirst   = 0;
-static uint64_t             g_repairLast    = 0;
-// Whether the pending range may be charged as congestion if it falls back to
-// an IDR. False only when every request merged into it was a client-side
-// queue overflow (an Echo `cause: "overflow"`): that gap says the CLIENT fell
-// behind, not the link. Charging it walked a 4K120 Xbox session from 39.5 to
-// ~5 Mbps on 2026-10-29 over a healthy LAN.
-static bool                 g_repairCharged = false;
-// Wire index of the most recent IDR this encoder emitted.
-static std::atomic<uint64_t> g_lastIdrFrameIndex{0};
-// Repairs that fell all the way through to an IDR since Rust last asked. That
-// outcome -- the gap outran every cheap repair -- is the honest congestion
-// signal, and only the encode thread knows it now.
-static std::atomic<uint32_t> g_repairIdrFallbacks{0};
-
-// ── Long-term reference (LTR) frames ─────────────────────────────────────────
-//
-// Tier 1 of the stream-integrity plan: recover from packet loss WITHOUT
-// spending a keyframe.
-//
-// Nova's only mid-session repair today is a full IDR, and at 4K120 that is the
-// single most expensive and worst-looking frame in the stream. LTR gives the
-// encoder a second option: mark a frame as a long-term reference, keep it in
-// the DPB, and when the client loses sync encode the next P-frame against that
-// known-good picture instead. The repair then costs an ordinary P-frame.
-//
-// **"LTR Per Picture" mode** (`ltrTrustMode = 0`), which the SDK header
-// explicitly prefers -- Trust mode is documented as discouraged and may be
-// deprecated. The host marks explicitly (`ltrMarkFrame` + `ltrMarkFrameIdx`)
-// and references explicitly (`ltrUseFrames` + `ltrUseFrameBitmap`).
-//
-// **DPB budget, and why this cannot break level compliance.** LTR frames live
-// INSIDE the existing DPB -- `maxNumRefFrames`/`maxNumRefFramesInDPB` is still
-// `g_refFramesInDpb` and is not raised by a single slot. At 4K that is 5 total:
-// kLtrNumFrames of them long-term, the rest short-term. Nothing here changes
-// `max_dec_frame_buffering`, so the level a stream conforms to is exactly what
-// it was before. Two slots is deliberately conservative for the 4K case, where
-// the whole DPB is only 5 deep.
-//
-// **Whose picture is it anyway.** A long-term reference is only useful if the
-// CLIENT still holds that frame. The host cannot know that on its own, which is
-// what `NotifyLtrAcked` is for -- Echo reports the newest frame index it
-// decoded, and recovery then references a frame the client has provably seen.
-// Without an ack (Moonlight) the host falls back to the OLDEST live slot, which
-// is the one most likely to have arrived, and the caller is responsible for
-// escalating to an IDR if that guess turns out to be wrong. Guessing wrong
-// costs one cheap P-frame; the escalation policy lives in Rust beside the
-// repair-request handling.
-static const uint32_t kLtrNumFrames = 2;
-
-// How often a frame is marked as a long-term reference, as a fraction of the
-// frame rate -- so ~0.5 s at any cadence. Two slots then hold roughly 0.5-1.0 s
-// of history. Marking faster narrows what a fallback can repair (the newest LTR
-// may be inside the same loss burst); marking slower makes the recovery P-frame
-// expensive, because it carries everything that changed since.
-static const uint32_t kLtrMarkDivisor = 2;
-
-static bool                  g_ltrSupported = false;
-static bool                  g_ltrActive    = false;
-static uint32_t              g_ltrMarkInterval  = 60;
-static uint32_t              g_ltrMarkCountdown = 0;
-static uint32_t              g_ltrNextMarkIdx   = 0;
-// Wire frame index currently held in each LTR slot; 0 = slot empty. Written and
-// read only on the encode thread, so no atomic is needed.
-static uint64_t              g_ltrSlotFrame[kLtrNumFrames] = { 0 };
-// Newest wire frame index the client has confirmed decoding (Echo only).
-// 0 = no acknowledgement channel, fall back to oldest-slot.
-static std::atomic<uint64_t> g_ltrAckedFrame{0};
-// LTR bitmap the NEXT encoded frame must reference; 0 = none pending.
-static std::atomic<uint32_t> g_ltrUsePending{0};
-// Whether the frame just encoded was an LTR recovery frame, so Rust can mark it
-// on the wire for a client that needs telling.
-static std::atomic<bool>     g_lastFrameLtrRecovery{false};
-
-// ── Intra refresh ─────────────────────────────────────────────────────────────
-//
-// ON, but at the reference cadence — NOT the old `period = cnt = fps`.
-//
-// Nova originally enabled it unconditionally at `period = cnt = fps`: a refresh
-// wave sweeping the entire frame once per SECOND, forever, every frame carrying
-// intra macroblocks. That is 2.5x the per-frame intra of the reference setting
-// with no rest period and no single-slice, and a rolling intra band is a
-// visible quality discontinuity that under CBR also steals bits from the
-// content on every frame. Live symptom (2026-08-11): "still kinda flashy,
-// especially going over things clickable" — worst on crisp UI edges.
-//
-// Sunshine (`nvenc_base.cpp:343`) and Apollo (`:329`) gate the whole block on
-// the client asking (`x-ss-video[0].intraRefresh`) and otherwise leave it off.
-// Turning it off here to match cost us the picture: with an INFINITE GOP there
-// are no periodic keyframes, this HEVC client requested exactly 2 IDRs in a
-// whole session, and RFI is inert for it (0 recoveries) — so nothing repaired
-// transient corruption and wrong/missing regions persisted indefinitely. The
-// references can default it off because they rely on clients that request IDRs
-// on loss; ours does not, so the rolling refresh IS Nova's repair mechanism.
-//
-// Keep it, at the references' values: a slow sweep (299 frames) once every 300
-// — ~2.5 s at 120 fps instead of every second — and single-sliced, which Nova
-// never set. Same repair property, a fraction of the visible cost.
-// OFF since 2026-08-23. The rolling sweep was Nova's repair path of last
-// resort, and it is no longer needed: reference-frame invalidation now
-// services ~68% of repairs with a P-frame (135/198 live at 1440p120 with a
-// 16-frame DPB), the rest fall back to on-demand IDRs, and the client asks
-// aggressively -- 198 repair requests in a single session, against the ~2 per
-// session that originally made a passive repair path necessary.
-//
-// What it cost while it ran: a band of intra macroblocks crossing every frame
-// forever, visible on crisp UI edges as a sweeping line, and under CBR those
-// intra blocks are paid for by the content around them on every single frame.
-//
-// Re-enabling this is the correct move if RFI is ever turned off, if a client
-// stops requesting repairs, or if the DPB drops back to 5 (4K) AND the IDR
-// fallback proves insufficient. It is a safety net, not a quality feature --
-// do not switch it back on to "improve" a picture.
-//
-// 2026-09-21: the third condition came true, measured. On a 4K120 HEVC Echo
-// session (DPB 5, the shallow tier) the operator reported a small stuck
-// artefact that never healed and appeared to travel with a window being
-// dragged -- which is what decoder damage looks like once motion compensation
-// starts predicting the moving content FROM the damaged region. The session's
-// repair traffic explains why nothing scrubbed it: 4 keyframe requests and 7
-// invalidations in a whole session, against the ~198 per session that make RFI
-// a sufficient repair path at 1440p. A 5-frame DPB only spans 5 frames of
-// invalidation, so most damage at 4K cannot be repaired by re-pointing a
-// reference at all, and with an infinite GOP nothing else ever touches those
-// macroblocks.
-//
-// So the switch is no longer global: it follows the DPB depth, which is the
-// thing the condition was actually about. Shallow DPB (4K and up, or AV1's 8
-// slots) gets the rolling sweep back as its safety net; the deep tier (<=1440p,
-// 12 or 16 slots) keeps it off, because there RFI demonstrably services ~68% of
-// repairs with a P-frame and the sweep would only cost picture. Set once in
-// InitEncoder beside g_refFramesInDpb -- the two must never disagree.
-static const uint32_t kIntraRefreshPeriod  = 300;
-static const uint32_t kIntraRefreshCnt     = 299;
-
-// DPB depth at or below which the rolling sweep is the repair path of last
-// resort. 5 is the 4K tier; 8 is AV1's ceiling. 12 and 16 are the deep tier.
-static const uint32_t kShallowDpbForIntraRefresh = 8;
-
-// Whether THIS session enabled the sweep. Derived from g_refFramesInDpb in
-// InitEncoder; read by the three codec config blocks and the [IR] log line.
-static bool g_intraRefreshActive = false;
 
 // ── Encoder quality tuning ([stream] nvenc_preset / nvenc_aq in nova.toml) ──
 //
@@ -430,25 +214,11 @@ static bool g_intraRefreshActive = false;
 static std::atomic<int> g_nvencPreset{1};      // 1..7 = P1..P7
 static std::atomic<int> g_nvencAqMode{0};      // bit 0 spatial, bit 1 temporal
 static std::atomic<int> g_nvencAqStrength{0};  // spatial strength 1..15, 0 = driver auto
-static const int kAqSpatial  = 1;
-static const int kAqTemporal = 2;
 
 extern "C" __declspec(dllexport) void SetEncoderTuning(int preset, int aq_mode, int aq_strength) {
     g_nvencPreset.store(preset < 1 ? 1 : preset > 7 ? 7 : preset);
-    g_nvencAqMode.store(aq_mode & (kAqSpatial | kAqTemporal));
+    g_nvencAqMode.store(aq_mode & 3);   // spatial | temporal
     g_nvencAqStrength.store(aq_strength < 0 ? 0 : aq_strength > 15 ? 15 : aq_strength);
-}
-
-static const GUID& PresetGuid(int preset) {
-    switch (preset) {
-        case 2:  return NV_ENC_PRESET_P2_GUID;
-        case 3:  return NV_ENC_PRESET_P3_GUID;
-        case 4:  return NV_ENC_PRESET_P4_GUID;
-        case 5:  return NV_ENC_PRESET_P5_GUID;
-        case 6:  return NV_ENC_PRESET_P6_GUID;
-        case 7:  return NV_ENC_PRESET_P7_GUID;
-        default: return NV_ENC_PRESET_P1_GUID;
-    }
 }
 
 // ── Encoder benchmark support (never enabled on the streaming path) ─────────
@@ -479,65 +249,15 @@ extern "C" __declspec(dllexport) uint32_t LastFrameAvgQp() { return g_lastFrameA
 // a 4K120 Moonlight/Xbox session was paint a visible line travelling down the
 // picture every ~2.5 s. Default false (GameStream-safe, and all the monolithic
 // run() ever serves); the Worker sets it per session from ConfigureStart.
+// The DPB-depth tiering it combines with is in nvenc_session.cpp.
 static bool g_intraRefreshAllowed = false;
 
 // How many frames' worth of bits the CBR rate controller may hold in its VBV.
-//
-// This was 1 -- the tightest possible setting, chosen for latency: a frame can
-// never draw on more than its own budget, so it can never take longer than one
-// frame-time to transmit. The cost was invisible until it was measured. At
-// 4K120 on a 47.5 Mbps session, one frame's budget is 49,466 bytes, and an IDR
-// gets exactly that -- 0.048 bits per pixel for a 3840x2160 intra frame, where
-// a clean 4K keyframe wants roughly ten times more. Every repair keyframe was
-// therefore emitted visibly blocky, and the P-frames after it spent the next
-// second refining it back. On a still picture that pulse is the only thing
-// moving on screen, which is exactly the "flashing" reported live 2026-08-31.
-//
-// 4 frames lets a keyframe overshoot and repay it over the frames that follow.
-// The worst case is bounded and small: at 120 fps this is 33 ms of VBV, and
-// only a keyframe ever draws the full allowance -- steady-state P-frames are
-// nowhere near it, so ordinary latency is unchanged.
-//
-// This is a stopgap and should be re-read once LTR recovery lands. The real
-// answer is to stop sending keyframes to repair loss at all, at which point the
-// keyframe budget stops being on the hot path for anything a user can see.
-static const uint32_t kVbvFrames = 4;
+// One value for NVENC, AMF and QSV; the reasoning (and the filler-data rule
+// that depends on it) is beside kNovaVbvFrames in nvenc_session.cpp.
+static const uint32_t kVbvFrames = kNovaVbvFrames;
 
-
-// Should CBR pad frames it did not need, so every frame costs the full budget?
-//
-// This was on, added in Phase 10 to stop QP oscillation on static frames -- CBR
-// under-spending on an easy frame and then over-correcting, which shows up as
-// "pulsing" text. That reasoning was sound at the time, but it was paired with a
-// single-frame VBV (kVbvFrames was 1), which is the configuration that makes the
-// oscillation worst: with no buffer to smooth across, the controller has to
-// correct within every single frame.
-//
-// The cost, measured live 2026-08-31 at 4K120: a desktop whose content genuinely
-// changed only a couple of times a second still cost **54 Mbps on the wire**,
-// because every frame -- real or duplicate -- was padded back up to 49,466 bytes.
-// Median gap between real captured frames was 56 slots; the p90 was 2,934. Nearly
-// all of that bandwidth was zero-information padding, and it loaded the link
-// continuously, which is what produced the packet loss behind the repair-keyframe
-// flashing.
-//
-// Turning it off is only safe because kVbvFrames is now 4: the VBV itself absorbs
-// the frame-to-frame variation filler was inserted to hide, which is how ordinary
-// adaptive streaming is configured. A static screen now costs what a static screen
-// should cost, and the saved headroom goes to the frames that actually need it.
-//
-// If "pulsing" text ever comes back on a still image, this is the one-line flip --
-// but raise kVbvFrames first, because a bigger VBV addresses the same problem
-// without paying for it in bandwidth.
-static const bool kEnableFillerData = false;
-
-// Master switch for long-term-reference recovery (Tier 1). Off makes the shim
-// behave exactly as it did before: no marking, no LTR references, and
-// ArmLtrRecovery() always answers "no reference available" so every caller
-// falls back to the IDR path it used before.
-static const bool kEnableLtr = true;
-
-// The per-session half of that switch. The Worker clears it for Echo sessions
+// The per-session half of the LTR switch. The Worker clears it for Echo sessions
 // unless `[echo] long_term_refs` asks otherwise: 2026-10-28, an Xbox Echo
 // session decoded with no loss and no decode error yet showed minutes-old
 // pictures in wrong colours, and each LTR re-mark carried the damage forward
@@ -545,12 +265,7 @@ static const bool kEnableLtr = true;
 // runs exactly the reference structure it had before LTR landed (7b8d25a).
 // Default true: GameStream sessions, and all the monolithic run() serves.
 static bool g_ltrAllowed = true;
-// Persisted encoder configuration so ReconfigureBitrate() can rebuild
-// NV_ENC_RECONFIGURE_PARAMS from the exact params the encoder was created
-// with (only rate-control fields changed).
-static NV_ENC_INITIALIZE_PARAMS g_initParams = {};
-static NV_ENC_CONFIG            g_encConfig  = {};
-static int                      g_encoderFps = 60;
+static int  g_encoderFps = 60;
 // Cached per-session ENCODER (output) dimensions, set once in
 // InitColorConversion. Eliminates the per-frame COM GetDesc() round-trip in the
 // EncodeFrame hot path.
@@ -1438,7 +1153,9 @@ extern "C" __declspec(dllexport) void SetHdrMetadata(
 }
 
 // ==================== INIT COLOR CONVERSION ====================
-extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, int width, int height, bool is_hdr, int fps) {
+// Session geometry for the conversion. Shared by NVENC's InitColorConversion
+// and the AMF/QSV path (OpenHwEncoder) — vendor-neutral by construction.
+static void SetConversionGeometry(int width, int height, bool is_hdr) {
     g_isHdr      = is_hdr;
     g_encWidth   = (UINT)width;
     g_encHeight  = (UINT)height;
@@ -1448,6 +1165,13 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
     // size/format from this encoder (see the g_capWidth block's comment).
     g_lastSrcTex = nullptr;
     UpdateScaleRect();
+}
+
+static int InitConversionPipeline(ID3D11Device* device, ID3D11Texture2D* targetTex,
+                                  bool is_hdr, int width, int height, const char* targetName);
+
+extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, int width, int height, bool is_hdr, int fps) {
+    SetConversionGeometry(width, height, is_hdr);
     if (!device || !g_context) {
         ShimLog("❌ InitColorConversion: device=%p context=%p — null pointer (Session 0 D3D11 failure?)\n",
             device, g_context);
@@ -1476,12 +1200,12 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
     // the Video Processor's output view directly at the ID3D11Texture2D NVENC
     // already allocated and registered for encoding. InitEncoder() runs before
     // this function (see encoder.rs's Encoder::new()) and its CreateEncoder()
-    // call synchronously calls AllocateInputBuffers(), so g_nvEncoder's input
+    // call synchronously calls AllocateInputBuffers(), so the session's input
     // buffer exists by now. With frameIntervalP=1/lookahead=0/no extra output
     // delay, NVENC uses a single input buffer, so the same texture returned
     // here is reused for every frame.
-    if (!g_nvEncoder) return -8;
-    const NvEncInputFrame* encoderInputFrame = g_nvEncoder->GetNextInputFrame();
+    if (!g_nvSession) return -8;
+    const NvEncInputFrame* encoderInputFrame = g_nvSession->Encoder().GetNextInputFrame();
     if (!encoderInputFrame || !encoderInputFrame->inputPtr) return -9;
     ID3D11Texture2D* nvencInputTex = (ID3D11Texture2D*)encoderInputFrame->inputPtr;
 
@@ -1538,6 +1262,17 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
     // SDR: VP output view on NVENC's NV12 texture — VideoProcessorBlt writes here zero-copy.
     // Cache the NVENC input texture for both paths.
     g_nvencInputTex = nvencInputTex; // borrowed — do NOT AddRef or Release
+
+    return InitConversionPipeline(device, nvencInputTex, is_hdr, width, height, "NVENC");
+}
+
+// Shaders, typed Y/UV render-target views on the encoder's input texture,
+// tone-map constants and the cursor pipeline. `targetTex` is NVENC's own
+// input buffer, or the NV12/P010 texture an AMF/QSV backend owns; the code is
+// the same either way (moved here unchanged from InitColorConversion).
+static int InitConversionPipeline(ID3D11Device* device, ID3D11Texture2D* nvencInputTex,
+                                  bool is_hdr, int width, int height, const char* targetName) {
+    HRESULT hr = S_OK;
 
     // ── Compile the YUV conversion shaders (once per process) ────────────────
     // Apollo-style: typed RTV draws replace both VideoProcessorBlt (SDR) and
@@ -1629,7 +1364,8 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
         hr = device->CreateRenderTargetView(nvencInputTex, &rtvDesc, &g_nv12UVRtv);
         if (FAILED(hr)) { ShimLog("❌ NV12 UV RTV failed: 0x%08X\n", (unsigned)hr); return -11; }
 
-        ShimLog("✅ NV12 typed RTVs created (R8_UNORM Y, R8G8_UNORM UV) — Apollo-style SDR path\n");
+        ShimLog("✅ NV12 typed RTVs created (R8_UNORM Y, R8G8_UNORM UV) — Apollo-style SDR path%s%s\n",
+                strcmp(targetName, "NVENC") == 0 ? "" : " on ", strcmp(targetName, "NVENC") == 0 ? "" : targetName);
     }
 
     // ── Create P010 typed RTVs directly on the NVENC input texture (HDR) ───────
@@ -1655,8 +1391,8 @@ extern "C" __declspec(dllexport) int InitColorConversion(ID3D11Device* device, i
         hr = device->CreateRenderTargetView(nvencInputTex, &rtvDesc, &g_p010UVRtv);
         if (FAILED(hr)) { ShimLog("❌ P010 UV RTV on NVENC tex failed: 0x%08X\n", (unsigned)hr); return -13; }
 
-        ShimLog("✅ P010 RTVs created directly on NVENC input tex (%dx%d) — no intermediate, no CopyResource\n",
-               width, height);
+        ShimLog("✅ P010 RTVs created directly on %s input tex (%dx%d) — no intermediate, no CopyResource\n",
+               targetName, width, height);
     }
 
     // Tone-mapping constants (b0) — the SDR white level the conversion shaders
@@ -1751,29 +1487,17 @@ extern "C" __declspec(dllexport) int InitEncoder(
 {
     g_lastInitStatus = 0;
     if (!g_device) return -1;
+    // nvEncodeAPI64.dll is DELAY-loaded (build.rs) so nova_shim.dll also loads
+    // on AMD- and Intel-only PCs. The first NVENC call would raise a delay-load
+    // SEH exception that /EHsc cannot catch, so refuse here instead.
+    if (!NvencRuntimeAvailable()) {
+        ShimLog("❌ InitEncoder: nvEncodeAPI64.dll is not installed — no NVIDIA driver on this PC\n");
+        return -30;
+    }
     g_hdrMetadataReady = false;
 
-    GUID codecGuid = NV_ENC_CODEC_H264_GUID;
-    g_encoderCodec = 0;
-    if (strcmp(codec, "hevc") == 0) {
-        codecGuid = NV_ENC_CODEC_HEVC_GUID;
-        g_encoderCodec = 1;
-    } else if (strcmp(codec, "av1") == 0) {
-        codecGuid = NV_ENC_CODEC_AV1_GUID;
-        g_encoderCodec = 2;
-    }
+    g_encoderCodec = NvencCodecId(codec);
     g_isHdr = is_hdr;
-    // Derived from the negotiated geometry, and read by all three codec
-    // config blocks below plus InvalidateRefFramesOnEncodeThread's range check -- they must
-    // never disagree, which is why it is computed exactly once, here.
-    g_refFramesInDpb = dpb_depth_for_geometry(width, height, codecGuid, g_deepDpbAuthorized);
-    // A shallow DPB cannot span a typical loss, so RFI's P-frame repair mostly
-    // falls through to IDR -- and at 4K an on-demand IDR is both the most
-    // expensive frame in the stream and one this client rarely asks for. Give
-    // those sessions the rolling sweep back as a passive floor. See the
-    // kIntraRefreshPeriod block for the measurement that brought it back.
-    g_intraRefreshActive = g_intraRefreshAllowed
-                        && (g_refFramesInDpb <= kShallowDpbForIntraRefresh);
 
     ShimLog("🔧 Initializing NVENC (%s%s @ %dx%d, %d Kbps, %d fps)...\n",
            codec, is_hdr ? "/HDR10" : "", width, height, bitrate_kbps, fps);
@@ -1784,8 +1508,7 @@ extern "C" __declspec(dllexport) int InitEncoder(
         // directly into P010 planes, bypassing NVENC's internal RGB→YCbCr converter (which
         // was hardwired to BT.709 coefficients regardless of the ABGR10 input format).
         // SDR: NV12 — VP still handles BGRA8→NV12 via VideoProcessorBlt.
-        NV_ENC_BUFFER_FORMAT bufFmt = is_hdr ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
-                                             : NV_ENC_BUFFER_FORMAT_NV12;
+        const NV_ENC_BUFFER_FORMAT bufFmt = NvencInputFormat(is_hdr);
         ShimLog("ℹ️  NVENC buffer format: %s (bufFmt=%u) — AllocateInputBuffers will create "
                "DXGI_FORMAT_%s texture\n",
                is_hdr ? "YUV420_10BIT" : "NV12", (unsigned)bufFmt,
@@ -1797,291 +1520,31 @@ extern "C" __declspec(dllexport) int InitEncoder(
         // decoder, which rejects every frame (black screen, endless IDR
         // re-requests, bitrate-watchdog disconnect). H264/HEVC were unaffected
         // because the wrapper only engages for NV_ENC_CODEC_AV1_GUID.
-        g_nvEncoder = new NvEncoderD3D11(g_device, width, height, bufFmt, 0,
-                                         false, false, /*bUseIVFContainer=*/false);
+        //
+        // The D3D11 adapter only owns the input textures; everything about the
+        // session itself (rate control, DPB, LTR, intra refresh, the repair
+        // ladder) lives in NvencSession, shared with the CUDA adapter.
+        g_nvSession = new NvencSession(
+            new NvEncoderD3D11(g_device, width, height, bufFmt, 0,
+                               false, false, /*bUseIVFContainer=*/false));
 
-        g_initParams = NV_ENC_INITIALIZE_PARAMS{ NV_ENC_INITIALIZE_PARAMS_VER };
-        g_encConfig  = NV_ENC_CONFIG{ NV_ENC_CONFIG_VER };
-        g_encoderFps = fps;
-        NV_ENC_INITIALIZE_PARAMS& initializeParams = g_initParams;
-        NV_ENC_CONFIG&            encodeConfig     = g_encConfig;
-        initializeParams.encodeConfig              = &encodeConfig;
-
-        // Sunshine's encoder recipe (src/nvenc/nvenc_base.cpp), ported
-        // verbatim. The combination that keeps the picture artifact-free
-        // WITHOUT any forced IDRs:
-        //   - CBR at the full client bitrate: on a near-static desktop every
-        //     P-frame has a large surplus bit budget, which the encoder
-        //     spends re-encoding/refining blocks — motion-compensation
-        //     residue (cursor ghost trails) is scrubbed within a few frames
-        //     instead of persisting until a keyframe.
-        //   - Infinite GOP: no periodic IDRs to blow the VBV and drag QP up.
-        //     IDRs happen only on demand (new client / decoder request).
-        //   - Single-frame VBV: every frame fits one transmission window —
-        //     consistent frame pacing and no multi-frame quality "payback".
-        const int preset     = g_nvencPreset.load();
-        const int aqMode     = g_nvencAqMode.load();
-        const int aqStrength = g_nvencAqStrength.load();
-        g_nvEncoder->CreateDefaultEncoderParams(
-            &initializeParams, codecGuid,
-            PresetGuid(preset),
-            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
-
-        // Framerate
-        initializeParams.frameRateNum = fps;
-        initializeParams.frameRateDen = 1;
-        initializeParams.enablePTD    = 1; // driver picks P/I picture types
-
-        encodeConfig.gopLength       = NVENC_INFINITE_GOPLENGTH;
-        encodeConfig.frameIntervalP  = 1; // no B-frames (reorder latency)
-
-        encodeConfig.rcParams.rateControlMode       = NV_ENC_PARAMS_RC_CBR;
-        encodeConfig.rcParams.averageBitRate        = (uint32_t)bitrate_kbps * 1000;
-        encodeConfig.rcParams.vbvBufferSize         = encodeConfig.rcParams.averageBitRate / (uint32_t)fps * kVbvFrames;
-        encodeConfig.rcParams.zeroReorderDelay      = 1;
-        encodeConfig.rcParams.enableLookahead       = 0;
-        // Keep on-demand IDR frames the same size as P frames so they fit
-        // the single-frame VBV instead of spiking it.
-        encodeConfig.rcParams.lowDelayKeyFrameScale = 1;
-        // Two-pass (quarter-res first pass): the preliminary pass catches
-        // large motion vectors and enforces the strict single-frame VBV.
-        encodeConfig.rcParams.multiPass             = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-        // Adaptive quantisation ([stream] nvenc_aq). Spatial AQ moves bits from
-        // busy texture, where the eye forgives error, into flat areas, where
-        // banding shows; temporal AQ favours blocks that later frames keep
-        // referencing (static UI over motion). Both are off in Sunshine's
-        // recipe. Temporal AQ is a per-GPU, per-codec capability: asked for
-        // where it is not offered, it is dropped with a log line rather than
-        // failing the session.
-        bool temporalAq = (aqMode & kAqTemporal) != 0;
-        if (temporalAq && !g_nvEncoder->GetCapabilityValue(codecGuid, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)) {
-            ShimLog("⚠️  NVENC: temporal AQ requested but not supported for %s on this GPU — off\n", codec);
-            temporalAq = false;
-        }
-        encodeConfig.rcParams.enableAQ         = (aqMode & kAqSpatial) ? 1 : 0;
-        encodeConfig.rcParams.aqStrength       = (aqMode & kAqSpatial) ? (uint32_t)aqStrength : 0;
-        encodeConfig.rcParams.enableTemporalAQ = temporalAq ? 1 : 0;
-
-        // Codec-specific: inline SPS/PPS on every IDR so Moonlight can recover
-        // VUI color description must match the BT.709 limited-range NV12
-        // surface produced by the D3D11 Video Processor (InitColorConversion)
-        // — otherwise the decoder applies the wrong YUV->RGB matrix/range and
-        // the picture comes out blocky/wrong-colored despite decoding fine.
-        NV_ENC_CONFIG_H264_VUI_PARAMETERS vuiParams = {};
-        vuiParams.videoSignalTypePresentFlag   = 1;
-        vuiParams.videoFormat                  = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-        // CS outputs full-range [0,1] YCbCr; SDR VP outputs studio range.
-        vuiParams.videoFullRangeFlag           = is_hdr ? 1 : 0;
-        vuiParams.colourDescriptionPresentFlag = 1;
-        vuiParams.bitstreamRestrictionFlag     = 1;
-        if (is_hdr) {
-            // BT.2020 / SMPTE ST 2084 (PQ) / BT.2020 non-constant luminance
-            vuiParams.colourPrimaries         = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-            vuiParams.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
-            vuiParams.colourMatrix            = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-        } else {
-            vuiParams.colourPrimaries         = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-            vuiParams.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-            vuiParams.colourMatrix            = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-        }
-
-        // LTR is only wired for H.264 and HEVC. AV1's config carries enableLTR
-        // too, but AV1 is parked on this project pending a hardware decoder
-        // that can keep up, and turning it on there would be untestable.
-        const bool ltrCodec = (codecGuid == NV_ENC_CODEC_H264_GUID)
-                           || (codecGuid == NV_ENC_CODEC_HEVC_GUID);
-        const uint32_t maxLtr = (uint32_t)g_nvEncoder->GetCapabilityValue(
-                                    codecGuid, NV_ENC_CAPS_NUM_MAX_LTR_FRAMES);
-        g_ltrSupported = ltrCodec && maxLtr >= kLtrNumFrames
-                      && g_refFramesInDpb > kLtrNumFrames;
-        g_ltrActive    = kEnableLtr && g_ltrAllowed && g_ltrSupported;
-        // Two L0 references arrived WITH LTR; without it, one, as before.
-        const NV_ENC_NUM_REF_FRAMES numRefL0 =
-            g_ltrActive ? NV_ENC_NUM_REF_FRAMES_2 : NV_ENC_NUM_REF_FRAMES_1;
-        // Reset per session: a new encoder has an empty DPB, so every slot is
-        // empty and the first mark should happen promptly rather than a full
-        // interval away.
-        g_ltrMarkInterval  = (uint32_t)(fps > 0 ? fps : 60) / kLtrMarkDivisor;
-        if (g_ltrMarkInterval == 0) g_ltrMarkInterval = 1;
-        g_ltrMarkCountdown = 1;
-        g_ltrNextMarkIdx   = 0;
-        for (uint32_t i = 0; i < kLtrNumFrames; ++i) g_ltrSlotFrame[i] = 0;
-        g_ltrAckedFrame.store(0);
-        g_ltrUsePending.store(0);
-        g_lastFrameLtrRecovery.store(false);
-        ShimLog("[LTR] Long-term references for %s: cap=%u slot(s), requested=%s, active=%s "
-               "(%u LTR of %u DPB slots, mark every %u frames, numRefL0=%u)\n",
-               codec, maxLtr,
-               !kEnableLtr ? "OFF" : (g_ltrAllowed ? "ON" : "OFF for this session"),
-               g_ltrActive ? "YES" : "no",
-               kLtrNumFrames, g_refFramesInDpb, g_ltrMarkInterval, g_ltrActive ? 2u : 1u);
-        if (codecGuid == NV_ENC_CODEC_H264_GUID) {
-            encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-            auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
-            h264.repeatSPSPPS      = 1; // inline SPS/PPS on every IDR
-            h264.idrPeriod         = NVENC_INFINITE_GOPLENGTH;
-            h264.sliceMode         = 3;
-            h264.sliceModeData     = 1; // single slice per frame
-            h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
-            // Deep DPB for reference-frame invalidation and for the long-term
-            // references below, which are held inside this same budget.
-            h264.maxNumRefFrames   = g_refFramesInDpb;
-            // Two references, not one, whenever LTR is active (`numRefL0`
-            // above; one otherwise). Every P-frame used to key off exactly the
-            // frame before it, which is the most fragile arrangement possible:
-            // lose that one frame and nothing else in the DPB can stand in --
-            // which is also why reference invalidation kept collapsing into an
-            // IDR. This does NOT change the DPB (maxNumRefFrames is untouched),
-            // so the level the stream conforms to is unchanged; it only widens
-            // what a single frame is allowed to reference.
-            h264.numRefL0          = numRefL0;
-            if (g_ltrActive) {
-                h264.enableLTR    = 1;
-                h264.ltrNumFrames = kLtrNumFrames;
-                h264.ltrTrustMode = 0; // per-picture mode; see the LTR block above
-            }
-            // Filler data keeps CBR byte-accurate on static frames: NVENC pads
-            // easy (low-motion) frames to the full bit budget rather than
-            // under-spending and then over-correcting — eliminating the QP
-            // oscillation that manifests as "pulsing" text.
-            h264.enableFillerDataInsertion = kEnableFillerData ? 1 : 0;
-            h264.h264VUIParameters = vuiParams;
-            if (g_intraRefreshActive) {
-                h264.enableIntraRefresh      = 1;
-                h264.intraRefreshPeriod      = kIntraRefreshPeriod;
-                h264.intraRefreshCnt         = kIntraRefreshCnt;
-                h264.singleSliceIntraRefresh = 1;
-            }
-        } else if (codecGuid == NV_ENC_CODEC_HEVC_GUID) {
-            encodeConfig.profileGUID = is_hdr ? NV_ENC_HEVC_PROFILE_MAIN10_GUID
-                                              : NV_ENC_HEVC_PROFILE_MAIN_GUID;
-            auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
-            hevc.inputBitDepth        = is_hdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
-            hevc.outputBitDepth       = is_hdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
-            // Disable NVENC's native HDR SEI auto-generator (silently ignored by driver).
-            // SEI is injected manually via seiPayloadArray in EncodeFrame instead.
-            hevc.outputMasteringDisplay = 0;
-            hevc.outputMaxCll           = 0;
-            hevc.repeatSPSPPS         = 1;
-            hevc.idrPeriod            = NVENC_INFINITE_GOPLENGTH;
-            hevc.sliceMode            = 3;
-            hevc.sliceModeData        = 1;
-            hevc.maxNumRefFramesInDPB = g_refFramesInDpb;
-            // See the H.264 arm: two references instead of one, DPB unchanged.
-            hevc.numRefL0             = numRefL0;
-            if (g_ltrActive) {
-                hevc.enableLTR    = 1;
-                hevc.ltrNumFrames = kLtrNumFrames;
-                hevc.ltrTrustMode = 0;
-            }
-            // Same filler-data rationale as H264: prevents CBR QP oscillation on static frames.
-            hevc.enableFillerDataInsertion = kEnableFillerData ? 1 : 0;
-            hevc.hevcVUIParameters    = vuiParams;
-            if (is_hdr) {
-                // Belt-and-suspenders: explicitly stamp HDR10 VUI as raw integer
-                // values after the struct copy. Guards against any SDK version
-                // where NV_ENC_CONFIG_HEVC_VUI_PARAMETERS diverges from the H264
-                // typedef and the struct-by-value copy silently drops fields.
-                hevc.hevcVUIParameters.videoSignalTypePresentFlag   = 1;
-                hevc.hevcVUIParameters.videoFormat                  = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-                hevc.hevcVUIParameters.videoFullRangeFlag           = 1; // full-range CS output
-                hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
-                hevc.hevcVUIParameters.colourPrimaries              = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-                hevc.hevcVUIParameters.transferCharacteristics      = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
-                hevc.hevcVUIParameters.colourMatrix                 = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-            }
-            if (g_intraRefreshActive) {
-                hevc.enableIntraRefresh      = 1;
-                hevc.intraRefreshPeriod      = kIntraRefreshPeriod;
-                hevc.intraRefreshCnt         = kIntraRefreshCnt;
-                hevc.singleSliceIntraRefresh = 1;
-            }
-        } else if (codecGuid == NV_ENC_CODEC_AV1_GUID) {
-            // AV1 had NO config block before — it ran on raw NVENC defaults,
-            // which produced an undecodable stream on the client (black screen
-            // even though frames encoded and IDRs were detected). These settings
-            // mirror the H264/HEVC blocks and Sunshine's proven AV1 config.
-            encodeConfig.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
-            auto& av1 = encodeConfig.encodeCodecConfig.av1Config;
-            // Output the sequence header on every key frame — the AV1 analogue of
-            // repeatSPSPPS. The decoder needs it to initialise, and it's what
-            // rtp::av1_is_keyframe keys off for IDR marking.
-            av1.repeatSeqHdr           = 1;
-            av1.idrPeriod              = NVENC_INFINITE_GOPLENGTH; // on-demand IDR only
-            // Low-overhead OBU stream (obu_has_size_field) — NOT Annex-B. This is
-            // the format Moonlight's AV1 depacketizer/decoder expects; Annex-B
-            // (temporal-unit length prefixes) would fail to decode.
-            av1.outputAnnexBFormat     = 0;
-            av1.chromaFormatIDC        = 1; // 4:2:0
-            av1.enableBitstreamPadding = 1; // CBR filler on static frames (H264/HEVC parity)
-            av1.inputBitDepth          = is_hdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
-            av1.outputBitDepth         = is_hdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
-            av1.maxNumRefFramesInDPB   = g_refFramesInDpb;
-            av1.numFwdRefs             = NV_ENC_NUM_REF_FRAMES_1;
-            // level/tier stay at the preset default (autoselect) — Apollo parity;
-            // NVENC derives a correct seq_level_idx from resolution/fps/bitrate.
-            // 4:2:0 chroma siting: horizontally collocated with luma (0,0),
-            // between two vertical samples (Apollo sets the same).
-            av1.chromaSamplePosition   = 1;
-            if (is_hdr) {
-                av1.colorPrimaries          = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-                av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
-                av1.matrixCoefficients      = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-                av1.colorRange              = 1;
-            } else {
-                av1.colorPrimaries          = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-                av1.matrixCoefficients      = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-                av1.colorRange              = 0;
-            }
-            if (g_intraRefreshActive) {
-                // AV1's repair path, and the reason this block exists.
-                //
-                // Nova runs AV1 with idrPeriod = NVENC_INFINITE_GOPLENGTH, and
-                // RFI is inert for every Moonlight client measured so far (they
-                // send 0x0302 IDR requests, never 0x0301 invalidations). Without
-                // a rolling refresh that leaves AV1 with NO mechanism to repair a
-                // broken reference chain: one lost tail packet corrupts the lower
-                // part of the picture permanently, and it clears only if the
-                // client happens to ask for an IDR. H264/HEVC take the identical
-                // loss and scrub it within one sweep, which is exactly why the
-                // corruption reads as AV1-specific rather than as packet loss.
-                //
-                // NOTE: there is deliberately no singleSliceIntraRefresh here.
-                // That field exists only on NV_ENC_CONFIG_H264/HEVC — AV1 has no
-                // slices, so its gradual refresh is expressed over TILES and the
-                // knob does not exist on NV_ENC_CONFIG_AV1. Copying the H264
-                // block wholesale does not compile; this three-field form is the
-                // AV1 equivalent.
-                av1.enableIntraRefresh  = 1;
-                av1.intraRefreshPeriod  = kIntraRefreshPeriod;
-                av1.intraRefreshCnt     = kIntraRefreshCnt;
-            }
-        }
-
-        ShimLog("📊 NVENC RC config: CBR bitrate=%u vbvBufferSize=%u (%u frame VBV) gop=infinite "
-                "preset=P%d/ULL AQ=%s%s%s\n",
-               encodeConfig.rcParams.averageBitRate,
-               encodeConfig.rcParams.vbvBufferSize, kVbvFrames, preset,
-               encodeConfig.rcParams.enableAQ ? "spatial" : "",
-               (encodeConfig.rcParams.enableAQ && temporalAq) ? "+" : "",
-               temporalAq ? "temporal" : (encodeConfig.rcParams.enableAQ ? "" : "off"));
-        if (encodeConfig.rcParams.enableAQ) {
-            ShimLog("📊 NVENC spatial AQ strength: %d (0 = driver auto)\n", aqStrength);
-        }
+        NvencSessionConfig cfg;
+        cfg.codecName           = codec;
+        cfg.width               = width;
+        cfg.height              = height;
+        cfg.bitrateKbps         = bitrate_kbps;
+        cfg.fps                 = fps;
+        cfg.hdr                 = is_hdr;
+        cfg.preset              = g_nvencPreset.load();
+        cfg.aqMode              = g_nvencAqMode.load();
+        cfg.aqStrength          = g_nvencAqStrength.load();
+        cfg.intraRefreshAllowed = g_intraRefreshAllowed;
+        cfg.ltrAllowed          = g_ltrAllowed;
+        cfg.deepDpbAuthorized   = g_deepDpbAuthorized;
+        cfg.reconOutput         = g_benchRecon;
 
         g_reconActive = false;
-        if (g_benchRecon) {
-            if (g_nvEncoder->GetCapabilityValue(codecGuid, NV_ENC_CAPS_OUTPUT_RECON_SURFACE)) {
-                initializeParams.enableReconFrameOutput = 1;
-            } else {
-                ShimLog("⚠️  bench: this GPU/codec offers no reconstructed-frame output\n");
-            }
-        }
-
-        g_nvEncoder->CreateEncoder(&initializeParams);
-
-        if (initializeParams.enableReconFrameOutput) {
+        g_nvSession->Create(cfg, [&](NvEncoder& enc, NV_ENC_BUFFER_FORMAT fmt) {
             D3D11_TEXTURE2D_DESC rd = {};
             rd.Width = (UINT)width; rd.Height = (UINT)height;
             rd.MipLevels = 1; rd.ArraySize = 1;
@@ -2089,245 +1552,39 @@ extern "C" __declspec(dllexport) int InitEncoder(
             rd.SampleDesc.Count = 1;
             rd.Usage = D3D11_USAGE_DEFAULT;
             rd.BindFlags = D3D11_BIND_RENDER_TARGET;
-            if (SUCCEEDED(g_device->CreateTexture2D(&rd, nullptr, &g_reconTex))) {
-                try {
-                    g_nvEncoder->SetReconOutput(g_reconTex, bufFmt);
-                    g_reconActive = true;
-                } catch (const NVENCException& e) {
-                    ShimLog("⚠️  bench: registering the recon texture failed: %s\n", e.what());
-                }
+            if (FAILED(g_device->CreateTexture2D(&rd, nullptr, &g_reconTex))) return false;
+            try {
+                enc.SetReconOutput(g_reconTex, fmt);
+                g_reconActive = true;
+            } catch (const NVENCException& e) {
+                ShimLog("⚠️  bench: registering the recon texture failed: %s\n", e.what());
             }
-        }
-
-        // Guarantee the FIRST frame out of a freshly-(re)created encoder is a
-        // forced IDR with inline headers (FORCEIDR | OUTPUT_SPSPPS). H264/HEVC
-        // emit SPS on their natural first keyframe, but NVENC AV1's first frame
-        // does NOT carry the sequence header (only OUTPUT_SPSPPS forces it), so
-        // without this the first AV1 frame is a header-less non-IDR: the client
-        // can't decode it, and a P-like first frame poisons the AV1 decoder for
-        // the real IDR that follows. Setting it here fixes AV1 and is a harmless
-        // explicit guarantee for H264/HEVC.
-        g_force_idr.store(true);
+            return g_reconActive;
+        });
 
         if (is_hdr) BuildHdrMetadata();
-
-        // Nova RFI foundation: drive NVENC's inputTimeStamp from the caller
-        // (Rust passes the client-facing wire frame index per frame), and probe
-        // whether this GPU/codec supports reference-picture invalidation. The
-        // probe result gates whether Rust advertises RFI to the client at all —
-        // a false probe means the whole feature stays off and loss recovery
-        // keeps using on-demand IDRs.
-        g_nvEncoder->SetUseExternalTimeStamp(true);
-        g_lastEncodedFrameIndex = 0;
-        g_lastIdrFrameIndex = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_repairMutex);
-            g_repairPending = false;            // a new encoder owes no repairs
-        }
-        g_rfiSupported =g_nvEncoder->GetCapabilityValue(
-                             codecGuid, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
-        ShimLog("🧩 RFI (reference-frame invalidation) support for %s: %s (DPB holds %u ref frames at %dx%d, %s)\n",
-               codec, g_rfiSupported ? "YES" : "no", g_refFramesInDpb, width, height,
-               g_refFramesInDpb >= 12 ? "deep enough to repair a typical loss"
-                                      : "shallow, most invalidations fall back to IDR");
-
-        // Intra refresh is Nova's repair path on every codec, so whether this
-        // GPU actually honours it for this codec is worth stating rather than
-        // assuming. The capability is reported per codec GUID.
-        const bool irSupported = g_nvEncoder->GetCapabilityValue(
-                                     codecGuid, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
-        const bool shallowDpb = g_refFramesInDpb <= kShallowDpbForIntraRefresh;
-        ShimLog("[IR] Intra refresh for %s: cap=%s, requested=%s (period=%u, sweep=%u frames) "
-                "- DPB %u is the %s tier, so the rolling sweep is %s\n",
-               codec, irSupported ? "YES" : "no",
-               g_intraRefreshActive ? "ON" : "OFF",
-               kIntraRefreshPeriod, kIntraRefreshCnt,
-               g_refFramesInDpb,
-               shallowDpb ? "shallow" : "deep",
-               g_intraRefreshActive ? "the repair path of last resort"
-               : shallowDpb ? "off for this GameStream client (it requests an IDR on every loss)"
-                            : "not needed (RFI repairs with a P-frame)");
-        if (g_intraRefreshActive && !irSupported) {
-            ShimLog("[IR] WARNING: intra refresh requested but UNSUPPORTED for %s on this GPU "
-                    "- this codec has no repair path for lost packets.\n", codec);
-        }
-
-        if (codecGuid == NV_ENC_CODEC_AV1_GUID) {
-            // Tile geometry was never logged, so the partitioning Nova actually
-            // ships was simply unknown. It matters when reading a corruption
-            // report: a damaged band that aligns to a tile-row boundary is a
-            // different fault from one that does not. 0 means "the smallest
-            // number of tiles the standard allows", resolved by the driver; a
-            // non-zero value is rounded DOWN to a power of two. These are the
-            // values submitted at CreateEncoder, so a 0 here is a question the
-            // driver answered internally, not a committed geometry.
-            const NV_ENC_CONFIG_AV1& av1cfg = g_encConfig.encodeCodecConfig.av1Config;
-            ShimLog("[AV1] tiles: numTileColumns=%u numTileRows=%u customTileConfig=%u "
-                    "(0 = driver picks the standard minimum) at %dx%d\n",
-                   av1cfg.numTileColumns, av1cfg.numTileRows,
-                   (unsigned)av1cfg.enableCustomTileConfig, width, height);
-        }
-
-        ShimLog("✅ NVENC READY (%s%s @ %dx%d, %d Kbps, %d fps)\n",
-               codec, is_hdr ? "/HDR10/Main10" : "", width, height, bitrate_kbps, fps);
-        // Single-line codec summary so the operator can instantly confirm
-        // which pipeline is running without parsing the full init log.
-        const char* codec_label =
-            (g_encoderCodec == 1 && is_hdr) ? "HEVC (H.265) - 10-bit HDR"  :
-            (g_encoderCodec == 1)            ? "HEVC (H.265) - 8-bit SDR"   :
-            (g_encoderCodec == 2)            ? "AV1"                         :
-                                               "H.264 - 8-bit SDR";
-        ShimLog("[NVENC] Initialized Codec: %s\n", codec_label);
+        g_nvSession->SetHdrSei(g_hdrMetadataReady ? g_hdrSeiPayloads : nullptr, 2);
+        g_encoderFps = fps;
         return 0;
     }
     catch (const NVENCException& e) {
         g_lastInitStatus = static_cast<int>(e.getErrorCode());
         ShimLog("❌ InitEncoder failed (NVENCSTATUS %d): %s\n", g_lastInitStatus, e.what());
-        return -1;
     }
     catch (const std::exception& e) {
         ShimLog("❌ InitEncoder failed: %s\n", e.what());
-        return -1;
     }
-}
-
-// ── Retire what an LTR recovery must not be followed by ─────────────────────
-//
-// `ltrUseFrameBitmap` constrains the ONE frame it is set on. It does not touch
-// the short-term references in the DPB, so the frame after the recovery is free
-// to predict from them again -- and they are exactly the pictures the client
-// never decoded: the lost ones, and the ones after the loss that Echo's
-// keyframe gate withheld from its decoder. A decoder handed a slice that names
-// a reference it does not hold does not error. FFmpeg's HEVC decoder
-// substitutes a mid-grey picture and carries on; MediaCodec smears. Either way
-// the client sees nothing it can call a loss, so it never asks again, and the
-// damage outlives every intra sweep because each new LTR mark snapshots it.
-//
-// Live 2026-10-05, the first time Tier 1 ever fired on the Xbox: RFI declined
-// 170-182 at DPB 5, the LTR path repaired frame 183 against frame 137, and the
-// picture filled with grey blocks that never cleared while the client sent no
-// further repair request for the rest of the session. The Pixel took the same
-// path seven times that day at 1080p, where intra refresh is off and nothing
-// rewrites a damaged region at all.
-//
-// So before the recovery frame is encoded, retire every reference newer than
-// the long-term picture it recovers against:
-//
-//   * the other LTR slot, when it is newer -- ArmLtrRecovery picked the newest
-//     CONFIRMED slot (or, with no acks, the oldest), so a newer one is
-//     unconfirmed by construction; its slot is cleared so no later recovery
-//     can point at a picture NVENC has dropped;
-//   * every short-term frame that can still be in the DPB.
-//
-// Retiring a frame the client does hold costs nothing: the recovery frame
-// predicts from the LTR alone, and its successors from the recovery frame.
-//
-// Runs on the encode thread, immediately before the recovery encode, so the
-// newest encoded frame is known exactly -- a frame in flight on another thread
-// cannot slip past. Returns false if NVENC refused, and the caller then sends
-// an IDR instead: the behaviour that existed before LTR, never worse.
-static bool RetireReferencesNewerThanLtr(uint32_t useBitmap) {
-    uint64_t ltrFrame = 0;
-    for (uint32_t i = 0; i < kLtrNumFrames; ++i) {
-        if ((useBitmap & (1u << i)) && g_ltrSlotFrame[i] > ltrFrame) ltrFrame = g_ltrSlotFrame[i];
-    }
-    if (ltrFrame == 0) {
-        ShimLog("[LTR] recovery slot was emptied after arming — sending an IDR instead\n");
-        return false;
-    }
-
-    for (uint32_t i = 0; i < kLtrNumFrames; ++i) {
-        if ((useBitmap & (1u << i)) || g_ltrSlotFrame[i] <= ltrFrame) continue;
-        if (!g_nvEncoder->InvalidateRefFrame(g_ltrSlotFrame[i])) {
-            ShimLog("[LTR] could not retire newer LTR frame %llu — sending an IDR instead\n",
-                   (unsigned long long)g_ltrSlotFrame[i]);
-            return false;
-        }
-        g_ltrSlotFrame[i] = 0;
-    }
-
-    const uint64_t lastEnc = g_lastEncodedFrameIndex.load();
-    if (lastEnc <= ltrFrame) return true;   // nothing newer was ever encoded
-
-    // The DPB window: nothing older than this can still be a reference.
-    uint64_t lo = lastEnc + 1 > g_refFramesInDpb ? lastEnc + 1 - g_refFramesInDpb : 1;
-    if (lo <= ltrFrame) lo = ltrFrame + 1;
-
-    // Frames in the window that have already slid out of the DPB may be
-    // refused, and that is harmless. The NEWEST encoded frame is a reference by
-    // construction, so its retirement is the proof that this worked at all.
-    uint32_t retired = 0;
-    bool newestRetired = false;
-    for (uint64_t f = lo; f <= lastEnc; ++f) {
-        if (g_nvEncoder->InvalidateRefFrame(f)) {
-            ++retired;
-            if (f == lastEnc) newestRetired = true;
-        }
-    }
-    if (!newestRetired) {
-        ShimLog("[LTR] could not retire frame %llu ahead of the recovery — sending an IDR instead\n",
-               (unsigned long long)lastEnc);
-        return false;
-    }
-    ShimLog("[LTR] retired %u newer reference(s) in %llu-%llu before recovering against frame %llu\n",
-           retired, (unsigned long long)lo, (unsigned long long)lastEnc,
-           (unsigned long long)ltrFrame);
-    return true;
-}
-
-static int InvalidateRefFramesOnEncodeThread(uint64_t first_frame, uint64_t last_frame);
-static int ArmLtrRecovery();
-
-// Walk the repair ladder for whatever the client reported since the last frame.
-// ENCODE THREAD ONLY, before the frame's picture parameters are built. Returns
-// true when the repair needs THIS frame to be an IDR.
-//
-//   * already an IDR    -- the IDR repairs everything; nothing else to do.
-//   * stale             -- the range ends before the most recent IDR, which has
-//                          already replaced every picture in it. Dropped.
-//   * straddles an IDR  -- nothing before the IDR is in the DPB any more, so
-//                          the range is clipped to start at it.
-//   * RFI, then LTR, then IDR, exactly as the callers used to do it.
-static bool DrainRepairQueue(bool alreadyIdr) {
-    uint64_t first, last;
-    bool charged;
-    {
-        std::lock_guard<std::mutex> lk(g_repairMutex);
-        if (!g_repairPending) return false;
-        g_repairPending = false;
-        first   = g_repairFirst;
-        last    = g_repairLast;
-        charged = g_repairCharged;
-    }
-    if (alreadyIdr) {
-        ShimLog("🧩 repair %llu-%llu: this frame is already an IDR — nothing more to do\n",
-               (unsigned long long)first, (unsigned long long)last);
-        return false;
-    }
-    const uint64_t lastIdr = g_lastIdrFrameIndex.load();
-    if (lastIdr != 0 && last < lastIdr) {
-        ShimLog("🧩 repair %llu-%llu ignored — the IDR at frame %llu already replaced those pictures\n",
-               (unsigned long long)first, (unsigned long long)last, (unsigned long long)lastIdr);
-        return false;
-    }
-    if (first < lastIdr) first = lastIdr;
-
-    if (InvalidateRefFramesOnEncodeThread(first, last)) return false;
-    if (ArmLtrRecovery())                               return false;
-    if (charged) g_repairIdrFallbacks.fetch_add(1);
-    return true;
+    delete g_nvSession;
+    g_nvSession = nullptr;
+    return -1;
 }
 
 // ==================== ENCODE FRAME ====================
-extern "C" __declspec(dllexport) int EncodeFrame(
-    void* /*encoder*/, void* d3d11_texture,
-    int /*width*/, int /*height*/,
-    uint8_t* out_buffer, int max_size,
-    uint64_t frame_index)
-{
-    if (!g_nvEncoder || !d3d11_texture) return -1;
-
-    ID3D11Texture2D* dxgiFrame = (ID3D11Texture2D*)d3d11_texture;
+// Capture → composite (+cursor, +bug-report snapshot) → NV12/P010 in the
+// encoder's input texture. Vendor-neutral: NVENC's EncodeFrame and the AMF/QSV
+// HwEncodeFrame both run it. False = the frame was dropped before encode (the
+// conditions that used to `return 0` from EncodeFrame, which still does).
+static bool ConvertFrameIntoEncoderInput(ID3D11Texture2D* dxgiFrame) {
 
     // Use dimensions cached in InitColorConversion — avoids a per-frame COM
     // GetDesc() round-trip on the hot encode path. Resolution can only change
@@ -2592,113 +1849,14 @@ extern "C" __declspec(dllexport) int EncodeFrame(
         g_context->PSSetShader(nullptr, nullptr, 0);
         // srcSRV is the cached g_compositeSRV — do NOT Release here.
     }
+    return true;
+}
 
-    std::vector<NvEncOutputFrame> vPacket;
-    // Nova RFI: every frame carries picParams now, because inputTimeStamp must
-    // equal the client-facing wire frame index on EVERY frame (not just IDRs)
-    // for reference invalidation to target frames by that index. The SDK
-    // wrapper honours this only because SetUseExternalTimeStamp(true) was set at
-    // init; otherwise it would overwrite inputTimeStamp with its own counter.
-    NV_ENC_PIC_PARAMS picParams = {};
-    picParams.inputTimeStamp = frame_index;
-    // Held in a local because the recorder wants it too. `exchange` consumes the
-    // flag, so a second read further down would always answer false — and a
-    // recording whose Clusters never start on a keyframe is a recording no
-    // player can seek in.
-    bool forceIdr = g_force_idr.exchange(false);
-    // Client-reported loss is repaired here and nowhere else -- see
-    // g_repairMutex. Must precede the LTR consumption below: the ladder's
-    // second rung arms g_ltrUsePending for this very frame.
-    if (DrainRepairQueue(forceIdr)) forceIdr = true;
-    // An armed LTR recovery is consumed HERE, before the IDR flags are built,
-    // because retiring the references it depends on can fail -- and a failed
-    // retirement must turn this very frame into an IDR rather than emit a
-    // recovery frame whose successors predict from pictures the client lacks.
-    uint32_t ltrUseBitmap = 0;
-    if (g_ltrActive && !forceIdr) {
-        ltrUseBitmap = g_ltrUsePending.exchange(0);
-        if (ltrUseBitmap && !RetireReferencesNewerThanLtr(ltrUseBitmap)) {
-            ltrUseBitmap = 0;
-            forceIdr     = true;
-        }
-    }
-    if (forceIdr) {
-        // NV_ENC_PIC_FLAG_FORCEIDR alone generates the IDR slice but does NOT
-        // guarantee inline SPS/PPS/VPS headers unless the codec config set
-        // repeatSPSPPS=1 for a *periodic* IDR. For on-demand IDRs triggered by
-        // RequestIdrFrame(), NV_ENC_PIC_FLAG_OUTPUT_SPSPPS must be combined so
-        // the decoder receives the parameter-set NALUs in the same packet and
-        // can initialize immediately — without it the client sees an IDR with no
-        // SPS and refuses to render, producing the 10-second watchdog timeout.
-        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-        if (g_isHdr && g_hdrMetadataReady && g_encoderCodec == 1) {
-            // Manual byte-packed SEI injection matching FFmpeg/Apollo/Sunshine:
-            // MDCV (type 137, 24 bytes big-endian) + MaxCLL (type 144, 4 bytes).
-            // seiPayloadArray bypasses NVENC's broken native pMasteringDisplay path
-            // and writes the SEI NAL unit bytes directly into the bitstream.
-            picParams.codecPicParams.hevcPicParams.seiPayloadArrayCnt = 2;
-            picParams.codecPicParams.hevcPicParams.seiPayloadArray    = g_hdrSeiPayloads;
-        }
-    }
-
-    // ── Long-term reference bookkeeping ──────────────────────────────────────
-    //
-    // Three mutually exclusive things can happen to a frame, in this order of
-    // precedence:
-    //
-    //   IDR      -- an IDR empties the DPB, so every LTR slot it held is gone.
-    //               Clearing them here is what stops a later recovery pointing
-    //               at a picture the decoder has already discarded.
-    //   recover  -- an LTR bitmap was armed by ArmLtrRecovery(); this frame
-    //               references it instead of the frame before it. It does not
-    //               also mark, so a repair never becomes the thing future
-    //               repairs depend on.
-    //   mark     -- the periodic case: hand this frame to a slot and move on.
-    //
-    // All of this runs on the encode thread, which is the only writer of the
-    // slot table; the atomics are the ones Rust can touch from elsewhere.
-    bool ltrRecoveryFrame = false;
-    if (g_ltrActive) {
-        if (forceIdr) {
-            for (uint32_t i = 0; i < kLtrNumFrames; ++i) g_ltrSlotFrame[i] = 0;
-            g_ltrUsePending.store(0);
-            g_ltrNextMarkIdx   = 0;
-            g_ltrMarkCountdown = g_ltrMarkInterval;
-        } else if (const uint32_t useBitmap = ltrUseBitmap) {
-            ltrRecoveryFrame = true;
-            if (g_encoderCodec == 1) {
-                picParams.codecPicParams.hevcPicParams.ltrUseFrames     = 1;
-                picParams.codecPicParams.hevcPicParams.ltrUseFrameBitmap = useBitmap;
-            } else {
-                picParams.codecPicParams.h264PicParams.ltrUseFrames     = 1;
-                picParams.codecPicParams.h264PicParams.ltrUseFrameBitmap = useBitmap;
-            }
-            ShimLog("[LTR] frame %llu encoded against LTR bitmap 0x%x — repaired without a keyframe\n",
-                   (unsigned long long)frame_index, useBitmap);
-        } else if (g_ltrMarkCountdown > 0 && --g_ltrMarkCountdown == 0) {
-            const uint32_t idx = g_ltrNextMarkIdx;
-            if (g_encoderCodec == 1) {
-                picParams.codecPicParams.hevcPicParams.ltrMarkFrame    = 1;
-                picParams.codecPicParams.hevcPicParams.ltrMarkFrameIdx = idx;
-            } else {
-                picParams.codecPicParams.h264PicParams.ltrMarkFrame    = 1;
-                picParams.codecPicParams.h264PicParams.ltrMarkFrameIdx = idx;
-            }
-            g_ltrSlotFrame[idx] = frame_index;
-            g_ltrNextMarkIdx    = (idx + 1) % kLtrNumFrames;
-            g_ltrMarkCountdown  = g_ltrMarkInterval;
-        }
-    }
-    if (g_reconActive) picParams.encodePicFlags |= NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
-    g_nvEncoder->EncodeFrame(vPacket, &picParams);
+// The bytes NVENC produced for one frame, into the caller's buffer, teed to
+// the local recorder. Shared by every NVENC input adapter (D3D11 and CUDA).
+static int DeliverNvencPackets(const std::vector<NvEncOutputFrame>& vPacket, bool forceIdr,
+                               uint8_t* out_buffer, int max_size, uint64_t frame_index) {
     if (!vPacket.empty()) g_lastFrameAvgQp.store(vPacket[0].frameAvgQP);
-    g_lastEncodedFrameIndex.store(frame_index);
-    if (forceIdr) g_lastIdrFrameIndex.store(frame_index);
-    // Tie the RFI recovery marker to the frame just encoded: if an invalidation
-    // landed since the last encode, THIS frame is the one that references the
-    // re-pointed (older, good) frame, so the wire must mark it type 5.
-    g_lastFrameRecovery.store(g_rfiConfirm.exchange(false));
-    g_lastFrameLtrRecovery.store(ltrRecoveryFrame);
 
     int  total_size  = 0;
     int  wanted_size = 0;
@@ -2751,68 +1909,42 @@ extern "C" __declspec(dllexport) int EncodeFrame(
     return total_size;
 }
 
+extern "C" __declspec(dllexport) int EncodeFrame(
+    void* /*encoder*/, void* d3d11_texture,
+    int /*width*/, int /*height*/,
+    uint8_t* out_buffer, int max_size,
+    uint64_t frame_index)
+{
+    if (!g_nvSession || !g_device || !d3d11_texture) return -1;
+
+    if (!ConvertFrameIntoEncoderInput((ID3D11Texture2D*)d3d11_texture)) return 0;
+
+    // The picture is now in NVENC's own input texture (the conversion drew
+    // straight into it); the session core does the rest — forced IDR, the
+    // repair ladder, LTR marking, HDR SEI — exactly as this function used to.
+    std::vector<NvEncOutputFrame> vPacket;
+    const bool forceIdr = g_nvSession->Encode(frame_index, vPacket);
+    return DeliverNvencPackets(vPacket, forceIdr, out_buffer, max_size, frame_index);
+}
+
 // ==================== RECONFIGURE BITRATE ====================
 // Retargets CBR rate control to the bitrate the client actually negotiated
-// in its RTSP ANNOUNCE (x-nv-vqos[0].bw.maximumBitrateKbps). The encoder is
-// created at process startup with the CLI default — with CBR the encoder
-// holds that rate constantly, so streaming above what the client asked for
-// saturates the link and Moonlight aborts with bitrate warnings.
+// in its RTSP ANNOUNCE (x-nv-vqos[0].bw.maximumBitrateKbps). With CBR the
+// encoder holds its rate constantly, so streaming above what the client asked
+// for saturates the link. See NvencSession::Reconfigure.
 extern "C" __declspec(dllexport) int ReconfigureBitrate(int bitrate_kbps, int fps) {
-    if (!g_nvEncoder || bitrate_kbps <= 0) return -1;
-    if (fps <= 0) fps = g_encoderFps;
-
-    uint32_t newRate = (uint32_t)bitrate_kbps * 1000;
-    bool rateChanged = (newRate != g_encConfig.rcParams.averageBitRate);
-    bool fpsChanged  = ((uint32_t)fps != g_initParams.frameRateNum);
-    if (!rateChanged && !fpsChanged) return 0;
-
-    g_encConfig.rcParams.averageBitRate = newRate;
-    g_encConfig.rcParams.vbvBufferSize  = newRate / (uint32_t)fps * kVbvFrames;
-
-    if (fpsChanged) {
-        g_initParams.frameRateNum = (uint32_t)fps;
-        g_initParams.frameRateDen = 1;
-        g_encoderFps = fps;
-    }
-
-    NV_ENC_RECONFIGURE_PARAMS rp = { NV_ENC_RECONFIGURE_PARAMS_VER };
-    rp.reInitEncodeParams              = g_initParams;
-    rp.reInitEncodeParams.encodeConfig = &g_encConfig;
-    // An IDR here is NOT required to change the rate, and forcing one was
-    // expensive in a way that hid behind the QoS loop. `resetEncoder` stays 0,
-    // so the reference chain survives a reconfigure untouched: NVENC simply
-    // spends a new budget from the next P-frame onward.
-    //
-    // Measured live 2026-08-22 at 4K120: the ramp fires roughly every few
-    // seconds, and 161 ramp events meant 161 forced 4K keyframes -- each one a
-    // CBR spike that the frames around it pay for, which is exactly the
-    // "bright blocks and blur" the stream was being judged on. The repair
-    // IDRs were being blamed for artefacts the rate controller was creating.
-    //
-    // An fps change is different: the VBV is sized per frame and the cadence
-    // the decoder is pacing to has moved, so a clean restart there is worth
-    // one keyframe. That path is rare (a codec/geometry renegotiation), unlike
-    // the bitrate ramp which runs continuously.
-    rp.forceIDR = fpsChanged ? 1 : 0;
-
-    try {
-        g_nvEncoder->Reconfigure(&rp);
-    } catch (const std::exception& e) {
-        ShimLog("❌ ReconfigureBitrate failed: %s\n", e.what());
-        return -2;
-    }
-
-    ShimLog("📊 NVENC reconfigured: CBR bitrate=%u fps=%u vbvBufferSize=%u (client-negotiated)\n",
-           g_encConfig.rcParams.averageBitRate, (uint32_t)fps, g_encConfig.rcParams.vbvBufferSize);
-    return 0;
+    if (!g_nvSession || bitrate_kbps <= 0) return -1;
+    const int rc = g_nvSession->Reconfigure(bitrate_kbps, fps);
+    g_encoderFps = g_nvSession->Fps();
+    return rc;
 }
 
 // ==================== FORCE IDR ====================
-// Sets a flag picked up by the next EncodeFrame() call, which passes
-// NV_ENC_PIC_FLAG_FORCEIDR to NVENC. Used to guarantee the first frame sent
-// to a newly-connected Moonlight client is a keyframe (with inline SPS/PPS).
+// Sets a flag picked up by the next encoded frame, which then carries
+// NV_ENC_PIC_FLAG_FORCEIDR (or the AMF/QSV equivalent). Used to guarantee the
+// first frame sent to a newly-connected client is a keyframe with headers.
 extern "C" __declspec(dllexport) void RequestIdrFrame(void* /*encoder*/) {
-    g_force_idr.store(true);
+    nova::RequestIdr();
 }
 
 // Non-zero while a forced IDR or a queued repair is waiting for the next
@@ -2820,95 +1952,35 @@ extern "C" __declspec(dllexport) void RequestIdrFrame(void* /*encoder*/) {
 // screen the capture loop sends a frame only every 200 ms unless it knows one
 // is owed -- so it asks here. Read-only; callable from any thread.
 extern "C" __declspec(dllexport) int EncodeRequestPending() {
-    if (g_force_idr.load()) return 1;
-    std::lock_guard<std::mutex> lk(g_repairMutex);
-    return g_repairPending ? 1 : 0;
+    if (nova::ForceIdrPending()) return 1;
+    return nova::RepairPending() ? 1 : 0;
 }
 
-// ==================== REFERENCE-FRAME INVALIDATION ====================
-// Non-zero return = the client's [first,last] range was invalidated in the
-// DPB; the next encoded P-frame references an older good frame, so the client
-// recovers WITHOUT a full IDR (no "scanning down" repair sweep). Zero return =
-// the range can't be honoured — the caller must try LTR, then force an IDR.
-// Mirrors Sunshine nvenc_base::invalidate_ref_frames.
-//
-// ENCODE THREAD ONLY -- called from DrainRepairQueue. See g_repairMutex for the
-// race that running it anywhere else reopens.
-static int InvalidateRefFramesOnEncodeThread(uint64_t first_frame, uint64_t last_frame) {
-    if (!g_nvEncoder || !g_rfiSupported) return 0;
-    if (last_frame < first_frame)        return 0;
-
-    // Everything from the first lost frame up to the most recently encoded one
-    // transitively depends on the lost reference, so invalidate the whole tail.
-    // Exact here: no other thread can be encoding while this one is.
-    uint64_t last_encoded = g_lastEncodedFrameIndex.load();
-    if (last_encoded > last_frame) last_frame = last_encoded;
-
-    // If the gap is at least the DPB depth, no un-invalidated reference
-    // survives for the next P-frame to key off — an IDR is unavoidable.
-    if (last_frame - first_frame + 1 >= (uint64_t)g_refFramesInDpb) {
-        ShimLog("🧩 RFI range %llu-%llu >= DPB %u — forcing IDR\n",
-               (unsigned long long)first_frame, (unsigned long long)last_frame, g_refFramesInDpb);
-        return 0;
-    }
-
-    for (uint64_t i = first_frame; i <= last_frame; i++) {
-        if (!g_nvEncoder->InvalidateRefFrame(i)) {
-            ShimLog("🧩 RFI: InvalidateRefFrame(%llu) failed — forcing IDR\n",
-                   (unsigned long long)i);
-            return 0;
-        }
-    }
-    ShimLog("🧩 RFI: invalidated %llu-%llu — recovering with a P-frame\n",
-           (unsigned long long)first_frame, (unsigned long long)last_frame);
-    g_rfiConfirm.store(true); // mark the next encoded frame as the recovery frame
-    return 1;
-}
-
-// Record a client-reported loss for the encode thread to repair. Callable from
-// any thread; never touches NVENC. Two requests that land between frames are
-// merged into one range, because repairing only the later one would leave the
-// earlier gap in the DPB. `charge` = 0 for a client-side queue overflow; a
-// merged range is charged if any part of it was (see g_repairCharged).
+// ==================== REPAIRS ====================
+// Record a client-reported loss for the encode thread to repair (RFI, then
+// LTR, then an IDR on NVENC; an IDR on AMF/QSV). Callable from any thread;
+// never touches an encoder. `charge` = 0 for a client-side queue overflow.
 extern "C" __declspec(dllexport) void QueueRepair(uint64_t first_frame, uint64_t last_frame,
                                                   int charge) {
-    if (last_frame < first_frame) std::swap(first_frame, last_frame);
-    std::lock_guard<std::mutex> lk(g_repairMutex);
-    if (g_repairPending) {
-        if (first_frame < g_repairFirst) g_repairFirst = first_frame;
-        if (last_frame  > g_repairLast)  g_repairLast  = last_frame;
-        g_repairCharged = g_repairCharged || (charge != 0);
-    } else {
-        g_repairPending = true;
-        g_repairFirst   = first_frame;
-        g_repairLast    = last_frame;
-        g_repairCharged = (charge != 0);
-    }
+    nova::QueueRepair(first_frame, last_frame, charge != 0);
 }
 
 // How many queued repairs had to become an IDR since the last call. Rust turns
 // a nonzero answer into its congestion signal.
 extern "C" __declspec(dllexport) uint32_t TakeRepairIdrFallbacks() {
-    return g_repairIdrFallbacks.exchange(0);
+    return nova::TakeRepairIdrFallbacks();
 }
 
-// Whether this GPU/codec supports RFI (probed at InitEncoder). Rust reads this
-// to decide whether to advertise refPicInvalidation:1 to the client.
 // Authorize the deep (16-frame) DPB tier. Call BEFORE InitEncoder, exactly
 // like SetHdrMetadata -- InitEncoder reads it once when it sizes the DPB.
 //
 // This exists because NOTHING IN THE HANDSHAKE REPORTS A DECODER LEVEL.
-// Moonlight never sends one: Nova already has to infer H.264 Level 5.2 from
-// client behaviour rather than read it (see session_negotiate's fps cap), and
-// Echo's SessionRequest carries geometry and codec but no decoder capability
-// either. With no way to ask, the only safe assumption is the weakest client
-// on the network -- so the deep tier is an explicit operator assertion
-// (`[stream] allow_level6_dpb`), not something guessed per session.
-//
-// Deliberately a parameter rather than a config read inside the shim: when a
-// client CAN eventually declare its level (Echo is ours to extend, and
-// MediaCodec exposes profileLevels), that per-session answer feeds this same
-// input and the tier logic below does not change at all.
+// Moonlight never sends one, and Echo's SessionRequest carries geometry and
+// codec but no decoder capability either. With no way to ask, the only safe
+// assumption is the weakest client on the network -- so the deep tier is an
+// explicit operator assertion (`[stream] allow_level6_dpb`), not something
+// guessed per session. When a client CAN eventually declare its level, that
+// per-session answer feeds this same input.
 extern "C" __declspec(dllexport) void SetDeepDpbAuthorized(int authorized) {
     g_deepDpbAuthorized = (authorized != 0);
 }
@@ -2921,15 +1993,16 @@ extern "C" __declspec(dllexport) void SetLtrAllowed(int allowed) {
     g_ltrAllowed = (allowed != 0);
 }
 
+// Whether this GPU/codec supports RFI (probed at InitEncoder).
 extern "C" __declspec(dllexport) int RfiSupported() {
-    return g_rfiSupported ? 1 : 0;
+    return (g_nvSession && g_nvSession->RfiSupported()) ? 1 : 0;
 }
 
 // Whether the most recently encoded frame was an RFI recovery frame (references
 // a re-pointed reference after an invalidation). Rust reads this right after
 // EncodeFrame to mark that frame's wire type 5.
 extern "C" __declspec(dllexport) int LastFrameWasRfiRecovery() {
-    return g_lastFrameRecovery.load() ? 1 : 0;
+    return (g_nvSession && g_nvSession->LastFrameRfiRecovery()) ? 1 : 0;
 }
 
 // ==================== CLEANUP ====================
@@ -3020,13 +2093,10 @@ extern "C" __declspec(dllexport) int CleanupEncoder(void* /*encoder*/) {
     if (g_videoContext) { g_videoContext->Release(); g_videoContext = nullptr; }
     if (g_videoDevice)  { g_videoDevice->Release();  g_videoDevice  = nullptr; }
 
-    if (g_nvEncoder) {
-        std::vector<NvEncOutputFrame> vFlush;
-        g_nvEncoder->EndEncode(vFlush);   // flush any trailing packets
-        g_nvEncoder->DestroyEncoder();
-        delete g_nvEncoder;
-        g_nvEncoder = nullptr;
-    }
+    // Flushes any trailing packets, destroys the NVENC session (which
+    // unregisters the input and recon textures) and deletes the adapter.
+    delete g_nvSession;
+    g_nvSession = nullptr;
     // Bench-only resources; the recon texture was unregistered by DestroyEncoder.
     g_reconActive = false;
     if (g_reconTex)        { g_reconTex->Release();        g_reconTex        = nullptr; }
@@ -3058,63 +2128,405 @@ extern "C" __declspec(dllexport) int CleanupEncoder(void* /*encoder*/) {
 }
 
 // ==================== LONG-TERM REFERENCE RECOVERY ====================
-//
-// Non-zero return = the NEXT encoded frame will reference a long-term reference
-// instead of the frame before it, repairing the client without a keyframe.
-// Zero = no usable long-term reference exists and the caller must force an IDR,
-// which is exactly the behaviour that existed before LTR.
-//
-// Slot choice is the whole correctness question, because referencing a picture
-// the client does not hold produces a frame it cannot decode:
-//
-//   * With an acknowledgement (Echo reports decoded frame indices through
-//     NotifyLtrAcked), pick the NEWEST slot at or below the acknowledged index.
-//     Newest is right here because it is provably held, and the closer the
-//     reference the cheaper the repair frame.
-//   * Without one (Moonlight has no such message), pick the OLDEST live slot.
-//     It is the one most likely to have arrived, and it is deliberately the
-//     opposite choice: with no proof, age is the only evidence available.
-// Encode thread only, from DrainRepairQueue -- no longer exported: Rust queues
-// repairs with QueueRepair and never arms LTR itself.
-static int ArmLtrRecovery() {
-    if (!g_nvEncoder || !g_ltrActive) return 0;
-
-    const uint64_t acked = g_ltrAckedFrame.load();
-    uint32_t chosen      = 0;
-    uint64_t chosenFrame = 0;
-
-    for (uint32_t i = 0; i < kLtrNumFrames; ++i) {
-        const uint64_t f = g_ltrSlotFrame[i];
-        if (f == 0) continue;                 // slot never marked, or cleared by an IDR
-        if (acked != 0) {
-            if (f > acked) continue;          // client has not confirmed this one
-            if (chosenFrame == 0 || f > chosenFrame) { chosen = 1u << i; chosenFrame = f; }
-        } else {
-            if (chosenFrame == 0 || f < chosenFrame) { chosen = 1u << i; chosenFrame = f; }
-        }
-    }
-    if (chosen == 0) {
-        ShimLog("[LTR] no usable long-term reference (acked=%llu) — caller must send an IDR\n",
-               (unsigned long long)acked);
-        return 0;
-    }
-    g_ltrUsePending.store(chosen);
-    ShimLog("[LTR] armed recovery against frame %llu (slot bitmap 0x%x, acked=%llu)\n",
-           (unsigned long long)chosenFrame, chosen, (unsigned long long)acked);
-    return 1;
-}
+// The ladder itself (RFI, then a long-term reference, then an IDR) lives in
+// nvenc_session.cpp and runs only on the encode thread, from the repair queue.
 
 // Echo only: the client decoded everything up to and including this wire frame
 // index. Monotonic -- a late or reordered report must never walk the watermark
 // backwards, because that would retire a reference the client demonstrably has.
 extern "C" __declspec(dllexport) void NotifyLtrAcked(uint64_t frame_index) {
-    uint64_t prev = g_ltrAckedFrame.load();
-    while (frame_index > prev &&
-           !g_ltrAckedFrame.compare_exchange_weak(prev, frame_index)) {
-    }
+    NvencNotifyLtrAcked(frame_index);
 }
 
 // Whether the frame just encoded was an LTR recovery frame.
 extern "C" __declspec(dllexport) int LastFrameWasLtrRecovery() {
-    return g_lastFrameLtrRecovery.load() ? 1 : 0;
+    return (g_nvSession && g_nvSession->LastFrameLtrRecovery()) ? 1 : 0;
+}
+
+// ==================== NON-NVIDIA HARDWARE ENCODERS (AMF / QSV) ====================
+//
+// Everything below is reached ONLY when Rust chose AMF or QSV for this session
+// (encoder.rs `Backend`). The NVENC exports above are untouched by it: an
+// NVIDIA session never calls a Hw* function, and a Hw* session never calls an
+// NVENC one, so `g_nvSession` stays null for its whole life. That is what makes
+// the shared repair queue safe here: these backends drain it with no ladder,
+// so RFI and LTR are never tried and nova::DrainRepairQueue answers "IDR".
+
+static NovaHwEncoder*       g_hwEnc = nullptr;
+static std::vector<uint8_t> g_hwOut;
+
+// nvEncodeAPI64.dll is delay-loaded; this is the only way the shim asks
+// whether it exists. LOAD_LIBRARY_SEARCH_SYSTEM32: the driver installs it
+// there, and a copy beside the exe must not stand in for a missing driver.
+extern "C" __declspec(dllexport) int NvencRuntimeAvailable() {
+    static int cached = -1;
+    if (cached < 0) {
+        HMODULE h = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        cached = h ? 1 : 0;   // kept loaded: the delay-load stub resolves against it
+    }
+    return cached;
+}
+
+// 1 = AMF, 2 = QSV. Whether the vendor runtime is installed on this PC.
+extern "C" __declspec(dllexport) int HwEncoderRuntimeAvailable(int backend) {
+    switch (backend) {
+        case NOVA_HW_AMF: return NovaAmfRuntimeAvailable() ? 1 : 0;
+        case NOVA_HW_QSV: return NovaVplRuntimeAvailable() ? 1 : 0;
+        default:          return 0;
+    }
+}
+
+// NVENC's half of ProbeEncodeCodec: a throwaway encode session on the device,
+// asked for its codec GUID list (what nvEncGetEncodeGUIDs reports is exactly
+// what nvEncInitializeEncoder will accept; AV1 = Ada and newer). Never touches
+// g_nvSession or any other session state.
+static int ProbeNvencCodec(ID3D11Device* device, int codec) {
+    if (!NvencRuntimeAvailable()) return -1;   // delay-loaded: never call into a missing DLL
+    NV_ENCODE_API_FUNCTION_LIST fl = {};
+    fl.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    if (NvEncodeAPICreateInstance(&fl) != NV_ENC_SUCCESS || !fl.nvEncOpenEncodeSessionEx) return -2;
+
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p = {};
+    p.version    = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+    p.device     = device;
+    p.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+    p.apiVersion = NVENCAPI_VERSION;
+    void* enc = nullptr;
+    const NVENCSTATUS st = fl.nvEncOpenEncodeSessionEx(&p, &enc);
+    if (st != NV_ENC_SUCCESS || !enc) {
+        ShimLog("[NVENC] probe: nvEncOpenEncodeSessionEx failed (%d)\n", (int)st);
+        if (enc) fl.nvEncDestroyEncoder(enc);
+        return -3;
+    }
+    const GUID want = codec == 1 ? NV_ENC_CODEC_HEVC_GUID
+                    : codec == 2 ? NV_ENC_CODEC_AV1_GUID
+                    :              NV_ENC_CODEC_H264_GUID;
+    int supported = 0;
+    uint32_t count = 0;
+    if (fl.nvEncGetEncodeGUIDCount(enc, &count) == NV_ENC_SUCCESS && count > 0) {
+        std::vector<GUID> guids(count);
+        uint32_t got = 0;
+        if (fl.nvEncGetEncodeGUIDs(enc, guids.data(), count, &got) == NV_ENC_SUCCESS) {
+            for (uint32_t i = 0; i < got && i < count; ++i)
+                if (IsEqualGUID(guids[i], want)) supported = 1;
+        }
+    }
+    fl.nvEncDestroyEncoder(enc);
+    ShimLog("[NVENC] probe %s: %s (%u encode GUID(s) reported)\n",
+            codec == 1 ? "HEVC" : codec == 2 ? "AV1" : "H.264",
+            supported ? "supported" : "NOT supported", count);
+    return supported;
+}
+
+// Can the GPU behind `d3d11_device` encode `codec` (0 = H.264, 1 = HEVC,
+// 2 = AV1)? `backend`: 0 = NVENC, 1 = AMF, 2 = QSV (encoder.rs hw_backend_id).
+// 1 = yes, 0 = no, negative = the probe could not run. Each probe opens and
+// closes its own throwaway session; no shim encoder state is read or written,
+// so it is safe beside a live session on the same device.
+extern "C" __declspec(dllexport) int ProbeEncodeCodec(int backend, void* d3d11_device, int codec) {
+    if (!d3d11_device || codec < 0 || codec > 2) return -1;
+    ID3D11Device* device = (ID3D11Device*)d3d11_device;
+    switch (backend) {
+        case 0:           return ProbeNvencCodec(device, codec);
+        case NOVA_HW_AMF: return NovaAmfProbeCodec(device, codec);
+        case NOVA_HW_QSV: return NovaVplProbeCodec(device, codec);
+        default:          return -1;
+    }
+}
+
+// ── Repair keyframes are rate-limited on AMF / QSV ──────────────────────────
+//
+// NVENC answers a client's invalidation range with RFI or LTR -- a P-frame.
+// These backends have neither, so the repair queue turns EVERY queued repair
+// into an IDR, and under sustained loss that is a keyframe per loss report:
+// each one a multi-frame burst that causes more of the loss it repairs (and,
+// on an iGPU at 4K, a slow encode). So a repair that arrives within
+// kHwRepairIdrMinGapMs of the previous IDR is DEFERRED, never dropped: it
+// stays queued (later reports merge into it, and any range that the next IDR
+// supersedes is dropped as stale by nova::DrainRepairQueue) and the first frame
+// after the gap is the IDR. 250 ms = the 4 keyframes/s that control.rs's
+// storm gate allows a Moonlight client.
+//
+// Only the repair QUEUE is gated. The forced-IDR flag -- the session's start,
+// rebinds, a client's explicit keyframe request (already storm-gated in the
+// Master), the Master's mandatory IDR after a configuration hold -- is never
+// delayed, because some of those follow frames the client never received and
+// a P-frame there would decode into garbage. The session's first IDR does not
+// start the clock either: a client that lost it must be answered at once.
+static constexpr int64_t kHwRepairIdrMinGapMs = 250;
+static bool                                  g_hwIdrClockArmed = false;
+static std::chrono::steady_clock::time_point g_hwLastIdrAt;
+static uint32_t                              g_hwRepairDeferredFrames = 0;
+
+extern "C" __declspec(dllexport) int CleanupEncoder(void* encoder);
+
+// Open + configure an AMF/QSV session on `device` and build the conversion
+// pipeline onto its input texture. The equivalent of NVENC's OpenNvEncSession
+// + InitEncoder + InitColorConversion, in one call. 0 or a negative code.
+extern "C" __declspec(dllexport) int OpenHwEncoder(
+    int backend, void* d3d11_device, const char* codec,
+    int width, int height, int bitrate_kbps, int fps, int is_hdr)
+{
+    if (!d3d11_device || !codec) return -1;
+    if (g_hwEnc || g_device) {
+        ShimLog("❌ OpenHwEncoder: a previous encoder was not cleaned up\n");
+        return -2;
+    }
+    g_device = (ID3D11Device*)d3d11_device;
+    g_device->AddRef();
+    g_device->GetImmediateContext(&g_context);
+
+    {
+        IDXGIDevice* dxgiDev = nullptr;
+        if (SUCCEEDED(g_device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev))) {
+            IDXGIAdapter* adapter = nullptr;
+            if (SUCCEEDED(dxgiDev->GetAdapter(&adapter))) {
+                DXGI_ADAPTER_DESC desc = {};
+                if (SUCCEEDED(adapter->GetDesc(&desc)))
+                    ShimLog("[Shim] %s on D3D11 GPU adapter: %S (vendor 0x%04X)\n",
+                            backend == NOVA_HW_AMF ? "AMF" : "QSV", desc.Description, desc.VendorId);
+                adapter->Release();
+            }
+            dxgiDev->Release();
+        }
+    }
+
+    NovaHwConfig cfg;
+    cfg.width        = width;
+    cfg.height       = height;
+    cfg.fps          = fps > 0 ? fps : 60;
+    cfg.bitrate_kbps = bitrate_kbps;
+    cfg.codec        = strcmp(codec, "hevc") == 0 ? 1 : strcmp(codec, "av1") == 0 ? 2 : 0;
+    cfg.hdr          = is_hdr != 0;
+    cfg.vbv_frames   = (int)kVbvFrames;
+    // Same rule as NVENC's: the sweep is for Echo sessions; Moonlight asks for
+    // an IDR on every loss, and these backends have no RFI/LTR to repair with,
+    // so for Echo the sweep is the only repair cheaper than a keyframe.
+    cfg.intra_refresh = g_intraRefreshAllowed;
+    if (cfg.hdr) {
+        BuildHdrMetadata();   // the nova.toml [hdr] values, as NVENC uses them
+        cfg.prim_r[0] = g_masteringDisplay.r.x; cfg.prim_r[1] = g_masteringDisplay.r.y;
+        cfg.prim_g[0] = g_masteringDisplay.g.x; cfg.prim_g[1] = g_masteringDisplay.g.y;
+        cfg.prim_b[0] = g_masteringDisplay.b.x; cfg.prim_b[1] = g_masteringDisplay.b.y;
+        cfg.white[0]  = g_masteringDisplay.whitePoint.x;
+        cfg.white[1]  = g_masteringDisplay.whitePoint.y;
+        cfg.max_luma  = g_masteringDisplay.maxLuma;
+        cfg.min_luma  = g_masteringDisplay.minLuma;
+        cfg.max_cll   = (uint16_t)g_contentLightLevel.maxContentLightLevel;
+        cfg.max_fall  = (uint16_t)g_contentLightLevel.maxPicAverageLightLevel;
+    }
+
+    g_hwEnc = backend == NOVA_HW_AMF ? NovaCreateAmfEncoder()
+            : backend == NOVA_HW_QSV ? NovaCreateVplEncoder()
+            : nullptr;
+    int rc = g_hwEnc ? g_hwEnc->Init(g_device, g_context, cfg) : -3;
+    if (rc == 0) {
+        g_encoderCodec = cfg.codec;
+        g_encoderFps   = cfg.fps;
+        // No RFI and no LTR on these backends: every repair is an IDR (and
+        // RfiSupported / LastFrameWas*Recovery read 0 with no NVENC session).
+        SetConversionGeometry(width, height, cfg.hdr);
+        rc = InitConversionPipeline(g_device, g_hwEnc->InputTexture(), cfg.hdr, width, height,
+                                    g_hwEnc->Name());
+    }
+    if (rc != 0) {
+        ShimLog("❌ OpenHwEncoder(%s, %s %dx%d%s) failed: %d\n",
+                backend == NOVA_HW_AMF ? "AMF" : "QSV", codec, width, height,
+                cfg.hdr ? " HDR" : "", rc);
+        delete g_hwEnc;
+        g_hwEnc = nullptr;
+        CleanupEncoder(nullptr);   // releases the device + any partial pipeline
+        return rc < 0 ? rc : -4;
+    }
+    g_hwOut.reserve((size_t)width * height);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) int HwEncodeFrame(
+    void* d3d11_texture, uint8_t* out_buffer, int max_size, uint64_t frame_index)
+{
+    if (!g_hwEnc || !d3d11_texture) return -1;
+    if (!ConvertFrameIntoEncoderInput((ID3D11Texture2D*)d3d11_texture)) return 0;
+
+    // Same request plumbing as NVENC: the forced-IDR flag, then the repair
+    // queue (which, with no NVENC session, always resolves to an IDR) --
+    // except that the queue is only drained once the repair gap is open.
+    const bool firstFrame = nova::LastEncodedFrameIndex() == 0;   // the session's first frame
+    bool forceIdr = nova::TakeForceIdr() || firstFrame;
+    bool repairIdr = false;
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t sinceIdrMs = g_hwIdrClockArmed
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(now - g_hwLastIdrAt).count()
+        : INT64_MAX;
+    if (forceIdr || sinceIdrMs >= kHwRepairIdrMinGapMs) {
+        if (nova::DrainRepairQueue(forceIdr, nullptr)) { forceIdr = true; repairIdr = true; }
+    } else if (nova::RepairPending()) {
+        if (g_hwRepairDeferredFrames++ == 0) {
+            ShimLog("⏳ %s: repair keyframe deferred — the last IDR went out %lld ms ago "
+                    "(at most one repair IDR per %lld ms; the request stays queued)\n",
+                    g_hwEnc->Name(), (long long)sinceIdrMs, (long long)kHwRepairIdrMinGapMs);
+        }
+    }
+
+    g_hwOut.clear();
+    const int rc = g_hwEnc->Encode(forceIdr, frame_index, g_hwOut);
+    if (rc < 0) return rc;
+
+    nova::NoteFrameEncoded(frame_index, forceIdr);
+    if (forceIdr) {
+        if (repairIdr && g_hwRepairDeferredFrames > 0) {
+            ShimLog("🔑 %s: deferred repair keyframe sent at frame %llu after %u frame(s)\n",
+                    g_hwEnc->Name(), (unsigned long long)frame_index, g_hwRepairDeferredFrames);
+        }
+        g_hwRepairDeferredFrames = 0;   // any IDR answers whatever was deferred
+        if (!firstFrame) {
+            g_hwLastIdrAt     = now;
+            g_hwIdrClockArmed = true;
+        }
+    }
+    const int total = (int)g_hwOut.size();
+    if (total > max_size) {
+        // Unlike NVENC's packet list this is one buffer, so nothing partial
+        // can be salvaged; drop it and let the caller's IDR logic repair.
+        ShimLog("[X] HwEncodeFrame: frame %llu is %d bytes, caller buffer holds %d — dropped\n",
+                (unsigned long long)frame_index, total, max_size);
+        nova::RequestIdr();
+        return 0;
+    }
+    if (total > 0) {
+        memcpy(out_buffer, g_hwOut.data(), (size_t)total);
+        if (RecorderIsActive()) RecorderSubmit(out_buffer, total, forceIdr ? 1 : 0, frame_index);
+    }
+    return total;
+}
+
+extern "C" __declspec(dllexport) int HwReconfigureBitrate(int bitrate_kbps, int fps) {
+    if (!g_hwEnc || bitrate_kbps <= 0) return -1;
+    return g_hwEnc->Reconfigure(bitrate_kbps, fps > 0 ? fps : g_encoderFps);
+}
+
+extern "C" __declspec(dllexport) int CleanupHwEncoder() {
+    // The backend first (it holds its texture and the runtime's references to
+    // the device), then the shared teardown, which with g_nvSession null
+    // releases exactly the conversion pipeline, the device and the session state.
+    delete g_hwEnc;
+    g_hwEnc = nullptr;
+    g_hwOut.clear();
+    nova::ResetFrameIndices();
+    g_hwIdrClockArmed        = false;   // the next session starts with an IDR anyway
+    g_hwRepairDeferredFrames = 0;
+    return CleanupEncoder(nullptr);
+}
+
+// ==================== NVENC ON CUDA (the second input adapter) ====================
+//
+// The same NvencSession as the D3D11 capture path, fed from pitched device
+// memory in a CUDA context instead of a texture on the capture device. This is
+// the NVENC backend the Linux host will use (there is no D3D11 there); on
+// Windows it exists so the session core is proven against BOTH adapters on the
+// same GPU (nvenc_cuda_smoke in Rust) before anything Linux depends on it.
+//
+// nvcuda.dll is loaded at run time (cuda_driver.cpp), never imported, so the
+// shim still starts on a PC without an NVIDIA driver. Only one NVENC session
+// exists at a time: the D3D11 one and this one refuse each other.
+//
+// ReconfigureBitrate, RequestIdrFrame, QueueRepair, RfiSupported and the
+// LastFrameWas*Recovery exports all act on g_nvSession, so they serve this
+// path unchanged.
+
+static NvencCudaPipeline* g_cuda = nullptr;   // owns the session g_nvSession points at
+
+// 1 when both nvcuda and the NVENC runtime load and at least one CUDA device exists.
+extern "C" __declspec(dllexport) int NvencCudaAvailable() {
+    return NvencCudaUsable(NvencRuntimeAvailable() != 0) ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int CloseNvencCuda();
+
+// Open an NVENC session on CUDA device `cuda_device`. The input is NV12 (SDR)
+// or P010 (HDR10) at width x height. 0 or a negative code.
+extern "C" __declspec(dllexport) int OpenNvencCuda(
+    int cuda_device, const char* codec, int width, int height,
+    int bitrate_kbps, int fps, int is_hdr)
+{
+    if (!codec || width <= 0 || height <= 0) return -1;
+    if (g_nvSession || g_hwEnc || g_device) {
+        ShimLog("❌ OpenNvencCuda: another encoder session is open\n");
+        return -2;
+    }
+    if (!NvencRuntimeAvailable()) {
+        ShimLog("❌ OpenNvencCuda: the NVENC runtime is not installed\n");
+        return -30;
+    }
+
+    const bool hdr = is_hdr != 0;
+    g_hdrMetadataReady = false;
+    g_encoderCodec     = NvencCodecId(codec);
+    g_isHdr            = hdr;
+    ShimLog("🔧 Initializing NVENC on CUDA device %d (%s%s @ %dx%d, %d Kbps, %d fps)...\n",
+            cuda_device, codec, hdr ? "/HDR10" : "", width, height, bitrate_kbps, fps);
+
+    NvencSessionConfig cfg;
+    cfg.codecName           = codec;
+    cfg.width               = width;
+    cfg.height              = height;
+    cfg.bitrateKbps         = bitrate_kbps;
+    cfg.fps                 = fps;
+    cfg.hdr                 = hdr;
+    cfg.preset              = g_nvencPreset.load();
+    cfg.aqMode              = g_nvencAqMode.load();
+    cfg.aqStrength          = g_nvencAqStrength.load();
+    cfg.intraRefreshAllowed = g_intraRefreshAllowed;
+    cfg.ltrAllowed          = g_ltrAllowed;
+    cfg.deepDpbAuthorized   = g_deepDpbAuthorized;
+    cfg.reconOutput         = false;   // the recon benchmark is D3D11-only
+
+    g_cuda = new NvencCudaPipeline();
+    int status = 0;
+    const int rc = g_cuda->Open(cuda_device, cfg, NvencInputFormat(hdr), &status);
+    if (rc != 0) {
+        if (status != 0) g_lastInitStatus = status;
+        CloseNvencCuda();
+        return rc;
+    }
+    ShimLog("   CUDA device %d is \"%s\"\n", cuda_device, g_cuda->DeviceName().c_str());
+    g_nvSession = g_cuda->Session();
+    if (hdr) BuildHdrMetadata();
+    g_nvSession->SetHdrSei(g_hdrMetadataReady ? g_hdrSeiPayloads : nullptr, 2);
+    g_encoderFps = fps;
+    return 0;
+}
+
+// Encode one NV12/P010 picture from host memory (the luma plane, then the
+// interleaved chroma plane, both `src_pitch` bytes per row). Returns the bytes
+// written to `out_buffer`, or a negative code.
+extern "C" __declspec(dllexport) int NvencCudaEncodeHostFrame(
+    const uint8_t* yuv, int src_pitch,
+    uint8_t* out_buffer, int max_size, uint64_t frame_index)
+{
+    if (!g_nvSession || !g_cuda || !yuv || src_pitch <= 0 || !out_buffer) return -1;
+    try {
+        if (!g_cuda->UploadHostFrame(yuv, (size_t)src_pitch)) return -2;
+        std::vector<NvEncOutputFrame> vPacket;
+        const bool forceIdr = g_nvSession->Encode(frame_index, vPacket);
+        return DeliverNvencPackets(vPacket, forceIdr, out_buffer, max_size, frame_index);
+    }
+    catch (const std::exception& e) {
+        ShimLog("❌ NvencCudaEncodeHostFrame(frame %llu) failed: %s\n",
+                (unsigned long long)frame_index, e.what());
+        return -3;
+    }
+}
+
+extern "C" __declspec(dllexport) int CloseNvencCuda() {
+    delete g_cuda;               // flushes and destroys the session, then the context
+    g_cuda      = nullptr;
+    g_nvSession = nullptr;
+    nova::ResetFrameIndices();
+    nova::ClearRepairQueue();
+    g_isHdr            = false;
+    g_hdrMetadataReady = false;
+    g_encoderCodec     = 0;
+    g_encoderFps       = 60;
+    return 0;
 }

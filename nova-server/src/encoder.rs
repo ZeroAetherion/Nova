@@ -3,10 +3,12 @@ use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
-// ── Congestion-control state ─────────────────────────────────────────────────
-// STREAM_BITRATE_KBPS: the active CBR target for the current session.
-// Written by lib.rs on session start / reconfigure; read by control.rs when
-// computing a congestion-triggered reduction.
+// The FFI-free half of this module — Codec, EncoderConfig, the bitrate /
+// congestion / keyframe-storm signals and the AV1 offer — lives in
+// `encoder_state.rs` so the protocol code can use it on Linux too. Re-exported
+// here so every `crate::encoder::X` path is unchanged.
+pub use crate::encoder_state::*;
+
 // ── The NVIDIA driver replaced under a running process ──────────────────────
 //
 // An NVIDIA driver install swaps the kernel driver while this process keeps the
@@ -28,61 +30,6 @@ static NVENC_DRIVER_REPLACED: AtomicBool = AtomicBool::new(false);
 /// respawns it (the Master replays the session into the new one).
 pub fn nvenc_driver_replaced() -> bool {
     NVENC_DRIVER_REPLACED.load(Ordering::Relaxed)
-}
-
-static STREAM_BITRATE_KBPS: AtomicI32 = AtomicI32::new(0);
-
-// CONGESTION_BITRATE_KBPS: pending bitrate set by the control thread on
-// PT_LOSS_STATS. -1 = no pending change. compare_exchange consolidates rapid
-// loss reports into a single reduction; the main loop calls take_congestion_bitrate()
-// to claim it and then applies the reconfigure.
-static CONGESTION_BITRATE_KBPS: AtomicI32 = AtomicI32::new(-1);
-
-pub fn set_stream_bitrate_kbps(kbps: i32) {
-    STREAM_BITRATE_KBPS.store(kbps, Ordering::Relaxed);
-}
-
-pub fn get_stream_bitrate_kbps() -> i32 {
-    STREAM_BITRATE_KBPS.load(Ordering::Relaxed)
-}
-
-/// Called from the control thread on PT_LOSS_STATS. Signals a 20% bitrate cut;
-/// compare_exchange ensures multiple rapid loss reports collapse to one signal.
-pub fn signal_congestion_reduction() {
-    let cur = STREAM_BITRATE_KBPS.load(Ordering::Relaxed);
-    if cur > 0 {
-        let reduced = (cur * 4 / 5).max(1000); // floor at 1 Mbps
-        let _ = CONGESTION_BITRATE_KBPS.compare_exchange(
-            -1, reduced, Ordering::Relaxed, Ordering::Relaxed,
-        );
-    }
-}
-
-/// Main loop: atomically claim and return any pending congestion bitrate (Kbps).
-/// Returns None when no signal is pending; clears the signal on return.
-pub fn take_congestion_bitrate() -> Option<u32> {
-    let v = CONGESTION_BITRATE_KBPS.swap(-1, Ordering::Relaxed);
-    if v >= 0 { Some(v as u32) } else { None }
-}
-
-// KEYFRAME_STORM_EVENT: the latest storm edge the Master reported (1 = began,
-// 0 = ended, -1 = none pending). Latest wins: a storm that began and ended
-// between two QoS ticks reads as "ended", which QoS ignores without a
-// snapshot — nothing was cut that it would need to give back.
-static KEYFRAME_STORM_EVENT: AtomicI32 = AtomicI32::new(-1);
-
-/// The Master's control thread (via `ControlMsg::KeyframeStorm`, or directly
-/// in the monolithic deployment) reports a storm edge.
-pub fn note_keyframe_storm(active: bool) {
-    KEYFRAME_STORM_EVENT.store(active as i32, Ordering::Relaxed);
-}
-
-/// QoS claims the pending storm edge, if any.
-pub fn take_keyframe_storm_event() -> Option<bool> {
-    match KEYFRAME_STORM_EVENT.swap(-1, Ordering::Relaxed) {
-        -1 => None,
-        v => Some(v != 0),
-    }
 }
 
 extern "C" {
@@ -181,6 +128,93 @@ extern "C" {
     fn RecorderStop() -> i32;
     fn RecorderIsActive() -> i32;
     fn RecorderDroppedFrames() -> u64;
+
+    // ── AMD AMF / Intel QSV (shim/hwenc.h) ──────────────────────────────────
+    //
+    // A separate set of entry points on purpose: an NVIDIA session never calls
+    // one of these and an AMF/QSV session never calls an NVENC one, so the
+    // NVENC path above is exactly what it was.
+    fn NvencRuntimeAvailable() -> i32;
+    fn HwEncoderRuntimeAvailable(backend: i32) -> i32;
+    fn OpenHwEncoder(
+        backend: i32,
+        d3d11_device: *mut c_void,
+        codec: *const std::ffi::c_char,
+        width: i32,
+        height: i32,
+        bitrate_kbps: i32,
+        fps: i32,
+        is_hdr: i32,
+    ) -> i32;
+    fn HwEncodeFrame(d3d11_texture: *mut c_void, out_buffer: *mut u8, max_size: i32, frame_index: u64) -> i32;
+    fn HwReconfigureBitrate(bitrate_kbps: i32, fps: i32) -> i32;
+    fn CleanupHwEncoder() -> i32;
+    /// Can the device's GPU encode `codec` (0 H.264, 1 HEVC, 2 AV1) on
+    /// `backend` (0 NVENC, 1 AMF, 2 QSV)? 1 yes, 0 no, negative = could not
+    /// probe. Throwaway session; no shim encoder state is touched.
+    fn ProbeEncodeCodec(backend: i32, d3d11_device: *mut c_void, codec: i32) -> i32;
+}
+
+use crate::gpu::Backend;
+
+/// The shim's numbering for the non-NVIDIA backends (`NovaHwBackend`).
+fn hw_backend_id(backend: Backend) -> i32 {
+    match backend {
+        Backend::Nvenc => 0,
+        Backend::Amf => 1,
+        Backend::Qsv => 2,
+    }
+}
+
+/// Whether nvEncodeAPI64.dll (NVIDIA driver) is installed. The shim
+/// delay-loads it, so this is also what keeps an AMD/Intel-only PC from ever
+/// reaching an NVENC call.
+pub fn nvenc_runtime_available() -> bool {
+    unsafe { NvencRuntimeAvailable() == 1 }
+}
+
+/// Whether the AMF (amfrt64.dll) or Intel VPL runtime is installed.
+pub fn hw_runtime_available(backend: Backend) -> bool {
+    match backend {
+        Backend::Nvenc => nvenc_runtime_available(),
+        b => unsafe { HwEncoderRuntimeAvailable(hw_backend_id(b)) == 1 },
+    }
+}
+
+/// The backend of the live encoder, for the free functions below that act on
+/// "the" encoder without a handle (bitrate reconfiguration). 0 = NVENC or none.
+static ACTIVE_HW_BACKEND: AtomicI32 = AtomicI32::new(0);
+
+/// Probe the GPU behind `device` for AV1 encode with the backend that will
+/// encode on it (the device's vendor, as `Encoder::new` decides). `None` =
+/// the probe could not run (no runtime, unknown vendor); callers treat that
+/// as "not supported" — offering a codec that then fails is worse than
+/// negotiating HEVC.
+pub fn probe_av1_encode(device: &ID3D11Device) -> Option<bool> {
+    let vendor = crate::gpu::device_vendor(device);
+    let Some(backend) = vendor.and_then(Backend::for_vendor) else {
+        println!("🎞️  AV1 probe: encoder GPU vendor {vendor:#06x?} has no known encoder — AV1 not offered");
+        return None;
+    };
+    let r = unsafe {
+        let ptr = std::mem::transmute_copy::<ID3D11Device, *mut c_void>(device);
+        ProbeEncodeCodec(hw_backend_id(backend), ptr, 2)
+    };
+    let answer = match r {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    println!(
+        "🎞️  AV1 probe ({}): {}",
+        backend.name(),
+        match answer {
+            Some(true) => "the encoder GPU encodes AV1".to_string(),
+            Some(false) => "the encoder GPU has NO AV1 encoder — clients will negotiate HEVC/H.264".to_string(),
+            None => format!("probe could not run (code {r}) — AV1 not offered"),
+        }
+    );
+    answer
 }
 
 /// Ask the encode loop to keep its next frame for the bug reporter.
@@ -271,6 +305,14 @@ pub fn recorder_dropped_frames() -> u64 {
 /// live validation under real packet loss: a bug here corrupts the stream
 /// rather than degrading it (the frame-index bijection must hold exactly).
 pub const RFI_ENABLED: bool = true;
+
+/// Whether this host repairs losses by reference-frame invalidation. Windows
+/// always does (NVENC; AMF/QSV fall back to an IDR inside the shim). The
+/// Linux twin answers per backend — NVENC yes, VA-API no — which is why the
+/// protocol code asks this function rather than reading the constant.
+pub fn rfi_enabled() -> bool {
+    RFI_ENABLED
+}
 
 /// Repair a client-reported lost range. Returns at once: the shim walks the
 /// repair ladder -- RFI, then LTR, then an IDR -- on the encode thread, right
@@ -457,68 +499,13 @@ pub fn encode_request_pending() -> bool {
 /// constantly — exceeding what the client asked for makes Moonlight abort
 /// with "lower your bitrate" warnings. Pass fps <= 0 to keep the current rate.
 pub fn reconfigure_bitrate(bitrate_kbps: u32, fps: u32) {
-    let ret = unsafe { ReconfigureBitrate(bitrate_kbps as i32, fps as i32) };
+    let ret = match ACTIVE_HW_BACKEND.load(Ordering::Relaxed) {
+        0 => unsafe { ReconfigureBitrate(bitrate_kbps as i32, fps as i32) },
+        _ => unsafe { HwReconfigureBitrate(bitrate_kbps as i32, fps as i32) },
+    };
     if ret < 0 {
         eprintln!("❌ ReconfigureBitrate({} Kbps) failed: {}", bitrate_kbps, ret);
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Codec {
-    H264,
-    Hevc,
-    Av1,
-}
-
-impl Codec {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Codec::H264 => "h264",
-            Codec::Hevc => "hevc",
-            Codec::Av1  => "av1",
-        }
-    }
-
-    /// GameStream ServerCodecModeSupport bitmask contribution.
-    /// H264=bit0, HEVC=bit1, AV1=bit8 (matches Sunshine's bitmask).
-    #[allow(dead_code)]
-    pub fn mode_bit(self) -> u32 {
-        match self {
-            Codec::H264 => 1,
-            Codec::Hevc => 2,
-            Codec::Av1  => 256,
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "hevc" | "h265" => Codec::Hevc,
-            "av1"           => Codec::Av1,
-            _               => Codec::H264,
-        }
-    }
-
-    /// Derive codec from the `/launch` `videoFormat` bitmask that Limelight
-    /// computes from (client `supportedVideoFormats` ∩ server
-    /// `ServerCodecModeSupport`).
-    ///
-    /// Bit layout (moonlight-common-c Limelight.h):
-    ///   0x0001 = H264, 0x0002 = HEVC Main, 0x0102 = HEVC Main10,
-    ///   0x1000 = AV1 Main8, 0x1100 = AV1 Main10.
-    pub fn from_video_format(vf: u32) -> Self {
-        if vf & 0x1000 != 0 { Codec::Av1 }
-        else if vf & 0x0002 != 0 { Codec::Hevc }
-        else { Codec::H264 }
-    }
-}
-
-pub struct EncoderConfig {
-    pub width: i32,
-    pub height: i32,
-    pub fps: i32,
-    pub bitrate_kbps: i32,
-    pub codec: Codec,
-    pub is_hdr: bool,
 }
 
 /// Safe handle around the NVENC C++ shim.
@@ -529,6 +516,9 @@ pub struct Encoder {
     handle: *mut c_void,
     device_ptr: *mut c_void,
     pub config: EncoderConfig,
+    /// Which hardware encoder this session runs on: the vendor of the
+    /// device's adapter (see `gpu.rs`, which put the device there).
+    backend: Backend,
 }
 
 // The encoder is only driven from the single capture loop thread.
@@ -536,6 +526,12 @@ unsafe impl Send for Encoder {}
 
 impl Encoder {
     pub fn new(device: &ID3D11Device, config: EncoderConfig) -> Result<Self, String> {
+        let backend = crate::gpu::device_vendor(device)
+            .and_then(Backend::for_vendor)
+            .unwrap_or(Backend::Nvenc);
+        if backend != Backend::Nvenc {
+            return Self::new_hw(device, config, backend);
+        }
         unsafe {
             // ID3D11Device is #[repr(transparent)] over a single COM raw pointer;
             // transmute_copy gives us that pointer without consuming the smart wrapper.
@@ -573,8 +569,40 @@ impl Encoder {
                 return Err(format!("InitColorConversion returned {}", ret));
             }
 
-            Ok(Self { handle, device_ptr, config })
+            ACTIVE_HW_BACKEND.store(0, Ordering::Relaxed);
+            Ok(Self { handle, device_ptr, config, backend: Backend::Nvenc })
         }
+    }
+
+    /// AMF or QSV: one shim call opens the runtime on this device, configures
+    /// the session and builds the shared conversion pipeline onto it.
+    fn new_hw(device: &ID3D11Device, config: EncoderConfig, backend: Backend) -> Result<Self, String> {
+        unsafe {
+            let device_ptr = std::mem::transmute_copy::<ID3D11Device, *mut c_void>(device);
+            let codec_cstr = CString::new(config.codec.as_str()).expect("codec name is ASCII");
+            let ret = OpenHwEncoder(
+                hw_backend_id(backend),
+                device_ptr,
+                codec_cstr.as_ptr(),
+                config.width,
+                config.height,
+                config.bitrate_kbps,
+                config.fps,
+                config.is_hdr as i32,
+            );
+            if ret != 0 {
+                return Err(format!("{} encoder open returned {ret} (see the shim lines above)", backend.name()));
+            }
+            ACTIVE_HW_BACKEND.store(hw_backend_id(backend), Ordering::Relaxed);
+            // The handle is only ever tested for null; the shim keeps its own state.
+            Ok(Self { handle: device_ptr, device_ptr, config, backend })
+        }
+    }
+
+    /// Which hardware encoder this session uses.
+    #[allow(dead_code)]
+    pub fn backend(&self) -> Backend {
+        self.backend
     }
 
     /// Feed one captured D3D11 texture through the VP→NVENC pipeline.
@@ -591,6 +619,15 @@ impl Encoder {
         unsafe {
             // T is ID3D11Texture2D — same repr(transparent) COM wrapper trick.
             let tex_ptr = std::mem::transmute_copy::<T, *mut c_void>(texture);
+            if self.backend != Backend::Nvenc {
+                let n = HwEncodeFrame(tex_ptr, out.as_mut_ptr(), out.len() as i32, frame_index);
+                // Every repair on these backends is an IDR, so a charged one
+                // is congestion exactly as for NVENC's fallback IDRs.
+                if TakeRepairIdrFallbacks() > 0 {
+                    signal_congestion_reduction();
+                }
+                return n;
+            }
             let n = EncodeFrame(
                 self.handle,
                 tex_ptr,
@@ -639,7 +676,12 @@ impl Encoder {
     /// `ReconfigureBitrate` call failing.
     pub fn cleanup(&mut self) {
         if !self.handle.is_null() {
-            unsafe { CleanupEncoder(self.handle); }
+            if self.backend != Backend::Nvenc {
+                unsafe { CleanupHwEncoder(); }
+                ACTIVE_HW_BACKEND.store(0, Ordering::Relaxed);
+            } else {
+                unsafe { CleanupEncoder(self.handle); }
+            }
             self.handle = std::ptr::null_mut();
             self.device_ptr = std::ptr::null_mut();
         }
@@ -649,48 +691,5 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         self.cleanup();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Locks the congestion-signal arithmetic. Every assertion lives in ONE
-    /// test on purpose: `STREAM_BITRATE_KBPS`/`CONGESTION_BITRATE_KBPS` are
-    /// process-global atomics, and `cargo test` runs test fns in parallel
-    /// threads — split across two tests these would race each other.
-    ///
-    /// No FFI is touched here (no `reconfigure_bitrate`), so this runs without
-    /// a GPU, an encoder session, or nova_shim.dll being loadable.
-    #[test]
-    fn congestion_signal_cuts_20_percent_and_collapses_bursts() {
-        // No session (bitrate 0) ⇒ signalling must be a no-op. This is exactly
-        // the state the Worker was stuck in before it published its bitrate,
-        // which silently disabled dynamic QoS for the whole split deployment.
-        set_stream_bitrate_kbps(0);
-        let _ = take_congestion_bitrate(); // clear any leftover
-        signal_congestion_reduction();
-        assert_eq!(take_congestion_bitrate(), None, "no session ⇒ no reduction");
-
-        // Active session: a loss report cuts to 80% of the current target.
-        set_stream_bitrate_kbps(90_400);
-        signal_congestion_reduction();
-        // A burst of further reports must collapse into the SAME pending
-        // reduction rather than stacking down toward the floor.
-        signal_congestion_reduction();
-        signal_congestion_reduction();
-        assert_eq!(take_congestion_bitrate(), Some(72_320));
-
-        // Claiming clears the signal — the ramp-back branch relies on this.
-        assert_eq!(take_congestion_bitrate(), None);
-
-        // The cut is floored so congestion can never collapse the stream to
-        // an unusable bitrate.
-        set_stream_bitrate_kbps(1_100);
-        signal_congestion_reduction();
-        assert_eq!(take_congestion_bitrate(), Some(1_000));
-
-        set_stream_bitrate_kbps(0); // leave the global clean for other tests
     }
 }

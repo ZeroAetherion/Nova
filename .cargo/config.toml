@@ -1,0 +1,21 @@
+# Windows MSVC builds link the C runtime statically, so nova-server.exe,
+# nova-relay.exe and everything else built for Windows from this workspace
+# needs no Visual C++ Redistributable: a fresh Windows 10/11 install does not
+# have one, and Nova would not start there. nova_shim.dll is compiled /MT to
+# match (nova-server/build.rs). This is the Windows twin of the Linux build's
+# statically linked libstdc++.
+#
+# C dependencies follow it: `cc`-built ones (ring) emit /MT objects, and
+# cmake-built ones (aws-lc-sys, audiopus_sys) get CMAKE_MSVC_RUNTIME_LIBRARY
+# from the cmake crate. CI's import check (.github/workflows/release.yml)
+# fails the build if VCRUNTIME140, MSVCP140 or any other non-inbox DLL ever
+# reappears as a load-time import, so a dependency that ignores crt-static is
+# caught there, not on a user's PC.
+#
+# Note: setting RUSTFLAGS in the environment REPLACES these flags
+# (xbox/build-bridge.ps1 does, and sets crt-static itself).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

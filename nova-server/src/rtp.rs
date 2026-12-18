@@ -4,6 +4,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use reed_solomon_erasure::galois_8::ReedSolomon;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
@@ -712,9 +713,12 @@ fn tx_worker(socket: UdpSocket, rx: Receiver<TxCmd>, buf_tx: SyncSender<Vec<u8>>
     // HIGHEST (one notch below the capture thread's TIME_CRITICAL): the
     // pacing spins must not be preempted by background threads, but must
     // never starve capture/encode either.
+    #[cfg(windows)]
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    // Linux: left at the default policy until the host's scheduling work
+    // (rtkit / RLIMIT_NICE) lands with the rest of `priority.rs`'s equivalent.
 
     let mut eng = TxEngine::new(socket);
     while let Ok(cmd) = rx.recv() {
@@ -1174,6 +1178,7 @@ pub(crate) fn list_nal_types(data: &[u8], is_hevc: bool) -> Vec<u8> {
 /// The returned value goes in byte 3 of the NV_VIDEO_PACKET frame header
 /// (passed into `RtpSender::send_frame` by the caller, which needs the
 /// classification anyway for its first-IDR gate — one scan per frame total).
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 pub(crate) fn detect_frame_type(data: &[u8], is_hevc: bool, is_av1: bool) -> u8 {
     if is_av1 {
         return if av1_is_keyframe(data) { 2 } else { 1 };
@@ -1210,6 +1215,7 @@ pub(crate) fn detect_frame_type(data: &[u8], is_hevc: bool, is_av1: bool) -> u8 
 /// `obu_size` LEB128 field (NVENC sets `obu_has_size_field`); if an OBU lacks a
 /// size field we can't advance past it, but the sequence header sits at the
 /// front of a key temporal unit so it is seen before that matters.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn av1_is_keyframe(data: &[u8]) -> bool {
     const OBU_SEQUENCE_HEADER: u8 = 1;
     let mut i = 0usize;
@@ -1236,6 +1242,7 @@ fn av1_is_keyframe(data: &[u8]) -> bool {
 }
 
 /// Read an unsigned LEB128 (AV1 `leb128()`), returning `(value, bytes_read)`.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Worker-side: no Linux consumer until the capture/encode Worker
 fn read_leb128(data: &[u8]) -> (u64, usize) {
     let mut value = 0u64;
     let mut i = 0;

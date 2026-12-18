@@ -50,12 +50,9 @@ use std::path::{Path, PathBuf};
 
 use crate::debug;
 
-/// The project's issue tracker.
-///
-/// A constant rather than only a config default, so a `nova.toml` that predates
-/// `[bugreport]` — or one where the field was blanked — still files against
-/// somewhere real instead of building a URL with an empty owner.
-pub const DEFAULT_REPOSITORY: &str = "Zero19-85/Nova";
+/// The project's issue tracker — defined beside `[bugreport]` in `config.rs`
+/// (Linux Phase 0), which reads it on every platform.
+pub use crate::config::DEFAULT_BUG_REPOSITORY as DEFAULT_REPOSITORY;
 
 /// How much of the log tail to include.
 ///

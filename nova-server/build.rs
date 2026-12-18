@@ -5,6 +5,19 @@ use std::path::{Path, PathBuf};
 include!("../build-support/version_rc.rs");
 
 fn main() {
+    // Linux: the portable half of the shim (the NVENC session core and its
+    // CUDA input) is built into a static archive and linked into nova-server.
+    // Every vendor runtime it touches (libcuda, libnvidia-encode) is dlopen'd,
+    // never linked, and the C++ runtime is linked statically: CI's
+    // `readelf -d` check holds both lines. Everything after this is Windows.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        build_linux_nvenc();
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
     let out_dir      = std::env::var("OUT_DIR").unwrap();
     let out_path     = PathBuf::from(&out_dir);
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -55,8 +68,25 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.cpp");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoder.h");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.h");
+    // The NVENC session core (Linux port, Phase 3): shared by the D3D11 and CUDA
+    // input adapters. nvcuda is loaded at run time by cuda_driver.cpp, never linked.
+    println!("cargo:rerun-if-changed=shim/nvenc_session.cpp");
+    println!("cargo:rerun-if-changed=shim/nvenc_session.h");
+    println!("cargo:rerun-if-changed=shim/encode_requests.cpp");
+    println!("cargo:rerun-if-changed=shim/encode_requests.h");
+    println!("cargo:rerun-if-changed=shim/cuda_driver.cpp");
+    println!("cargo:rerun-if-changed=shim/cuda_driver.h");
+    println!("cargo:rerun-if-changed=shim/nvenc_cuda.cpp");
+    println!("cargo:rerun-if-changed=shim/nvenc_cuda.h");
+    println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.cpp");
+    println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
     println!("cargo:rerun-if-changed=shim/nvencodeapi.def");
+    println!("cargo:rerun-if-changed=shim/hwenc.h");
+    println!("cargo:rerun-if-changed=shim/amf_encoder.cpp");
+    println!("cargo:rerun-if-changed=shim/vpl_encoder.cpp");
+    // Vendored, MIT: AMD AMF headers and the Intel libvpl dispatcher.
+    println!("cargo:rerun-if-changed=shim/third_party");
     println!("cargo:rerun-if-changed=../build-support/version_rc.rs");
 
     // ── UAC manifest + app icon (nova-server binary only) ────────────────────
@@ -91,6 +121,72 @@ fn main() {
     }
 }
 
+// ── Linux: the NVENC-on-CUDA half of the shim ──────────────────────────────
+
+/// The shim files that compile on Linux. shim.cpp itself (D3D11, WASAPI,
+/// AMF, VPL) stays Windows-only; nvenc_linux.cpp is the Linux C API over the
+/// same session core the Windows DLL uses.
+const LINUX_NVENC_SRCS: [&str; 7] = [
+    "shim/NvEncoder/NvEncoder.cpp",
+    "shim/NvEncoder/NvEncoderCuda.cpp",
+    "shim/nvenc_session.cpp",
+    "shim/encode_requests.cpp",
+    "shim/cuda_driver.cpp",
+    "shim/nvenc_cuda.cpp",
+    "shim/nvenc_linux.cpp",
+];
+
+fn build_linux_nvenc() {
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .include("shim")
+        .include("shim/include")
+        .include("shim/NvEncoder")
+        // The vendored SDK headers are not ours to warn about.
+        .warnings(false)
+        .flag_if_supported("-fvisibility=hidden")
+        // The C++ runtime is linked statically below, not as libstdc++.so.
+        .cpp_link_stdlib(None);
+    for src in LINUX_NVENC_SRCS {
+        build.file(src);
+    }
+    build.compile("nova_nvenc");
+
+    // Static libstdc++ (GCC runtime library exception), so nova-server's
+    // NEEDED list stays libpipewire, libopus, libgcc_s, libm, libc. `-bundle`
+    // keeps the archive out of the rlib: each final link pulls only the
+    // objects the shim needs.
+    let compiler = build.get_compiler();
+    let out = std::process::Command::new(compiler.path())
+        .arg("-print-file-name=libstdc++.a")
+        .output()
+        .expect("could not ask the C++ compiler where libstdc++.a is");
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let dir = path
+        .parent()
+        .filter(|_| path.is_absolute() && path.exists())
+        .unwrap_or_else(|| panic!("libstdc++.a not found (the compiler answered {path:?}) — install libstdc++-dev for g++"));
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static:-bundle=stdc++");
+
+    for src in LINUX_NVENC_SRCS {
+        println!("cargo:rerun-if-changed={src}");
+    }
+    for header in [
+        "shim/NvEncoder/NvEncoder.h",
+        "shim/NvEncoder/NvEncoderCuda.h",
+        "shim/nvenc_session.h",
+        "shim/encode_requests.h",
+        "shim/cuda_driver.h",
+        "shim/nvenc_cuda.h",
+        "shim/include/nvEncodeAPI.h",
+    ] {
+        println!("cargo:rerun-if-changed={header}");
+    }
+}
+
 // ── C++ shim DLL build ────────────────────────────────────────────────────────
 
 fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &Path) {
@@ -105,6 +201,11 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         "shim/shim.cpp",
         "shim/NvEncoder/NvEncoder.cpp",
         "shim/NvEncoder/NvEncoderD3D11.cpp",
+        "shim/NvEncoder/NvEncoderCuda.cpp",
+        "shim/nvenc_session.cpp",
+        "shim/encode_requests.cpp",
+        "shim/cuda_driver.cpp",
+        "shim/nvenc_cuda.cpp",
         "shim/audio_shim.cpp",
         // Bug-reporter frame capture and local recording. Both are teed off the
         // existing encode path rather than duplicating it — see each file's
@@ -112,14 +213,31 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         // the encoder's link surface (developer rule #1).
         "shim/snapshot.cpp",
         "shim/recorder.cpp",
+        // AMD AMF and Intel Quick Sync backends (shim/hwenc.h). Both load their
+        // vendor runtime with LoadLibrary at session time; nothing they need is
+        // linked here, so they add no import to nova_shim.dll.
+        "shim/amf_encoder.cpp",
+        "shim/vpl_encoder.cpp",
     ];
     let includes = [
         "shim",
         "shim/NvEncoder",
         "shim/include",
+        "shim/third_party/amf/include",
+        "shim/third_party/libvpl/api",
     ];
 
     // ── Step 1: compile each .cpp → .obj ─────────────────────────────────────
+    //
+    // /MT, the static CRT, on every object (the libvpl ones below too): a
+    // fresh Windows install has no Visual C++ Redistributable, and a /MD shim
+    // imported MSVCP140/VCRUNTIME140(_1).dll, so Nova could not load at all
+    // there. The Rust binaries match it with `+crt-static`
+    // (.cargo/config.toml). The shim and the exe then each carry their own
+    // CRT and heap, which is safe because nothing allocated on one side of the
+    // FFI is ever freed on the other: every export fills caller-owned buffers
+    // or hands out Win32/COM handles. Keep it that way. CI fails if any
+    // vcruntime/msvcp import comes back.
     let mut objs: Vec<PathBuf> = Vec::new();
     for src in &srcs {
         let stem = Path::new(src)
@@ -133,7 +251,7 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
            .arg("/std:c++17")
            .arg("/EHsc")       // C++ exception handling
            .arg("/O2")         // optimise
-           .arg("/MD")         // link DLL-CRT (compatible with Rust's MSVCRT)
+           .arg("/MT")         // STATIC CRT: no vcruntime140/msvcp140 dependency (see below)
            .arg("/DWIN32")
            .arg("/D_WIN32")
            .arg("/DWIN32_LEAN_AND_MEAN");
@@ -149,6 +267,50 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
             .unwrap_or_else(|e| panic!("Failed to spawn cl.exe for {src}: {e}"));
         assert!(status.success(), "cl.exe failed on {src}");
 
+        objs.push(obj);
+    }
+
+    // ── Step 1b: the Intel libvpl dispatcher (vendored, MIT) ─────────────────
+    // Compiled from source into nova_shim.dll, exactly as upstream's CMake
+    // builds it on Windows (same file list, MFX_DEPRECATED_OFF). It finds the
+    // Intel GPU runtime the driver installed and loads it with LoadLibrary, so
+    // no Intel SDK is needed to build and no Intel DLL is a link dependency.
+    let vpl_srcs = [
+        "src/windows/main.cpp",
+        "src/windows/mfx_critical_section.cpp",
+        "src/windows/mfx_dispatcher.cpp",
+        "src/windows/mfx_dispatcher_log.cpp",
+        "src/windows/mfx_driver_store_loader.cpp",
+        "src/windows/mfx_dxva2_device.cpp",
+        "src/windows/mfx_function_table.cpp",
+        "src/windows/mfx_library_iterator.cpp",
+        "src/windows/mfx_load_dll.cpp",
+        "src/windows/mfx_win_reg_key.cpp",
+        "src/mfx_dispatcher_vpl.cpp",
+        "src/mfx_dispatcher_vpl_loader.cpp",
+        "src/mfx_dispatcher_vpl_config.cpp",
+        "src/mfx_dispatcher_vpl_lowlatency.cpp",
+        "src/mfx_dispatcher_vpl_log.cpp",
+        "src/mfx_dispatcher_vpl_msdk.cpp",
+        "src/mfx_config_interface/mfx_config_interface.cpp",
+        "src/mfx_config_interface/mfx_config_interface_string_api.cpp",
+    ];
+    let vpl_root = format!("{manifest_dir}/shim/third_party/libvpl");
+    for src in &vpl_srcs {
+        let stem = Path::new(src).file_stem().unwrap().to_str().unwrap();
+        let obj = out_dir.join(format!("libvpl_{stem}.obj"));
+        let mut cmd = cl.to_command();
+        cmd.arg("/nologo").arg("/c").arg("/std:c++17").arg("/EHsc").arg("/O2").arg("/MT")
+           .arg("/W0")                       // third-party code: its warnings are upstream's
+           .arg("/DWIN32").arg("/D_WINDOWS")
+           .arg("/DMFX_DEPRECATED_OFF")
+           .arg(format!("/I{vpl_root}/api"))
+           .arg(format!("/I{vpl_root}/libvpl"))
+           .arg(format!("/Fo{}", obj.display()))
+           .arg(format!("{vpl_root}/libvpl/{src}"));
+        let status = cmd.status()
+            .unwrap_or_else(|e| panic!("Failed to spawn cl.exe for libvpl {src}: {e}"));
+        assert!(status.success(), "cl.exe failed on libvpl {src}");
         objs.push(obj);
     }
 
@@ -198,6 +360,15 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
        // NVENC: import lib for nvEncodeAPI64.dll (ships with the NVIDIA
        // driver), generated above.
        .arg(&nvenc_lib)
+       // DELAY-loaded: nvEncodeAPI64.dll only exists where an NVIDIA driver
+       // is installed, and a static import would stop nova_shim.dll (and so
+       // Nova) from loading at all on an AMD- or Intel-only PC. The shim asks
+       // NvencRuntimeAvailable() before its first NVENC call; on an NVIDIA PC
+       // the DLL resolves at that first call, exactly as before.
+       .arg("/DELAYLOAD:nvEncodeAPI64.dll")
+       .arg("delayimp.lib")
+       // Registry + DXGI enumeration used by the libvpl dispatcher.
+       .arg("advapi32.lib")
        // D3D / DXGI / compiler
        .arg("d3d11.lib")
        .arg("dxgi.lib")

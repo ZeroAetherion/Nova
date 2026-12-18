@@ -9,6 +9,15 @@
 # one commit, dependencies are pinned by Cargo.lock (--locked), and the
 # toolchain, Inno Setup and every action are pinned to exact versions.
 # No build cache is used, so nothing from an earlier run can reach a release.
+#
+# A separate Linux job (ubuntu-24.04) builds and tests nova-server for Linux,
+# builds libnova_vaapi.so (the dlopen'd VA-API encoder), checks that neither
+# links a vendor runtime it must not, and runs the Linux host end to end — the
+# real Master with its Worker, which falls back to the test pattern on a
+# runner with no GPU — driven by echo-client and a GameStream smoke client. It
+# produces no artifact and does not gate the release, which is why it alone
+# may cache (its minimal FFmpeg build). The capture, VA-API, uinput and audio
+# backends have not run on real hardware yet (see nova-server/src/linux/mod.rs).
 
 name: Build and release
 
@@ -77,25 +86,13 @@ jobs:
           }
           "version=$server" >> $env:GITHUB_OUTPUT
 
-      # nova_shim.dll imports nvEncodeAPI64.dll, which only an NVIDIA display
-      # driver installs; this runner has none, so nothing linking the shim
-      # would load. A stub (.github/ci/nvenc_stub.c) answering "no encode
-      # device" stands in for the tests. It lives outside dist/, is on PATH for
-      # the test step only, and is never packaged.
-      - name: Build the test-only NVENC stand-in
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $dir = Join-Path $env:RUNNER_TEMP 'nvenc-stub'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /LD /O2 .github\ci\nvenc_stub.c /Fe:`"$dir\nvEncodeAPI64.dll`" /Fo:`"$dir\\`""
-          if ($LASTEXITCODE) { throw "Building the NVENC stand-in failed" }
-          "NVENC_STUB_DIR=$dir" >> $env:GITHUB_ENV
-
+      # No GPU and no display driver on this runner. nova_shim.dll delay-loads
+      # nvEncodeAPI64.dll and the AMD/Intel runtimes are opened with
+      # LoadLibrary, so the test executables must start with none of them
+      # present: this step is also the proof that Nova runs on a PC without an
+      # NVIDIA driver.
       - name: Test the workspace
-        run: |
-          $env:PATH = "$env:NVENC_STUB_DIR;$env:PATH"
-          cargo test --workspace --locked
+        run: cargo test --workspace --locked
 
       - name: Build release binaries
         run: cargo build --release --locked -p nova-server -p nova-relay
@@ -111,6 +108,70 @@ jobs:
             if ($v.ProductName -ne 'Nova' -or $v.ProductVersion -ne $env:VERSION -or $v.FileVersion -ne $env:VERSION) { $bad++ }
           }
           if ($bad) { throw "$bad file(s) carry the wrong product name or version" }
+
+      # Every load-time import of the three shipped binaries must be a DLL that
+      # a fresh Windows 10/11 install already has, or nova_shim.dll itself.
+      # This is what keeps Nova starting on a bare-metal PC:
+      #   - no VCRUNTIME140 / MSVCP140 / api-ms-win-crt-*: the C runtime is
+      #     linked statically (.cargo/config.toml +crt-static, the shim /MT),
+      #     so no Visual C++ Redistributable is needed. A C dependency that
+      #     ignores crt-static shows up here.
+      #   - GPU vendor runtimes are never load-time imports: nvEncodeAPI64.dll
+      #     is the one allowed DELAY import (a static one stops Nova starting
+      #     on an AMD- or Intel-only PC), nvcuda.dll / amfrt64.dll / the VPL
+      #     runtime are LoadLibrary'd and must not appear at all.
+      # A new import is fine if Windows ships it: add it to $inbox, with care.
+      - name: Check every import is part of Windows
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $inbox = @(
+            'kernel32.dll', 'ntdll.dll', 'advapi32.dll', 'user32.dll', 'gdi32.dll',
+            'ole32.dll', 'oleaut32.dll', 'shell32.dll', 'comctl32.dll', 'shlwapi.dll',
+            'ws2_32.dll', 'iphlpapi.dll', 'bcrypt.dll', 'bcryptprimitives.dll', 'crypt32.dll', 'secur32.dll', 'ncrypt.dll',
+            'avrt.dll', 'winmm.dll', 'cfgmgr32.dll', 'setupapi.dll', 'newdev.dll',
+            'wtsapi32.dll', 'userenv.dll', 'powrprof.dll', 'version.dll', 'dwmapi.dll', 'uxtheme.dll',
+            'd3d11.dll', 'dxgi.dll', 'd3dcompiler_47.dll', 'windowscodecs.dll'
+          )
+          $own = @('nova_shim.dll')
+          $delayAllowed = @('nvencodeapi64.dll')
+          $bad = 0
+          foreach ($f in 'nova-server.exe', 'nova_shim.dll', 'nova-relay.exe') {
+            $out = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /dependents target\release\$f"
+            if ($LASTEXITCODE) { throw "dumpbin failed on $f" }
+            $section = ''
+            $static = @(); $delay = @()
+            foreach ($line in $out) {
+              if ($line -match 'Image has the following dependencies') { $section = 'static'; continue }
+              if ($line -match 'Image has the following delay load dependencies') { $section = 'delay'; continue }
+              if ($line -match '^\s*Summary') { $section = ''; continue }
+              if ($section -and $line -match '^\s+(\S+\.dll)\s*$') {
+                if ($section -eq 'static') { $static += $Matches[1].ToLower() } else { $delay += $Matches[1].ToLower() }
+              }
+            }
+            "{0}`n  load time: {1}`n  delayed:   {2}" -f $f, ($static -join ', '), ($delay -join ', ')
+            foreach ($d in $static) {
+              if ($inbox -contains $d -or $own -contains $d -or $d -like 'api-ms-win-core-*') { continue }
+              "::error::$f imports $d at load time, which a fresh Windows install does not have"
+              $bad++
+            }
+            foreach ($d in $delay) {
+              if ($delayAllowed -contains $d) { continue }
+              "::error::$f delay-loads $d, which is not on the allowed list"
+              $bad++
+            }
+            if ($f -eq 'nova_shim.dll' -and -not ($delay -contains 'nvencodeapi64.dll')) {
+              "::error::nova_shim.dll does not delay-load nvEncodeAPI64.dll (is NVENC linked at all?)"
+              $bad++
+            }
+          }
+          if ($bad) { throw "$bad import(s) a bare-metal Windows PC cannot satisfy" }
+          "Every load-time import is part of Windows; the C runtime is static; NVENC is delay-loaded"
+
+      # The third-party installers nova.iss bundles (ViGEmBus), fetched from
+      # upstream and checked against a pinned SHA-256 and signer.
+      - name: Fetch the bundled third-party installers
+        run: ./build-support/fetch-redist.ps1
 
       # The installer ships upstream's signed driver files unmodified; a
       # checkout that altered them would produce a driver Windows refuses.
@@ -173,6 +234,199 @@ jobs:
         with:
           name: nova-installer-unsigned-${{ steps.version.outputs.version }}
           path: dist/installer/
+          if-no-files-found: error
+
+  linux:
+    name: Build and test (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      # Headers for the Linux backends: PipeWire (portal capture + monitor
+      # audio, bindgen needs libclang), Opus, DRM (KMS capture, later) and
+      # VA-API (only libnova_vaapi.so compiles against it: the binary must
+      # never LINK a vendor runtime, see the readelf step). ffmpeg decodes
+      # what the end-to-end step receives.
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev libopus-dev libdrm-dev libva-dev libclang-dev \
+            cmake pkg-config ffmpeg
+
+      - name: Test nova-core and nova-server
+        run: cargo test --locked -p nova-core -p nova-server
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p nova-server -p echo-client
+
+      # The Linux twin of the nova_shim.dll delay-load check: a load-time
+      # dependency on libnvidia-encode, libcuda or libva would stop Nova from
+      # starting on any PC without that vendor's driver. They are dlopen'd.
+      # libstdc++ is linked statically (the NVENC core is C++, build.rs), so
+      # the binary does not tie itself to the system's C++ runtime either.
+      - name: Check nova-server links no vendor runtime
+        run: |
+          set -euo pipefail
+          bin=target/release/nova-server
+          needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+          echo "NEEDED:"; echo "$needed" | sed 's/^/  /'
+          bad=$(echo "$needed" | grep -E '^(libnvidia-encode|libcuda|libva)([.-]|$)' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::nova-server links vendor runtime(s) at load time: $bad"
+            exit 1
+          fi
+          cxx=$(echo "$needed" | grep -E '^libstdc\+\+' || true)
+          if [ -n "$cxx" ]; then
+            echo "::error::nova-server needs the system C++ runtime ($cxx): libstdc++ must be linked statically"
+            exit 1
+          fi
+          "$bin" --version
+
+      # libnova_vaapi.so = nova_vaapi.c + a static FFmpeg holding only the
+      # h264/hevc/av1 VA-API encoders. The FFmpeg build is cached, keyed on the
+      # script that pins its version, checksum and configure line.
+      - name: Cache the minimal FFmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/nova-vaapi-work
+          key: nova-vaapi-ffmpeg-ubuntu-24.04-${{ hashFiles('nova-server/vaapi/build.sh') }}
+
+      - name: Build libnova_vaapi.so
+        run: bash nova-server/vaapi/build.sh target/release target/nova-vaapi-work
+
+      # The library may need libva (that is its job) and nothing else from a
+      # vendor, and must export only its own C ABI: FFmpeg stays private, so
+      # it can never collide with a system libavcodec in the same process.
+      - name: Check libnova_vaapi.so
+        run: |
+          set -euo pipefail
+          lib=target/release/libnova_vaapi.so
+          needed=$(readelf -d "$lib" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+          echo "NEEDED:"; echo "$needed" | sed 's/^/  /'
+          bad=$(echo "$needed" | grep -vE '^(libva|libva-drm|libm|libc|ld-linux-x86-64)\.so\.' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::libnova_vaapi.so needs unexpected libraries: $bad"
+            exit 1
+          fi
+          exports=$(nm -D --defined-only "$lib" | awk '$2 ~ /^[TDBR]$/ { print $3 }')
+          echo "Exports:"; echo "$exports" | sed 's/^/  /'
+          stray=$(echo "$exports" | grep -v '^nova_vaapi_' || true)
+          if [ -n "$stray" ]; then
+            echo "::error::libnova_vaapi.so exports more than its C ABI: $stray"
+            exit 1
+          fi
+
+      # What a user's `nova-server probe` says, run with the library beside
+      # the binary. The runner has no GPU, no desktop portal and no uinput
+      # access, so 1 (would stream the test pattern) is the expected answer;
+      # 2 means the library failed to load or its ABI check failed.
+      - name: Probe (library loads, no GPU expected)
+        run: |
+          set +e
+          target/release/nova-server probe
+          rc=$?
+          set -e
+          echo "probe exit: $rc"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "::error::nova-server probe could not load libnova_vaapi.so (exit $rc)"
+            exit 1
+          fi
+
+      # The uinput devices for real, when the runner's kernel has uinput:
+      # keyboard, relative mouse and absolute pointer accept events; a virtual
+      # gamepad, fed a Moonlight pad packet, reads back through its evdev node
+      # as an Xbox 360 pad (ids, buttons, axes, current state) that udev tags
+      # ID_INPUT_JOYSTICK; and rumble a "game" uploads and plays on that node
+      # reaches the rumble sink. Run as root so the event nodes can be opened;
+      # NOVA_REQUIRE_EVDEV turns every evdev check from best-effort into required.
+      - name: uinput devices and gamepads
+        run: |
+          sudo modprobe uinput 2>/dev/null || true
+          if [ ! -e /dev/uinput ]; then
+            echo "::notice::no /dev/uinput on this runner; skipping the device test"
+            exit 0
+          fi
+          bin=$(cargo test --locked -p nova-server --lib --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true and .target.name == "nova_server") | .executable' | tail -1)
+          sudo NOVA_REQUIRE_EVDEV=1 "$bin" uinput --ignored --nocapture --test-threads=1
+
+      # The ghost sink against a real PipeWire + WirePlumber, started for this
+      # step on a private runtime dir: a session with host_audio = false makes
+      # the ghost the default output (and WirePlumber routes playback to it),
+      # its monitor is captured into Opus, the user's output comes back at the
+      # end, and a crash leftover is healed at the next start.
+      - name: PipeWire ghost sink (live daemon)
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y --no-install-recommends pipewire wireplumber dbus-daemon
+          export XDG_RUNTIME_DIR=$(mktemp -d) NOVA_DATA_DIR=$(mktemp -d) XDG_STATE_HOME=$(mktemp -d)
+          chmod 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            pipewire > "$XDG_RUNTIME_DIR/pw.log" 2>&1 &
+            for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
+            wireplumber > "$XDG_RUNTIME_DIR/wp.log" 2>&1 &
+            for i in $(seq 50); do pw-metadata -n default 2>/dev/null | grep -q . && break; sleep 0.1; done
+            rc=0
+            cargo test --locked -p nova-server --lib ghost_sink_live -- --ignored --nocapture || rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "--- pipewire"; tail -n 30 "$XDG_RUNTIME_DIR/pw.log"
+              echo "--- wireplumber"; tail -n 30 "$XDG_RUNTIME_DIR/wp.log"
+            fi
+            kill %1 %2 2>/dev/null || true
+            exit $rc
+          '
+
+      # The tray icon on a private session bus with a stand-in tray host
+      # (StatusNotifierWatcher): it registers, its properties and its dbusmenu
+      # layout read back, and a click reaches the host. Then systemd itself
+      # checks the start-at-sign-in unit Nova writes.
+      - name: Tray icon and sign-in unit
+        timeout-minutes: 5
+        run: |
+          export NOVA_DATA_DIR=$(mktemp -d) XDG_CONFIG_HOME=$(mktemp -d)
+          dbus-run-session -- cargo test --locked -p nova-server --lib tray_live -- --ignored --nocapture
+          cargo test --locked -p nova-server --lib systemd_accepts_the_unit -- --ignored --nocapture
+
+      # The Linux host as a user runs it: the real Master and its Worker over
+      # the Unix-socket IPC, the Worker on the test pattern (no GPU). mDNS,
+      # pairing (PIN via `nova-server pin`), an Echo session and a GameStream
+      # (RTSP) session, both decoded by ffmpeg and their pixels checked, then a
+      # clean SIGTERM. See the script.
+      - name: End to end (host, Echo, GameStream)
+        timeout-minutes: 5
+        run: bash .github/scripts/linux_e2e.sh target/release
+
+      # The portable test bundle (nova-server, libnova_vaapi.so, test-probe.sh,
+      # the uinput rule): built here because ubuntu-24.04's glibc (2.39) is the
+      # floor the bundle promises. Not part of the release; a download for
+      # testing on real Linux hardware.
+      - name: Package the Linux test bundle
+        run: |
+          bash .github/scripts/package_linux_test.sh target/release dist/linux
+          for f in dist/linux/nova-linux-test/*.sh; do bash -n "$f"; done
+          sh dist/linux/nova-linux-test/test-probe.sh || [ $? -eq 1 ]
+
+      - name: Upload the Linux test bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nova-linux-test
+          path: dist/linux/nova-linux-test.tar.gz
           if-no-files-found: error
 
   release:

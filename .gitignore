@@ -112,3 +112,7 @@ xbox/dist/
 xbox/EchoXbox/ffmpeg/
 # libopus, staged by `xbox/build-opus.ps1` (static /MD lib + headers).
 xbox/EchoXbox/opus/
+
+# Third-party installers nova.iss bundles, fetched and hash-checked by
+# build-support\fetch-redist.ps1 (upstream's signed binaries, not ours to version).
+/build-support/redist/

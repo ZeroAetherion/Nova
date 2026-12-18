@@ -71,6 +71,47 @@ NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType, void *pDevice, uint32_t nWi
     m_hEncoder = hEncoder;
 }
 
+#if !defined(_WIN32)
+// Nova (Linux port, Phase 3): the NVENC runtime is never a load-time
+// dependency of the host -- the same rule as the Windows delay-load -- so on
+// Linux the two entry points are resolved from libnvidia-encode.so.1 when the
+// first encoder is created, and a missing driver is an ordinary NVENC error
+// rather than a host that cannot start. The handle is kept for the process
+// lifetime, as a delay-loaded DLL is on Windows.
+#include <dlfcn.h>
+
+namespace {
+typedef NVENCSTATUS (NVENCAPI *PfnGetMaxSupportedVersion)(uint32_t*);
+typedef NVENCSTATUS (NVENCAPI *PfnCreateInstance)(NV_ENCODE_API_FUNCTION_LIST*);
+
+void* NvEncLibrary()
+{
+    static void* lib = dlopen("libnvidia-encode.so.1", RTLD_NOW | RTLD_LOCAL);
+    return lib;
+}
+
+NVENCSTATUS NovaDlGetMaxSupportedVersion(uint32_t* version)
+{
+    void* lib = NvEncLibrary();
+    auto fn = lib ? reinterpret_cast<PfnGetMaxSupportedVersion>(
+                        dlsym(lib, "NvEncodeAPIGetMaxSupportedVersion")) : nullptr;
+    return fn ? fn(version) : NV_ENC_ERR_NO_ENCODE_DEVICE;
+}
+
+NVENCSTATUS NovaDlCreateInstance(NV_ENCODE_API_FUNCTION_LIST* list)
+{
+    void* lib = NvEncLibrary();
+    auto fn = lib ? reinterpret_cast<PfnCreateInstance>(
+                        dlsym(lib, "NvEncodeAPICreateInstance")) : nullptr;
+    return fn ? fn(list) : NV_ENC_ERR_NO_ENCODE_DEVICE;
+}
+} // namespace
+// The SDK header declares the real entry points; LoadNvEncApi below calls
+// these instead.
+#define NvEncodeAPIGetMaxSupportedVersion NovaDlGetMaxSupportedVersion
+#define NvEncodeAPICreateInstance         NovaDlCreateInstance
+#endif
+
 void NvEncoder::LoadNvEncApi()
 {
 
