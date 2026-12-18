@@ -235,6 +235,11 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
         }
     }
 
+    // Which host the last stream attempt was for. Unlike `activeHostId` it is
+    // not cleared when the session ends, because a dead pairing is reported by
+    // the very error that ends it.
+    var lastConnectId by remember { mutableStateOf<String?>(null) }
+
     var settingsOpen by remember { mutableStateOf(false) }
     var sheetHostId by remember { mutableStateOf<String?>(null) }
     var addOpen by remember { mutableStateOf(false) }
@@ -243,6 +248,18 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
 
     fun say(message: String) {
         scope.launch { snackbar.showSnackbar(message) }
+    }
+
+    LaunchedEffect(state.pairingLost) {
+        val code = state.pairingLost ?: return@LaunchedEffect
+        lastConnectId?.let { store.pairingLost(it) }
+        controller.pairingLostHandled()
+        say(
+            if (code == "host_identity_changed")
+                "This PC has a new identity (reinstalled?). Tap it to pair again."
+            else
+                "This PC no longer trusts this device. Tap it to pair again."
+        )
     }
 
     /**
@@ -268,6 +285,7 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
             !host.streamable -> say("No route to this host — hold the card to set an address or a relay.")
             else -> {
                 activeHostId = host.id
+                lastConnectId = host.id
                 controller.connect(host, prefs, appId)
             }
         }

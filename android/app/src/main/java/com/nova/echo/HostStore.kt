@@ -377,6 +377,21 @@ class HostStore private constructor(context: Context) {
         if (duplicate >= 0) list.removeAt(duplicate)
     }
 
+    /**
+     * The host proved the stored pairing is dead: it presented a different
+     * certificate (Nova or Windows reinstalled) or no longer trusts ours
+     * (unpaired from the tray). The card stays, with its name, alias and
+     * addresses, and goes back to the before-pairing state, so a tap pairs again.
+     *
+     * Only ever called on an authenticated answer from the host (an error
+     * event carrying `code`), never on a dropped connection or an mDNS record,
+     * which anyone on the LAN can forge.
+     */
+    fun pairingLost(id: String) = mutate { list ->
+        val index = list.indexOfFirst { it.id == id }
+        if (index >= 0) list[index] = list[index].copy(fingerprint = "", paired = false)
+    }
+
     /** Forget a host entirely — card, alias, cached relay, and identity. */
     fun forget(id: String) = mutate { list -> list.removeAll { it.id == id } }
 
