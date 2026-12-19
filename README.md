@@ -9,7 +9,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 <br>
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://github.com/ZeroAetherion/Nova/releases/latest)
-[![Linux](https://img.shields.io/badge/Linux-preview-FCC624?logo=linux&logoColor=black)](https://github.com/ZeroAetherion/Nova/releases/tag/linux-preview-1)
+[![Linux](https://img.shields.io/badge/Linux-.deb%20%7C%20any%20distro-FCC624?logo=linux&logoColor=black)](https://github.com/ZeroAetherion/Nova/releases/latest)
 [![Xbox](https://img.shields.io/badge/Xbox-Microsoft%20Store-107C10?logo=xbox&logoColor=white)](https://apps.microsoft.com/detail/9NBGGQF3D377)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/ZeroAetherion/Nova/releases/latest)
 
@@ -26,12 +26,13 @@
 | You want to… | Get | Where |
 |---|---|---|
 | **Host** on a Windows 10/11 PC | `Nova_Setup_<version>.exe` | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) |
+| **Host** on Debian / Ubuntu / Pop!_OS | `nova-server_<version>-1_amd64.deb` | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) (see [Linux](#linux)) |
+| **Host** on Fedora, Arch, openSUSE or any other distro | `nova-linux-test.tar.gz` (universal installer) | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) (see [Linux](#linux)) |
 | **Play** on Xbox Series X\|S | **Echo Stream Client** | [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377) |
 | **Play** on Android 8.0+ | `echo-android-v<version>.apk` | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) (sideload) |
 | **Play** on anything else | Moonlight | [moonlight-stream.org](https://moonlight-stream.org) |
-| **Host** on Linux | `nova-linux-test.tar.gz` | [Linux Preview](https://github.com/ZeroAetherion/Nova/releases/tag/linux-preview-1) (see [Linux](#linux-preview)) |
 
-1. **Install Nova on the PC.** Run `Nova_Setup_<version>.exe` (it needs administrator rights). It sets up the Nova service, the virtual display, the virtual controller driver and the firewall rules; nothing else needs installing first. The files are not code-signed yet, so Windows SmartScreen warns about an unknown publisher: check the file against `SHA256SUMS.txt` from the release, then choose **More info → Run anyway**.
+1. **Install Nova on the PC.** On **Linux**: `sudo apt install ./nova-server_<version>-1_amd64.deb`, or on any other distribution extract `nova-linux-test.tar.gz` and run `./nova-install.sh`; then open **Nova** from your app grid (details in [Linux](#linux)). On **Windows**: run `Nova_Setup_<version>.exe` (it needs administrator rights). It sets up the Nova service, the virtual display, the virtual controller driver and the firewall rules; nothing else needs installing first. The files are not code-signed yet, so Windows SmartScreen warns about an unknown publisher: check the file against `SHA256SUMS.txt` from the release, then choose **More info → Run anyway**.
 2. **Install a client** from the table above.
 3. **Pair.** Pick your PC in the client (it appears by itself on the same network). The client shows a PIN; type it into the dialog Nova opens on the PC.
 4. **Stream.** Choose **Virtual Desktop** to stream onto a monitor of its own, at the client's resolution, while the PC's own screens are left alone. Choose **Desktop** to mirror your main monitor.
@@ -61,7 +62,7 @@ See the [code signing policy](#code-signing-policy).
 | Platform | App | Role | Status |
 |---|---|---|---|
 | Windows 10 / 11 (x64) | Nova | host | ✅ Stable |
-| Linux (glibc 2.39+, e.g. Ubuntu 24.04) | Nova | host | 🧪 Preview |
+| Linux (glibc 2.39+: Ubuntu 24.04, Pop!_OS, Fedora, Arch, …) | Nova | host | ✅ `.deb` + universal installer on [Releases](https://github.com/ZeroAetherion/Nova/releases/latest) |
 | Xbox Series X\|S | Echo Stream Client | client | ✅ [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377) |
 | Android 8.0+ (64-bit ARM) | Echo | client | ✅ APK on [Releases](https://github.com/ZeroAetherion/Nova/releases/latest) |
 | Android, iOS, Windows, macOS, Linux, TVs, … | Moonlight | client | ✅ Works unmodified |
@@ -464,51 +465,53 @@ On first run Nova creates `nova.toml` in the exe directory. Edit it to change bi
 
 ---
 
-## Linux (preview)
+## Linux
 
-The Linux host is the same protocol core as the Windows one (pairing, RTSP, control, RTP + FEC, QoS, Echo) running in **one process**, with Linux capture, encoding, input and audio underneath. **It has streamed on real hardware**: Ubuntu 24.04.5 LTS Desktop (GNOME), booted from a live USB on a Ryzen 7 9800X3D — first through its integrated Radeon GPU, then with Secure Boot off and NVIDIA's own driver installed for the RTX 5070.
+The Linux host is the same protocol core as the Windows one (pairing, RTSP, control, RTP + FEC, QoS, Echo) running in **one process**, with Linux capture, encoding, input and audio underneath. It streams from GNOME, KDE Plasma and COSMIC (Wayland, through the ScreenCast portal) to every Moonlight client and to Echo.
 
-| Piece | Linux backend | State |
-|---|---|---|
-| Video encoding | VA-API through `libnova_vaapi.so` (a minimal FFmpeg, loaded at run time) | ✅ **Confirmed on hardware**: AMD `radeonsi`, H.264 + HEVC |
-| Video encoding, NVIDIA | NVENC through CUDA, compiled into `nova-server`; the NVIDIA driver's libraries are loaded at run time | ✅ **Streamed on hardware** (RTX 5070, Ubuntu 24.04 live USB with NVIDIA's driver); H.264, HEVC and AV1 with lost-frame repair by reference invalidation tested through WSL's GPU passthrough |
-| Screen capture | `xdg-desktop-portal` ScreenCast + PipeWire, permission remembered after the first approval | ✅ **Confirmed on hardware**: ScreenCast portal v5 (GNOME) |
-| Audio capture | PipeWire monitor of the default output → Opus | ✅ **Confirmed on hardware** |
-| Host speakers muted while streaming | a PipeWire "ghost" null sink made the default output for the session, then the user's output put back | ✅ Tested against a live PipeWire + WirePlumber (CI runs it); ⚠️ not yet checked on a desktop |
-| Keyboard + mouse | `/dev/uinput` virtual devices | ✅ **Confirmed on hardware** (needs the bundled udev rule) |
-| Pairing | a PIN dialog that opens when a client pairs (zenity or kdialog), or `nova-server pin <PIN>` | ✅ `pin` **confirmed on hardware**; the dialog is new |
-| Log file | `~/.config/nova/nova.log`, every line time-stamped, rotated at 16 MB; also copied to the terminal or the journal | ✅ Tested in CI (the end-to-end run checks it); ⚠️ new |
-| Tray icon | a StatusNotifierItem with a dbusmenu menu: stream state, End Stream, Pair Device, View Log, Open Log Folder, Start Nova When I Sign In, Clear Paired Devices, Quit | ✅ Tested in CI against a stand-in tray host; ⚠️ not yet seen on a desktop. GNOME needs the AppIndicator extension (on by default in Ubuntu) |
-| Start at sign-in | a `systemd --user` unit, bound to `graphical-session.target` | ✅ `systemd-analyze` accepts it (CI); ⚠️ new |
-| Intel GPUs (`iHD`), KDE Plasma, AV1 | same backends | ⚠️ Built, not yet tested on hardware |
-| Gamepads | virtual Xbox 360 pads through `/dev/uinput`, declared as the kernel's own `xpad` driver declares one (so SDL, Steam and Proton map them with no setup); rumble back to the client; controller mouse mode (Start+Select) as on Windows | ✅ Tested in CI against the real kernel: the pad reads back through evdev, udev tags it a joystick, rumble a game uploads reaches the client path; ⚠️ not yet played with |
-| HDR, zero-copy capture into NVENC, DualSense | — | 🔜 Not started |
+| Piece | How |
+|---|---|
+| Video, NVIDIA | **NVENC with zero-copy capture**: the compositor's DMA-BUF goes straight into the encoder on the GPU, never through system memory. H.264, HEVC and AV1, lost frames repaired by reference invalidation. HDR10 (HEVC Main10) is offered whenever the desktop hands over an HDR picture |
+| Video, AMD / Intel | VA-API through `libnova_vaapi.so` (a minimal FFmpeg, loaded at run time): H.264, HEVC, and AV1 where the GPU encodes it |
+| Screen capture | `xdg-desktop-portal` ScreenCast + PipeWire; you approve once, Nova remembers |
+| Audio | PipeWire → Opus, with a **ghost sink** that keeps the PC's own speakers quiet during a stream and puts your output back afterwards |
+| Keyboard, mouse, controllers | `/dev/uinput`: keyboard, mouse, and **virtual Xbox 360 controllers with rumble** that SDL, Steam and Proton recognise with no setup; controller mouse mode (Start + Select) |
+| Pairing | a PIN dialog opens by itself when a client pairs |
+| Tray icon | stream state, End Stream, Pair Device, View Log, Open Log Folder, **Start Nova When I Sign In**, Clear Paired Devices, Quit (GNOME needs the AppIndicator extension, on by default in Ubuntu and Pop!_OS) |
+| Start at sign-in | opt-in: Nova asks the first time you open it, and the tray switches it later (a `systemd --user` unit) |
+| Log | `~/.config/nova/nova.log` |
 
-**Getting it.** The **Linux Preview** on the [Releases](https://github.com/ZeroAetherion/Nova/releases) page carries the bundle and its checksums; if something goes wrong, attach `~/.config/nova/nova.log` to an issue. Each CI run on GitHub Actions also uploads a `nova-linux-test` artifact containing `nova-linux-test.tar.gz`: `nova-server`, `libnova_vaapi.so`, `test-probe.sh`, a udev rule, click-to-run helpers, a README and checksums. It is built on Ubuntu 24.04 and needs glibc 2.39 or newer (Ubuntu 24.04 and its derivatives such as Linux Mint 22, Fedora 40, Debian 13, Arch) plus standard desktop libraries: `libpipewire-0.3`, `libopus`, `libva` + `libva-drm`, and a VA-API driver (`mesa-va-drivers` for AMD, `intel-media-va-driver` for Intel). NVENC needs NVIDIA's own driver (not nouveau), but no NVIDIA library is needed to start: the same binary runs on every GPU.
+### Debian, Ubuntu, Pop!_OS, Linux Mint
 
-**Without a terminal:** extract the archive, right-click `nova-setup.sh` → *Run as a Program*. Nova Setup installs the missing VA-API packages (and zenity, for dialogs), the udev rule for remote input, installs Nova for your user in `~/.local/lib/nova`, adds **Nova Host**, **Nova Pair**, **Nova Log** and **Nova Probe** launchers (right-click any of them for *View Log* and *Open Log Folder*), offers to run Nova in the background at every sign-in, then runs the probe. Run it again from a newer bundle to update; `nova-uninstall.sh` undoes it (pairings and the log are kept). The same steps by hand:
+Download `nova-server_<version>-1_amd64.deb` from the [latest release](https://github.com/ZeroAetherion/Nova/releases/latest) and install it with apt, which pulls in everything it needs:
 
 ```bash
-tar xzf nova-linux-test.tar.gz && cd nova-linux-test   # in your home folder, not on a FAT/NTFS stick
-./test-probe.sh            # PASS/FAIL per check; READY (0), PARTIAL = test pattern only (1), NOT READY (2)
-./nova-server              # first start asks for screen-share permission on the desktop
-./nova-server pin 1234     # in a second terminal, with the PIN the client shows
-./nova-server log-path     # where nova.log is
-./nova-server service install   # start at sign-in (a systemd user unit), and now
+sudo apt install ./nova-server_0.1.1-1_amd64.deb
 ```
 
-**On an Ubuntu 24.04 live USB** ("Try Ubuntu"), the image leaves out three packages a normal install usually has. `test-probe.sh` reports them; install them and run it again:
+Then open **Nova** from your app grid. Upgrades install the same way; `sudo apt remove nova-server` removes it (your pairings and log in `~/.config/nova` stay).
+
+### Fedora, Arch, openSUSE and every other distribution
+
+Download `nova-linux-test.tar.gz` from the [latest release](https://github.com/ZeroAetherion/Nova/releases/latest) and run the universal installer. It installs the runtime packages through `dnf`, `pacman`, `zypper` or `apt`, the VA-API driver for your GPU, the udev rule for remote input, Nova itself in `~/.local`, and app-grid launchers, then checks your hardware:
 
 ```bash
-sudo apt update && sudo apt install libva2 libva-drm2 mesa-va-drivers
+tar xzf nova-linux-test.tar.gz && cd nova-linux-test
+./nova-install.sh                 # for your user (~/.local), the default
+./nova-install.sh --system        # or for every user, in /usr/local
+./nova-install.sh --uninstall     # undo it (pairings and the log are kept)
+./nova-install.sh --help          # every option
 ```
 
-**Remote keyboard and mouse** need the bundled udev rule, once:
+Then open **Nova** from your app grid. Running the installer from a newer bundle updates in place.
 
-```bash
-sudo cp 60-nova-uinput.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo modprobe uinput && sudo udevadm trigger
-```
+### First stream
+
+1. Open **Nova**. The first time, your desktop asks which screen to share: approve it once and Nova remembers.
+2. Pair from Moonlight or Echo: the PC appears by itself on the same network, and Nova opens a dialog for the PIN the client shows. (`nova-server pin 1234` does the same from a terminal.)
+3. Stream. Something not right? `nova-server probe` checks the GPU, the portal and remote input, and `~/.config/nova/nova.log` says what happened: attach it to a [bug report](https://github.com/ZeroAetherion/Nova/issues/new?template=bug_report.yml).
+
+**Requirements:** x86-64 with glibc 2.39 or newer (Ubuntu 24.04 and later, Pop!_OS 24.04, Linux Mint 22, Debian 13, Fedora 40+, Arch, openSUSE Tumbleweed), PipeWire, and a Wayland desktop with `xdg-desktop-portal`. NVIDIA needs NVIDIA's own driver (not nouveau); AMD and Intel use Mesa's / Intel's VA-API driver, which both installers set up.
 
 **Which GPU encodes.** `[stream] encoder` in `~/.config/nova/nova.toml` is `"auto"` (NVENC when NVIDIA's driver is there, else VA-API), `"nvenc"` or `"vaapi"`. A PC with an NVIDIA card on nouveau (an Ubuntu live USB, for example) has no NVIDIA encoder; enable the integrated GPU in the BIOS to stream through VA-API there. With `host_audio` off (Moonlight's "play audio on host" unchecked, the default), the host's speakers go quiet for the stream and come back after it.
 
@@ -634,7 +637,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 
 ## System Requirements
 
-- **OS:** Windows 10 1803+ / Windows 11, or Linux as a preview (see [Linux (preview)](#linux-preview))
+- **OS:** Windows 10 1803+ / Windows 11, or Linux with glibc 2.39+ and PipeWire (see [Linux](#linux))
 - **GPU:** one with a hardware video encoder and its vendor's driver:
   - **NVIDIA (NVENC)** — the reference backend. RTX series recommended for HEVC/HDR10; **RTX 40-series (Ada) or newer required for AV1 encode**
   - **AMD (AMF)** — Radeon GPUs and Ryzen integrated graphics with the Adrenalin driver. *A Ryzen 7 9800X3D's integrated Radeon streams 4K HDR10 HEVC at about 50 fps; integrated Radeon graphics suit up to 4K60 or 1440p120.*
@@ -685,11 +688,11 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | 17.x | Stream integrity (filler off, repair ladder, keyframe-storm gate), 4K120 HDR10 at ~84 Mbps, controller rumble, duplicate input filtering, Wake-on-LAN, boot monitor-wake fix, non-blocking logger, scheduling priority | ✅ Shipped |
 | 17.x | 4K120 HDR still screens stay sharp: the still-screen keyframe fires only after real motion, not every 10 s on a ticking clock | ✅ Shipped |
 | 17.x | **Beta 3:** AMD AMF and Intel Quick Sync encoders beside NVENC with automatic GPU choice, AV1 capability detection, rate-limited repair keyframes and an H.264 intra-refresh fix on AMD | ✅ Shipped |
-| Linux 0–3 | **Linux host**: protocol core on Linux, PipeWire/portal capture, VA-API encoding, uinput, PipeWire audio; NVENC session split for CUDA input. **Streamed on real hardware** (AMD `radeonsi`, Ubuntu 24.04) | ✅ Preview |
+| Linux 0–3 | **Linux host**: protocol core on Linux, PipeWire/portal capture, VA-API encoding, uinput, PipeWire audio; NVENC session split for CUDA input. **Streamed on real hardware** (AMD `radeonsi`, Ubuntu 24.04) | ✅ Shipped |
 | Linux 4 | **NVENC on Linux** through CUDA (with reference-invalidation repair), **ghost audio sink**, click-to-run setup and launchers | ✅ Streamed on hardware (RTX 5070, live USB) |
-| Linux 5 | **Log file**, **tray icon**, **`systemd` user unit**, per-user install with launchers and uninstall | 🧪 Built and tested in CI, desktop run owed |
-| Linux 6 | **Gamepads** (virtual Xbox 360 pads, rumble, controller mouse mode), the first **Linux Preview** release | 🧪 Built and tested in CI |
-| Linux 7 | Zero-copy DMA-BUF into NVENC, HDR | 🔜 After the first real-world logs |
+| Linux 5 | **Log file**, **tray icon**, **`systemd` user unit**, per-user install with launchers and uninstall | ✅ Shipped |
+| Linux 6 | **Gamepads** (virtual Xbox 360 pads, rumble, controller mouse mode) | ✅ Shipped |
+| Linux 7 | **Zero-copy DMA-BUF into NVENC**, HDR10 on NVENC (offered when the desktop delivers HDR), the **`.deb`** and the universal **`nova-install.sh`** | ✅ Shipped in 0.1.1, streamed on Pop!_OS COSMIC |
 | **Split** | **Echo (Xbox + Android clients) moves to its own repository**, so the Store package builds from client-only code and the host can move toward 2.0 independently | 🔜 Next |
 | **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
 | Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |
