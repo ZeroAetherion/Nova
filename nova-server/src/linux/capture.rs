@@ -358,11 +358,19 @@ fn offered_formats(dmabuf: Option<&DmabufOffer>, ten_bit: bool) -> Result<Vec<Ve
     Ok(out)
 }
 
+/// SPA's `SPA_VIDEO_TRANSFER_SMPTE2084` (PQ) and
+/// `SPA_VIDEO_COLOR_PRIMARIES_BT2020`, by value. libspa-sys generates its
+/// constants from the system's headers, and PipeWire before 1.2 (Ubuntu
+/// 24.04's 1.0, the CI and glibc floor) has no SMPTE2084 entry; SPA's enums
+/// only ever append, so the values are the same on every version.
+const SPA_TRANSFER_SMPTE2084: u32 = 14;
+const SPA_PRIMARIES_BT2020: u32 = 7;
+
 /// Whether a negotiated format is BT.2020 PQ.
 fn is_hdr_format(info: &VideoInfoRaw) -> bool {
     super::nvenc::is_ten_bit(drm_fourcc(info.format()).unwrap_or(0))
-        && info.transfer_function() == spa::sys::SPA_VIDEO_TRANSFER_SMPTE2084
-        && info.color_primaries() == spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT2020
+        && info.transfer_function() as u32 == SPA_TRANSFER_SMPTE2084
+        && info.color_primaries() as u32 == SPA_PRIMARIES_BT2020
 }
 
 fn as_pods(bytes: &[Vec<u8>]) -> Result<Vec<&Pod>, String> {
