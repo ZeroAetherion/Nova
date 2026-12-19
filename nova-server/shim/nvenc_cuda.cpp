@@ -1,5 +1,6 @@
 // See nvenc_cuda.h.
 #include "nvenc_cuda.h"
+#include "cuda_kernels_ptx.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -266,6 +267,7 @@ int NvencCudaPipeline::Open(int cudaDevice, const NvencSessionConfig& cfg,
     cuda::CUcontext popped = nullptr;
     cu->cuCtxPopCurrent(&popped);
 
+    m_p010 = inputFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
     if (inputFormat == NV_ENC_BUFFER_FORMAT_ARGB) {
         CtxScope scope(cu, m_ctx);
         r = cu->cuModuleLoadData(&m_module, kScalePtx);
@@ -313,7 +315,11 @@ void NvencCudaPipeline::Close() {
         if (m_staging) cu->cuMemFree(m_staging);
         if (m_held)    cu->cuMemFree(m_held);
         if (m_module)  cu->cuModuleUnload(m_module);
+        if (m_module2) cu->cuModuleUnload(m_module2);
     }
+    m_module2 = nullptr;
+    m_rgb10 = m_toP010 = nullptr;
+    m_p010 = false;
     m_staging = m_held = 0;
     m_stagingPitch = m_heldPitch = 0;
     m_stagingW = m_stagingH = 0;
@@ -348,29 +354,75 @@ bool NvencCudaPipeline::EnsureStaging(int width, int height) {
     return true;
 }
 
-bool NvencCudaPipeline::UploadRgb(const uint8_t* src, size_t srcPitch, int srcWidth, int srcHeight,
-                                  bool swapRb, int dx, int dy, int dw, int dh) {
+bool NvencCudaPipeline::EnsureKernels() {
+    if (m_module2) return true;
     const cuda::Api* cu = cuda::Driver();
-    if (!cu || !m_session || !m_scale || !src || srcWidth <= 0 || srcHeight <= 0
+    cuda::CUresult r = cu->cuModuleLoadData(&m_module2, kNovaKernelsPtx);
+    if (r == 0) r = cu->cuModuleGetFunction(&m_rgb10, m_module2, "nova_rgb10_to_bgra");
+    if (r == 0) r = cu->cuModuleGetFunction(&m_toP010, m_module2, "nova_to_p010");
+    if (r != 0) {
+        ShimLog("❌ NVENC/CUDA: the conversion kernels would not load: %s\n", cuda::ErrorName(r));
+        if (m_module2) cu->cuModuleUnload(m_module2);
+        m_module2 = nullptr;
+        m_rgb10 = m_toP010 = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool NvencCudaPipeline::EnsureHeld() {
+    if (m_held) return true;
+    const cuda::Api* cu = cuda::Driver();
+    // P010: luma rows (2 bytes a pixel), then half as many chroma rows,
+    // contiguous — the layout NvEncoderCuda::CopyDeviceFrame copies from.
+    const size_t rowBytes = (size_t)m_width * (m_p010 ? 2 : 4);
+    const size_t rows     = m_p010 ? (size_t)m_height * 3 / 2 : (size_t)m_height;
+    const cuda::CUresult r = cu->cuMemAllocPitch(&m_held, &m_heldPitch, rowBytes, rows, 16);
+    if (r != 0) {
+        ShimLog("❌ NVENC/CUDA: could not allocate the %dx%d picture: %s\n", m_width, m_height, cuda::ErrorName(r));
+        m_held = 0;
+        return false;
+    }
+    return true;
+}
+
+bool NvencCudaPipeline::UploadRgb(const uint8_t* src, size_t srcPitch, int srcWidth, int srcHeight,
+                                  bool swapRb, int dx, int dy, int dw, int dh, Source source) {
+    const cuda::Api* cu = cuda::Driver();
+    if (!cu || !m_session || !(m_scale || m_p010) || !src || srcWidth <= 0 || srcHeight <= 0
         || srcPitch < (size_t)srcWidth * 4 || dw <= 0 || dh <= 0) {
         return false;
     }
     CtxScope scope(cu, m_ctx);
     if (!scope.ok) return false;
-    if (!m_held) {
-        const cuda::CUresult r = cu->cuMemAllocPitch(&m_held, &m_heldPitch, (size_t)m_width * 4, (size_t)m_height, 16);
-        if (r != 0) {
-            ShimLog("❌ NVENC/CUDA: could not allocate the %dx%d picture: %s\n", m_width, m_height, cuda::ErrorName(r));
-            m_held = 0;
-            return false;
-        }
-    }
-    if (!EnsureStaging(srcWidth, srcHeight)) return false;
-
     cuda::CUDA_MEMCPY2D m = {};
     m.srcMemoryType = cuda::CU_MEMORYTYPE_HOST;
     m.srcHost       = src;
     m.srcPitch      = srcPitch;
+    return CopyAndScale(m, srcWidth, srcHeight, swapRb, dx, dy, dw, dh, source);
+}
+
+bool NvencCudaPipeline::UploadArray(cuda::CUarray array, int srcWidth, int srcHeight, bool swapRb,
+                                    int dx, int dy, int dw, int dh, Source source) {
+    const cuda::Api* cu = cuda::Driver();
+    if (!cu || !m_session || !(m_scale || m_p010) || !array || srcWidth <= 0 || srcHeight <= 0 || dw <= 0 || dh <= 0) {
+        return false;
+    }
+    CtxScope scope(cu, m_ctx);
+    if (!scope.ok) return false;
+    cuda::CUDA_MEMCPY2D m = {};
+    m.srcMemoryType = cuda::CU_MEMORYTYPE_ARRAY;
+    m.srcArray      = array;
+    return CopyAndScale(m, srcWidth, srcHeight, swapRb, dx, dy, dw, dh, source);
+}
+
+bool NvencCudaPipeline::CopyAndScale(cuda::CUDA_MEMCPY2D& m, int srcWidth, int srcHeight, bool swapRb,
+                                     int dx, int dy, int dw, int dh, Source source) {
+    const cuda::Api* cu = cuda::Driver();
+    const bool tenBit = source != Source::Rgb8;
+    const bool pqIn   = source == Source::Rgb10Pq;
+    if ((m_p010 || tenBit) && !EnsureKernels()) return false;
+    if (!EnsureHeld() || !EnsureStaging(srcWidth, srcHeight)) return false;
     m.dstMemoryType = cuda::CU_MEMORYTYPE_DEVICE;
     m.dstDevice     = m_staging;
     m.dstPitch      = m_stagingPitch;
@@ -378,7 +430,7 @@ bool NvencCudaPipeline::UploadRgb(const uint8_t* src, size_t srcPitch, int srcWi
     m.Height        = (size_t)srcHeight;
     cuda::CUresult r = cu->cuMemcpy2D(&m);
     if (r != 0) {
-        ShimLog("❌ NVENC/CUDA: uploading a %dx%d picture failed: %s\n", srcWidth, srcHeight, cuda::ErrorName(r));
+        ShimLog("❌ NVENC/CUDA: copying a %dx%d picture into CUDA failed: %s\n", srcWidth, srcHeight, cuda::ErrorName(r));
         return false;
     }
 
@@ -394,10 +446,24 @@ bool NvencCudaPipeline::UploadRgb(const uint8_t* src, size_t srcPitch, int srcWi
     unsigned int dstP = (unsigned)m_heldPitch, ow = (unsigned)m_width, oh = (unsigned)m_height;
     unsigned int rx = (unsigned)dx, ry = (unsigned)dy, rw = (unsigned)dw, rh = (unsigned)dh;
     unsigned int swap = swapRb ? 1u : 0u;
-    void* args[] = { &srcPtr, &srcP, &sw, &sh, &dstPtr, &dstP, &ow, &oh, &rx, &ry, &rw, &rh, &swap };
-    r = cu->cuLaunchKernel(m_scale,
-                           (ow + kBlockX - 1) / kBlockX, (oh + kBlockY - 1) / kBlockY, 1,
-                           kBlockX, kBlockY, 1, 0, nullptr, args, nullptr);
+    unsigned int ten = tenBit ? 1u : 0u, pq = pqIn ? 1u : 0u;
+    float white = m_sdrWhiteNits;
+    // The scalers share their first 13 parameters (nova_scale_bgra takes only
+    // those); then nova_rgb10_to_bgra (pq, white) and nova_to_p010 (ten,
+    // white, pq) differ.
+    void* p010Args[]  = { &srcPtr, &srcP, &sw, &sh, &dstPtr, &dstP, &ow, &oh, &rx, &ry, &rw, &rh, &swap, &ten, &white, &pq };
+    void* rgb10Args[] = { &srcPtr, &srcP, &sw, &sh, &dstPtr, &dstP, &ow, &oh, &rx, &ry, &rw, &rh, &swap, &pq, &white };
+    void** args = m_p010 ? p010Args : rgb10Args;
+    if (m_p010) {
+        // One thread per 2x2 luma block.
+        const unsigned bw = (ow + 1) / 2, bh = (oh + 1) / 2;
+        r = cu->cuLaunchKernel(m_toP010, (bw + kBlockX - 1) / kBlockX, (bh + kBlockY - 1) / kBlockY, 1,
+                               kBlockX, kBlockY, 1, 0, nullptr, args, nullptr);
+    } else {
+        r = cu->cuLaunchKernel(tenBit ? m_rgb10 : m_scale,
+                               (ow + kBlockX - 1) / kBlockX, (oh + kBlockY - 1) / kBlockY, 1,
+                               kBlockX, kBlockY, 1, 0, nullptr, args, nullptr);
+    }
     if (r == 0) r = cu->cuCtxSynchronize();
     if (r != 0) {
         ShimLog("❌ NVENC/CUDA: the scaling kernel failed: %s\n", cuda::ErrorName(r));
@@ -405,6 +471,23 @@ bool NvencCudaPipeline::UploadRgb(const uint8_t* src, size_t srcPitch, int srcWi
     }
     m_haveHeld = true;
     return true;
+}
+
+bool NvencCudaPipeline::ReadHeld(uint8_t* dst) {
+    const cuda::Api* cu = cuda::Driver();
+    if (!cu || !m_haveHeld || !dst) return false;
+    CtxScope scope(cu, m_ctx);
+    if (!scope.ok) return false;
+    cuda::CUDA_MEMCPY2D m = {};
+    m.srcMemoryType = cuda::CU_MEMORYTYPE_DEVICE;
+    m.srcDevice     = m_held;
+    m.srcPitch      = m_heldPitch;
+    m.dstMemoryType = cuda::CU_MEMORYTYPE_HOST;
+    m.dstHost       = dst;
+    m.dstPitch      = (size_t)m_width * (m_p010 ? 2 : 4);
+    m.WidthInBytes  = m.dstPitch;
+    m.Height        = m_p010 ? (size_t)m_height * 3 / 2 : (size_t)m_height;
+    return cu->cuMemcpy2D(&m) == 0;
 }
 
 bool NvencCudaPipeline::EncodeHeldPicture(uint64_t frameIndex, std::vector<NvEncOutputFrame>& packets) {
