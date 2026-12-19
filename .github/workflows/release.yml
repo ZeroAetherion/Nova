@@ -447,11 +447,12 @@ jobs:
           grep -q 'VA-API library: /usr/bin/../lib/nova/libnova_vaapi.so (ABI ok)' /tmp/probe.txt
           systemd-analyze verify --user /usr/lib/systemd/user/nova.service
           test -e /usr/lib/udev/rules.d/60-nova-uinput.rules
-          files=$(dpkg -L nova-server | while read -r f; do [ -f "$f" ] || [ -L "$f" ] && echo "$f"; done)
+          files=$(dpkg -L nova-server | while read -r f; do if [ -f "$f" ] || [ -L "$f" ]; then echo "$f"; fi; done)
           sudo apt-get remove -y nova-server
           # Removed: every file it installed is gone (dpkg keeps the package
           # in its config-files state, for its postrm, until a purge).
-          left=$(for f in $files; do [ -e "$f" ] || [ -L "$f" ] && echo "$f"; done)
+          # `if`, not `&&`: under -e a loop whose last test is false fails.
+          left=$(for f in $files; do if [ -e "$f" ] || [ -L "$f" ]; then echo "$f"; fi; done)
           if [ -n "$left" ]; then
             echo "::error::nova-server left files behind after removal: $left"; exit 1
           fi
