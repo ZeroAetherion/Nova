@@ -429,6 +429,36 @@ jobs:
           path: dist/linux/nova-linux-test.tar.gz
           if-no-files-found: error
 
+      # The .deb (Debian, Ubuntu, Pop!_OS): built from the same binaries, its
+      # layout from nova-install.sh --system --prefix=/usr. lintian must be
+      # clean; then apt installs it for real (pulling its Depends), the
+      # installed host runs and finds its VA-API plugin, systemd accepts the
+      # installed unit, and a removal leaves nothing behind.
+      - name: Build and install the .deb
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends dpkg-dev fakeroot lintian
+          bash nova-server/packaging/linux/build-deb.sh target/release dist/linux
+          deb=$(ls dist/linux/nova-server_*_amd64.deb)
+          lintian --pedantic --fail-on error,warning "$deb"
+          sudo apt-get install -y "./$deb"
+          nova-server --version
+          nova-server probe | tee /tmp/probe.txt || [ $? -eq 1 ]
+          grep -q 'VA-API library: /usr/bin/../lib/nova/libnova_vaapi.so (ABI ok)' /tmp/probe.txt
+          systemd-analyze verify --user /usr/lib/systemd/user/nova.service
+          test -e /usr/lib/udev/rules.d/60-nova-uinput.rules
+          sudo apt-get remove -y nova-server
+          if dpkg -L nova-server >/dev/null 2>&1 || [ -e /usr/bin/nova-server ] || [ -e /usr/lib/nova ]; then
+            echo "::error::nova-server left files behind after removal"; exit 1
+          fi
+
+      - name: Upload the .deb
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nova-linux-deb
+          path: dist/linux/nova-server_*_amd64.deb
+          if-no-files-found: error
+
   release:
     name: Attach to a draft GitHub Release
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')

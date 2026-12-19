@@ -3,18 +3,28 @@
 //! One thread per capture runs a PipeWire main loop connected through the
 //! portal's restricted socket ([`super::portal::ScreenCast::open_pipewire_remote`]).
 //! It offers two formats, in order of preference:
-//! 1. **DMA-BUF**, 32-bit RGB, modifier `LINEAR` only. The frame never leaves
-//!    the GPU: `libnova_vaapi.so` imports it as a VA surface and the video
-//!    processor converts and scales it into the encoder's NV12 picture.
-//!    LINEAR is the one modifier every driver both exports and imports, so
-//!    there is no modifier negotiation to get wrong.
+//! 1. **DMA-BUF**, 32-bit RGB, with the modifiers (buffer layouts) the
+//!    encoder's GPU imports — a [`DmabufOffer`]. The frame never leaves the
+//!    GPU.
+//!    - VA-API offers `LINEAR` only: `libnova_vaapi.so` imports it as a VA
+//!      surface, and LINEAR is the one layout every driver both exports and
+//!      imports.
+//!    - NVENC offers what EGL on the NVIDIA GPU reports
+//!      ([`super::nvenc::dmabuf_modifiers`]): NVIDIA's tiled "block-linear"
+//!      layouts, the ones an NVIDIA-rendered desktop is actually in. Offering
+//!      LINEAR alone there leaves the compositor nothing it can produce.
+//!      Several modifiers go out as one `DONT_FIXATE` choice, so the
+//!      compositor picks the one it can allocate (PipeWire's DMA-BUF
+//!      negotiation; the producer fixates).
 //! 2. **Shared memory** (MemFd / MemPtr), the same formats: copied once into
-//!    a buffer here, uploaded by the library. The fallback for compositors or
-//!    drivers that cannot hand out DMA-BUFs.
+//!    a buffer here, uploaded by the encoder. ALWAYS offered after the
+//!    DMA-BUF formats, so negotiation can fall back instead of ending with
+//!    "no more output formats".
 //!
-//! The NVENC backend asks for shared memory only (`allow_dmabuf = false`):
-//! its v1 path uploads host pictures into CUDA, and importing a DMA-BUF into
-//! CUDA is later work.
+//! A buffer the encoder then cannot import (another GPU's memory, a layout
+//! the driver advertised and refused) is dropped from the offer with
+//! [`Capture::drop_modifier`], which renegotiates; with no modifier left the
+//! stream is shared memory. `NOVA_CAPTURE_SHM=1` skips DMA-BUF entirely.
 //!
 //! **Buffer ownership.** A DMA-BUF frame is the compositor's buffer, so it is
 //! held (not re-queued) for as long as anyone holds its [`Frame`]: the newest
@@ -54,11 +64,78 @@ pub fn drm_fourcc(format: VideoFormat) -> Option<u32> {
         VideoFormat::BGRA => fourcc(b"AR24"), // DRM_FORMAT_ARGB8888
         VideoFormat::RGBx => fourcc(b"XB24"), // DRM_FORMAT_XBGR8888
         VideoFormat::RGBA => fourcc(b"AB24"), // DRM_FORMAT_ABGR8888
+        VideoFormat::xRGB_210LE => fourcc(b"XR30"), // DRM_FORMAT_XRGB2101010
+        VideoFormat::ARGB_210LE => fourcc(b"AR30"), // DRM_FORMAT_ARGB2101010
+        VideoFormat::xBGR_210LE => fourcc(b"XB30"), // DRM_FORMAT_XBGR2101010
+        VideoFormat::ABGR_210LE => fourcc(b"AB30"), // DRM_FORMAT_ABGR2101010
         _ => return None,
     })
 }
 
-const FORMATS: [VideoFormat; 4] = [VideoFormat::BGRx, VideoFormat::BGRA, VideoFormat::RGBx, VideoFormat::RGBA];
+pub const FORMATS: [VideoFormat; 4] = [VideoFormat::BGRx, VideoFormat::BGRA, VideoFormat::RGBx, VideoFormat::RGBA];
+
+/// 2:10:10:10, offered AFTER the 8-bit formats and only to an encoder that
+/// takes them (NVENC): the format an HDR desktop's capture comes in. Its
+/// colorimetry decides whether a frame is HDR ([`Frame::hdr`]).
+pub const FORMATS_10BIT: [VideoFormat; 4] =
+    [VideoFormat::xRGB_210LE, VideoFormat::ARGB_210LE, VideoFormat::xBGR_210LE, VideoFormat::ABGR_210LE];
+
+/// The DMA-BUF formats to offer, each with the modifiers the encoder imports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DmabufOffer {
+    pub formats: Vec<(VideoFormat, Vec<u64>)>,
+}
+
+impl DmabufOffer {
+    /// Every format, LINEAR only (VA-API).
+    pub fn linear() -> Self {
+        DmabufOffer { formats: FORMATS.iter().map(|f| (*f, vec![MOD_LINEAR])).collect() }
+    }
+
+    /// Ask `modifiers_for(drm fourcc)` per format (with `ten_bit`, the
+    /// 10-bit ones too, after); formats with none are left out. `None` when
+    /// nothing is importable.
+    pub fn query(modifiers_for: impl Fn(u32) -> Vec<u64>, ten_bit: bool) -> Option<Self> {
+        let ten: &[VideoFormat] = if ten_bit { &FORMATS_10BIT } else { &[] };
+        let formats: Vec<_> = FORMATS
+            .iter()
+            .chain(ten)
+            .filter_map(|f| {
+                let mods = modifiers_for(drm_fourcc(*f)?);
+                (!mods.is_empty()).then_some((*f, mods))
+            })
+            .collect();
+        (!formats.is_empty()).then_some(DmabufOffer { formats })
+    }
+
+    /// Remove `modifier` everywhere. True when it was offered.
+    pub fn remove(&mut self, modifier: u64) -> bool {
+        let mut found = false;
+        for (_, mods) in &mut self.formats {
+            let before = mods.len();
+            mods.retain(|m| *m != modifier);
+            found |= mods.len() != before;
+        }
+        self.formats.retain(|(_, mods)| !mods.is_empty());
+        found
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.formats.is_empty()
+    }
+
+    /// Formats sharing one modifier list, so each list is one EnumFormat.
+    fn groups(&self) -> Vec<(Vec<VideoFormat>, Vec<u64>)> {
+        let mut out: Vec<(Vec<VideoFormat>, Vec<u64>)> = vec![];
+        for (f, mods) in &self.formats {
+            match out.iter_mut().find(|(_, m)| m == mods) {
+                Some((fs, _)) => fs.push(*f),
+                None => out.push((vec![*f], mods.clone())),
+            }
+        }
+        out
+    }
+}
 
 /// One captured picture.
 pub struct Frame {
@@ -68,6 +145,9 @@ pub struct Frame {
     pub fourcc: u32,
     /// Increases by one per frame the compositor delivered.
     pub seq: u64,
+    /// The pixels are BT.2020 PQ (a 10-bit format whose negotiated
+    /// colorimetry says so): an HDR desktop.
+    pub hdr: bool,
     pub data: FrameData,
     release: Option<(pw::channel::Sender<Msg>, usize, u64)>,
 }
@@ -88,6 +168,8 @@ impl Drop for Frame {
 
 enum Msg {
     Release(usize, u64),
+    /// The encoder could not import this layout: stop offering it.
+    DropModifier(u64),
     Quit,
 }
 
@@ -103,12 +185,20 @@ pub struct Capture {
     shared: Arc<Shared>,
     tx: pw::channel::Sender<Msg>,
     thread: Option<JoinHandle<()>>,
+    dropped: Mutex<Vec<u64>>,
 }
 
 impl Capture {
     /// Start streaming node `node_id` through the portal socket `remote`.
-    /// `allow_dmabuf = false` offers shared memory only.
-    pub fn start(remote: OwnedFd, node_id: u32, allow_dmabuf: bool) -> Result<Self, String> {
+    /// `dmabuf = None` offers shared memory only; `ten_bit` adds the 10-bit
+    /// formats to the shared-memory offer.
+    pub fn start(remote: OwnedFd, node_id: u32, dmabuf: Option<DmabufOffer>, ten_bit: bool) -> Result<Self, String> {
+        let dmabuf = if std::env::var_os("NOVA_CAPTURE_SHM").is_some_and(|v| v == "1") {
+            println!("📺 Capture: NOVA_CAPTURE_SHM=1 — shared memory only");
+            None
+        } else {
+            dmabuf
+        };
         let shared = Arc::new(Shared::default());
         let (tx, rx) = pw::channel::channel::<Msg>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -118,7 +208,7 @@ impl Capture {
             std::thread::Builder::new()
                 .name("nova-pw-video".into())
                 .spawn(move || {
-                    if let Err(e) = run(remote, node_id, allow_dmabuf, shared.clone(), rx, release_tx, &ready_tx) {
+                    if let Err(e) = run(remote, node_id, dmabuf, ten_bit, shared.clone(), rx, release_tx, &ready_tx) {
                         let _ = ready_tx.send(Err(e.clone()));
                         *shared.failed.lock().unwrap() = Some(e);
                     }
@@ -126,7 +216,7 @@ impl Capture {
                 .map_err(|e| e.to_string())?
         };
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Capture { shared, tx, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Capture { shared, tx, thread: Some(thread), dropped: Mutex::new(vec![]) }),
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 let _ = tx.send(Msg::Quit);
@@ -138,6 +228,17 @@ impl Capture {
     /// The newest frame (shared; compare `seq` to tell whether it is new).
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.shared.latest.lock().unwrap().clone()
+    }
+
+    /// The encoder cannot import buffers with `modifier`: renegotiate without
+    /// it (once per modifier; shared memory when none is left).
+    pub fn drop_modifier(&self, modifier: u64) {
+        let mut dropped = self.dropped.lock().unwrap();
+        if dropped.contains(&modifier) {
+            return;
+        }
+        dropped.push(modifier);
+        let _ = self.tx.send(Msg::DropModifier(modifier));
     }
 
     /// Why the stream stopped, if it has.
@@ -168,7 +269,8 @@ struct StreamState {
     held: Rc<RefCell<HashMap<usize, u64>>>,
     generation: u64,
     seq: u64,
-    logged_format: bool,
+    /// The last negotiated (size, format, DMA-BUF, modifier), logged on change.
+    logged_format: Option<(u32, u32, u32, bool, u64, bool)>,
 }
 
 fn serialize(obj: Object) -> Result<Vec<u8>, String> {
@@ -181,9 +283,11 @@ fn prop(key: FormatProperties, value: Value) -> Property {
     Property { key: key.as_raw(), flags: PropertyFlags::empty(), value }
 }
 
-/// An EnumFormat for raw RGB video; with `dmabuf`, restricted to LINEAR.
-fn enum_format(dmabuf: bool) -> Result<Vec<u8>, String> {
-    let formats: Vec<Id> = FORMATS.iter().map(|f| Id(f.as_raw())).collect();
+/// An EnumFormat for raw RGB video in `formats`. With modifiers it is a
+/// DMA-BUF format: one modifier is a plain mandatory value, several are a
+/// `DONT_FIXATE` choice for the producer to fixate.
+fn enum_format(formats: &[VideoFormat], modifiers: Option<&[u64]>) -> Result<Vec<u8>, String> {
+    let formats: Vec<Id> = formats.iter().map(|f| Id(f.as_raw())).collect();
     let mut properties = vec![
         prop(FormatProperties::MediaType, Value::Id(Id(MediaType::Video.as_raw()))),
         prop(FormatProperties::MediaSubtype, Value::Id(Id(MediaSubtype::Raw.as_raw()))),
@@ -217,14 +321,52 @@ fn enum_format(dmabuf: bool) -> Result<Vec<u8>, String> {
             ))),
         ),
     ];
-    if dmabuf {
-        properties.push(Property {
+    match modifiers {
+        None | Some([]) => {}
+        Some([only]) => properties.push(Property {
             key: FormatProperties::VideoModifier.as_raw(),
             flags: PropertyFlags::MANDATORY,
-            value: Value::Long(MOD_LINEAR as i64),
-        });
+            value: Value::Long(*only as i64),
+        }),
+        Some(many) => properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY | PropertyFlags::from_bits_retain(spa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE),
+            value: Value::Choice(ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum { default: many[0] as i64, alternatives: many.iter().map(|m| *m as i64).collect() },
+            ))),
+        }),
     }
     serialize(Object { type_: SpaTypes::ObjectParamFormat.as_raw(), id: ParamType::EnumFormat.as_raw(), properties })
+}
+
+/// Every EnumFormat to offer, best first: the DMA-BUF groups, then shared
+/// memory (always, so negotiation has somewhere to fall back to; 8-bit
+/// before 10-bit).
+fn offered_formats(dmabuf: Option<&DmabufOffer>, ten_bit: bool) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = vec![];
+    if let Some(offer) = dmabuf {
+        for (formats, mods) in offer.groups() {
+            out.push(enum_format(&formats, Some(&mods))?);
+        }
+    }
+    let mut shm: Vec<VideoFormat> = FORMATS.to_vec();
+    if ten_bit {
+        shm.extend(FORMATS_10BIT);
+    }
+    out.push(enum_format(&shm, None)?);
+    Ok(out)
+}
+
+/// Whether a negotiated format is BT.2020 PQ.
+fn is_hdr_format(info: &VideoInfoRaw) -> bool {
+    super::nvenc::is_ten_bit(drm_fourcc(info.format()).unwrap_or(0))
+        && info.transfer_function() == spa::sys::SPA_VIDEO_TRANSFER_SMPTE2084
+        && info.color_primaries() == spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT2020
+}
+
+fn as_pods(bytes: &[Vec<u8>]) -> Result<Vec<&Pod>, String> {
+    bytes.iter().map(|b| Pod::from_bytes(b).ok_or_else(|| "bad format pod".to_string())).collect()
 }
 
 /// The Buffers param: DMA-BUF when a modifier was negotiated, else memory.
@@ -248,10 +390,12 @@ fn buffers_param(dmabuf: bool) -> Result<Vec<u8>, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     remote: OwnedFd,
     node_id: u32,
-    allow_dmabuf: bool,
+    dmabuf: Option<DmabufOffer>,
+    ten_bit: bool,
     shared: Arc<Shared>,
     rx: pw::channel::Receiver<Msg>,
     release_tx: pw::channel::Sender<Msg>,
@@ -277,7 +421,7 @@ fn run(
         held: held.clone(),
         generation: 0,
         seq: 0,
-        logged_format: false,
+        logged_format: None,
     };
     let _listener = stream
         .add_local_listener_with_user_data(state)
@@ -308,15 +452,22 @@ fn run(
             // modifier property only on that path.
             st.dmabuf = format_has_modifier(param);
             let size = info.size();
-            if !st.logged_format {
-                st.logged_format = true;
-                println!(
-                    "📺 Capture: {}x{} {:?} via {}",
-                    size.width,
-                    size.height,
-                    info.format(),
-                    if st.dmabuf { "DMA-BUF (zero-copy)" } else { "shared memory (one copy per frame)" }
-                );
+            let summary = (size.width, size.height, info.format().as_raw(), st.dmabuf, info.modifier(), is_hdr_format(&info));
+            if st.logged_format != Some(summary) {
+                st.logged_format = Some(summary);
+                let via = if st.dmabuf {
+                    format!("DMA-BUF (zero-copy, modifier 0x{:016x})", info.modifier())
+                } else {
+                    "shared memory (one copy per frame)".to_string()
+                };
+                let colour = if is_hdr_format(&info) {
+                    " — HDR (BT.2020 PQ)".to_string()
+                } else if super::nvenc::is_ten_bit(drm_fourcc(info.format()).unwrap_or(0)) {
+                    format!(" — SDR 10-bit (transfer {}, primaries {})", info.transfer_function(), info.color_primaries())
+                } else {
+                    String::new()
+                };
+                println!("📺 Capture: {}x{} {:?} via {via}{colour}", size.width, size.height, info.format());
             }
             st.info = Some(info);
             match buffers_param(st.dmabuf) {
@@ -335,13 +486,13 @@ fn run(
         .register()
         .map_err(|e| format!("PipeWire listener: {e}"))?;
 
-    let dmabuf_fmt = enum_format(true)?;
-    let shm_fmt = enum_format(false)?;
-    let mut params = vec![];
-    if allow_dmabuf {
-        params.push(Pod::from_bytes(&dmabuf_fmt).ok_or("bad DMA-BUF format pod")?);
+    if let Some(offer) = &dmabuf {
+        let mods: usize = offer.formats.iter().map(|(_, m)| m.len()).sum();
+        println!("📺 Capture: offering DMA-BUF ({} format(s), {mods} format+modifier pair(s)), then shared memory", offer.formats.len());
     }
-    params.push(Pod::from_bytes(&shm_fmt).ok_or("bad shm format pod")?);
+    let formats = offered_formats(dmabuf.as_ref(), ten_bit)?;
+    let mut params = as_pods(&formats)?;
+    let offer = RefCell::new(dmabuf);
     stream
         .connect(
             spa::utils::Direction::Input,
@@ -357,6 +508,27 @@ fn run(
         Msg::Quit => {
             if let Some(l) = weak_loop.upgrade() {
                 l.quit();
+            }
+        }
+        Msg::DropModifier(modifier) => {
+            let mut offer = offer.borrow_mut();
+            let Some(current) = offer.as_mut() else { return };
+            if !current.remove(modifier) {
+                return;
+            }
+            if current.is_empty() {
+                *offer = None;
+                println!("📺 Capture: no importable DMA-BUF layout left — renegotiating as shared memory");
+            } else {
+                println!("📺 Capture: dropping modifier 0x{modifier:016x} and renegotiating");
+            }
+            let Some(stream) = weak_stream.upgrade() else { return };
+            match offered_formats(offer.as_ref(), ten_bit).and_then(|f| {
+                let mut pods = as_pods(&f)?;
+                stream.update_params(&mut pods[..]).map_err(|e| e.to_string())
+            }) {
+                Ok(()) => {}
+                Err(e) => println!("⚠️  Capture: renegotiation failed: {e}"),
             }
         }
         Msg::Release(ptr, generation) => {
@@ -439,6 +611,7 @@ unsafe fn take_frame(b: *mut pw::sys::pw_buffer, info: &VideoInfoRaw, st: &mut S
     }
     let size = info.size();
     let fourcc = drm_fourcc(info.format())?;
+    let hdr = is_hdr_format(info);
     st.seq += 1;
     if first.type_ == spa::sys::SPA_DATA_DmaBuf {
         let mut planes = Vec::with_capacity(datas.len());
@@ -454,6 +627,7 @@ unsafe fn take_frame(b: *mut pw::sys::pw_buffer, info: &VideoInfoRaw, st: &mut S
             height: size.height,
             fourcc,
             seq: st.seq,
+            hdr,
             data: FrameData::Dmabuf { modifier: info.modifier(), planes },
             release: Some((st.release_tx.clone(), b as usize, st.generation)),
         };
@@ -475,6 +649,7 @@ unsafe fn take_frame(b: *mut pw::sys::pw_buffer, info: &VideoInfoRaw, st: &mut S
         height: size.height,
         fourcc,
         seq: st.seq,
+        hdr,
         data: FrameData::Shm { bytes: src.to_vec(), stride },
         release: None,
     };
@@ -491,16 +666,51 @@ mod tests {
         assert_eq!(drm_fourcc(VideoFormat::BGRA), Some(0x3432_5241)); // 'AR24'
         assert_eq!(drm_fourcc(VideoFormat::RGBx), Some(0x3432_4258)); // 'XB24'
         assert_eq!(drm_fourcc(VideoFormat::RGBA), Some(0x3432_4241)); // 'AB24'
+        assert_eq!(drm_fourcc(VideoFormat::xRGB_210LE), Some(0x3033_5258)); // 'XR30'
+        assert_eq!(drm_fourcc(VideoFormat::xBGR_210LE), Some(0x3033_4258)); // 'XB30'
         assert_eq!(drm_fourcc(VideoFormat::NV12), None);
     }
 
     #[test]
     fn the_offered_params_serialize() {
         for dmabuf in [true, false] {
-            let f = enum_format(dmabuf).unwrap();
-            assert!(Pod::from_bytes(&f).is_some());
             let b = buffers_param(dmabuf).unwrap();
             assert!(Pod::from_bytes(&b).is_some());
         }
+        let tiled = DmabufOffer {
+            formats: vec![
+                (VideoFormat::BGRx, vec![0x0300_0000_0060_6010, 0x0300_0000_0060_6011]),
+                (VideoFormat::BGRA, vec![0x0300_0000_0060_6010, 0x0300_0000_0060_6011]),
+                (VideoFormat::RGBx, vec![MOD_LINEAR]),
+            ],
+        };
+        for (offer, ten_bit) in [(None, false), (None, true), (Some(DmabufOffer::linear()), false), (Some(tiled), true)] {
+            let pods = offered_formats(offer.as_ref(), ten_bit).unwrap();
+            assert!(as_pods(&pods).is_ok());
+            // Shared memory is always the last resort.
+            assert!(!format_has_modifier(Pod::from_bytes(pods.last().unwrap()).unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_offer_groups_formats_and_drops_modifiers() {
+        let mods = |fourcc| match fourcc {
+            0x3432_5258 | 0x3432_5241 => vec![7, 8], // XR24, AR24
+            0x3432_4258 => vec![8],                  // XB24
+            0x3033_5258 => vec![9],                  // XR30
+            _ => vec![],
+        };
+        assert_eq!(DmabufOffer::query(mods, true).unwrap().formats.last(), Some(&(VideoFormat::xRGB_210LE, vec![9])));
+        let mut offer = DmabufOffer::query(mods, false).unwrap();
+        assert_eq!(offer.formats.len(), 3);
+        assert_eq!(offer.groups(), vec![(vec![VideoFormat::BGRx, VideoFormat::BGRA], vec![7, 8]), (vec![VideoFormat::RGBx], vec![8])]);
+        assert!(offer.remove(8));
+        assert!(!offer.remove(8));
+        assert_eq!(offer.formats, vec![(VideoFormat::BGRx, vec![7]), (VideoFormat::BGRA, vec![7])]);
+        assert!(offer.remove(7));
+        assert!(offer.is_empty());
+        assert_eq!(DmabufOffer::query(|_| vec![], true), None);
+        // One EnumFormat for VA-API's LINEAR, as before.
+        assert_eq!(DmabufOffer::linear().groups().len(), 1);
     }
 }

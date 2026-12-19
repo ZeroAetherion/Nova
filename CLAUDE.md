@@ -104,7 +104,82 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-18 (latest): **Release v0.1.1 — versions tick on every release from now on**
+## 2026-12-18 (latest): **Linux port, Phase 7 — zero-copy NVENC, HDR10 on NVENC, the .deb and `nova-install.sh`** (branch `feat/linux-phase7`)
+
+Developed natively on the new dev box: **Pop!_OS 24.04, COSMIC (Wayland)**,
+RTX 5070 (driver 595, `renderD129`, drives the monitor so COSMIC composites
+on NVIDIA) + the Raphael iGPU (`renderD128`, VA-API H.264/HEVC). The WSL
+notes below are history for this box.
+
+- **Zero-copy DMA-BUF into NVENC** (`shim/egl_dmabuf.{h,cpp}`, Linux only;
+  libEGL is `dlopen`'d, every GL entry point via `eglGetProcAddress`). Path:
+  DMA-BUF → EGLImage on the EGL device matching the CUDA device
+  (`EGL_CUDA_DEVICE_NV`, surfaceless GL) → `glCopyImageSubData` into ONE
+  GL-owned texture registered with CUDA once per size → `cuMemcpy2D` → the
+  existing scale kernel → NVENC. **Two NVIDIA facts that are load-bearing:**
+  CUDA reads zeros from a texture that is only an EGLImage sibling (hence the
+  copy), and exporting a texture as a DMA-BUF drops its contents (the test
+  buffer is filled after export). Imports are cached (8, keyed by inode +
+  layout). CUDA's GL interop entry points are optional in `cuda_driver`.
+- **Modifier negotiation** (`linux/capture.rs` `DmabufOffer`): NVENC offers
+  the modifiers NVIDIA's EGL can import (12 block-linear ones for XR24 on
+  this GPU; one = MANDATORY Long, several = Enum with DONT_FIXATE), VA-API
+  keeps LINEAR only, **shared memory is always the last EnumFormat** (so a
+  portal never runs out of formats). A buffer that will not import drops its
+  modifier and renegotiates (`Capture::drop_modifier`). `NOVA_CAPTURE_SHM=1`
+  forces shm. `📺 Capture:` logs the modifier.
+- **HDR10 on NVENC** (Linux): P010 full range, BT.2020 NCL, PQ — the
+  Windows shaders' format — with MDCV/MaxCLL SEI on HEVC IDRs (shim copy of
+  Windows' `BuildHdrSei`, `[hdr]` luminance from nova.toml). Kernels in
+  `shim/cuda_kernels.cu`, compiled to PTX by **clang's NVPTX backend, no
+  CUDA toolkit** (`sh nova-server/shim/gen_cuda_kernels.sh` regenerates the
+  committed `cuda_kernels_ptx.h`): 10-bit/PQ sources to BGRA (SDR session:
+  PQ tone-mapped at `sdr_white_nits`), any source to P010 (SDR placed at
+  `sdr_white_nits`). **Honest offer:** HEVC Main10 (`0x200`) is advertised
+  only when the NVENC HDR probe passed AND the last captured frame was 10-bit
+  PQ/BT.2020 (`encoder::hdr_offered`, `🌈` log); AV1 Main10 never (Windows
+  parity). COSMIC delivers SDR today, so Linux streams SDR until a desktop
+  hands over HDR. VA-API HDR not done.
+- **Packaging** (`nova-server/packaging/linux/`):
+  - `nova-install.sh` — universal, modular (sourceable functions,
+    `nova_main` only when executed): apt/dnf/pacman/zypper runtime packages
+    + per-GPU VA-API driver + zenity/notify, uinput rule, `--user`
+    (~/.local, default) or `--system [--prefix] [--destdir]` (image baking,
+    touches nothing outside DESTDIR), launchers, `--uninstall`.
+    `nova-setup.sh`/`nova-uninstall.sh` are now thin wrappers.
+  - `build-deb.sh <bin dir> <out dir>` → `nova-server_<ver>-1_amd64.deb`,
+    layout **from `nova-install.sh --system --prefix=/usr --destdir`**:
+    `/usr/bin/nova-server`, `/usr/lib/nova/` (libnova_vaapi.so, helpers, a
+    `nova-server` link to `/usr/bin`), `/usr/lib/systemd/user/nova.service`
+    (text from `nova-server service unit EXE`, one definition), udev rule +
+    modules-load in `/usr/lib`, 4 desktop entries, icon, man page, DEP-5
+    copyright (FFmpeg LGPL for the plugin). Depends from dpkg-shlibdeps +
+    pipewire/wireplumber/xdg-desktop-portal/udev. Maintainer scripts reload
+    udev, daemon-reload + `try-restart` (upgrade) for each logged-in user's
+    manager (`systemctl --user -M user@`), `disable --now` on remove. Lintian
+    `--pedantic` clean with five justified overrides.
+  - **Start at sign-in is opt-in**: the package never enables the unit.
+    `nova-launch.sh` (the "Nova" app entry) asks once (marker
+    `~/.config/nova/.asked-start-at-sign-in`), else starts the unit, else a
+    detached host; the tray toggles it later. `service.rs` recognises a
+    packaged unit whose `ExecStart` is this binary: enable/install only
+    `enable` it and remove a shadowing `~/.config` unit Nova wrote;
+    `uninstall` disables and leaves the file to the package.
+  - New CLI: `nova-server running` (exit 0/1), `nova-server service unit EXE`.
+- **CI**: a new Linux step builds the .deb, fails on any lintian error or
+  warning, `apt install`s it for real, checks the installed host finds its
+  plugin and systemd accepts the unit, then removes it and checks nothing is
+  left. The bundle now carries `nova-install.sh` + `nova-launch.sh`.
+- **Tested here:** `nvenc_dmabuf_import`, `nvenc_linux_hdr`,
+  `nvenc_linux_smoke` (ignored, real GPU) pass; workspace Linux tests pass;
+  .deb install → upgrade → remove → purge in a scratch dpkg root; apt
+  resolves its Depends; `nova-install.sh` user install/uninstall + system
+  DESTDIR. **Not yet:** the live COSMIC portal negotiating DMA-BUF (needs a
+  Share click), a real `apt install` of the .deb on this box, the dnf /
+  pacman / zypper paths (no containers here), HDR from a real portal, and the
+  Windows build of the shim changes (CI).
+
+## 2026-12-18: **Release v0.1.1 — versions tick on every release from now on**
 
 **Versions shipped:** Nova host **0.1.1**, Echo for Android **0.1.1**
 (`versionCode` 2), Echo for Xbox **0.1.7.0** (uploaded to Partner Center).

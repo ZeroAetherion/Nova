@@ -182,6 +182,11 @@ fn nvenc_encoder() -> Result<(String, u32), String> {
     if codecs & 0x0001 == 0 {
         return Err(format!("{name}: NVENC would not open an H.264 session"));
     }
+    // 0x0200 here means "HEVC Main10 HDR10 opens": a capability, which the
+    // ceiling only shows once the desktop's capture is HDR (encoder::hdr_offered).
+    if codecs & 0x0100 != 0 && super::nvenc::probe_hdr(Codec::Hevc) {
+        codecs |= 0x0200;
+    }
     Ok((name, codecs))
 }
 
@@ -269,6 +274,7 @@ async fn choose_backend() -> Backend {
         GpuEncoder::Nvenc { name, codecs } => (*codecs, format!("NVENC on {name}")),
         GpuEncoder::Vaapi(g) => (g.codec_mode_bits(), format!("VA-API on {}", g.describe())),
     };
+    crate::encoder::set_hdr_encode_supported(bits & 0x0200 != 0);
     crate::encoder::set_codec_mode_ceiling(bits);
     crate::encoder::set_av1_encode_supported(bits & crate::encoder::SCM_AV1_MAIN8 != 0);
     // Before the Master starts: it decides whether the SDP offers RFI.
@@ -355,6 +361,11 @@ async fn answer_pin(stream: tokio::net::UnixStream, tx: mpsc::UnboundedSender<Pi
     let (rd, mut wr) = stream.into_split();
     let mut line = String::new();
     BufReader::new(rd.take(512)).read_line(&mut line).await?;
+    if line.is_empty() {
+        // Connected and closed without a word: `nova-server running` (and
+        // the launchers) asking whether a host is up. Nothing to answer.
+        return Ok(());
+    }
     let (pin, device) = line.trim_end_matches(['\r', '\n']).split_once('\t').unwrap_or((line.trim(), ""));
     let (pin, device) = (pin.trim(), device.trim());
     if !is_pin(pin) {
@@ -422,7 +433,18 @@ pub fn probe() -> i32 {
     // NVENC first: it needs no library of Nova's own, only NVIDIA's driver.
     let nvenc = nvenc_encoder();
     match &nvenc {
-        Ok((name, codecs)) => println!("✅ NVENC: {name} → ServerCodecModeSupport {codecs:#06x}"),
+        Ok((name, codecs)) => {
+            println!("✅ NVENC: {name} → ServerCodecModeSupport {:#06x}", codecs & !0x0200);
+            if codecs & 0x0200 != 0 {
+                println!("✅ NVENC HDR10: HEVC Main10 — offered while the desktop's capture is HDR (BT.2020 PQ)");
+            }
+            let mods = super::nvenc::dmabuf_modifiers(0x3432_5258);
+            if mods.is_empty() {
+                println!("➖ NVENC zero-copy: unavailable — capture is copied through shared memory");
+            } else {
+                println!("✅ NVENC zero-copy: DMA-BUF import, {} buffer layout(s) for XRGB8888", mods.len());
+            }
+        }
         Err(e) => println!("➖ NVENC: {e} (fine on an AMD or Intel GPU)"),
     }
     let lib = super::vaapi::library();

@@ -48,18 +48,45 @@ public:
     bool IsOpen() const { return m_session != nullptr; }
 
     NvencSession* Session() const { return m_session; }
+    cuda::CUcontext Context() const { return m_ctx; }
     const std::string& DeviceName() const { return m_deviceName; }
 
     // A picture in the encoder's input format and size, straight into the
     // next input buffer (the next Encode consumes it).
     bool UploadHostFrame(const uint8_t* src, size_t srcPitch);
 
-    // A 4-byte RGB picture (BGRx in memory; RGBx with `swapRb`) scaled into
-    // the rectangle (dx, dy, dw, dh) of the held picture, black around it.
-    // Needs an ARGB session.
+    // What a 4-byte source pixel holds (cuda_kernels.cu has the layouts).
+    enum class Source {
+        Rgb8,     // BGRx in memory; RGBx with swapRb. sRGB.
+        Rgb10,    // xRGB2101010; xBGR2101010 with swapRb. SDR (sRGB).
+        Rgb10Pq,  // the same layouts holding BT.2020 PQ: an HDR desktop.
+    };
+
+    // A 4-byte RGB picture scaled into the rectangle (dx, dy, dw, dh) of the
+    // held picture, black around it. An ARGB session holds BGRA (a PQ source
+    // tone-mapped to SDR); a P010 (HDR) session converts to BT.2020 PQ
+    // full-range 4:2:0 on the way (cuda_kernels.cu), an SDR source placed at
+    // SetSdrWhiteNits.
     bool UploadRgb(const uint8_t* src, size_t srcPitch, int srcWidth, int srcHeight, bool swapRb,
-                   int dx, int dy, int dw, int dh);
+                   int dx, int dy, int dw, int dh, Source source = Source::Rgb8);
+    // Where SDR white sits relative to HDR, both ways (an SDR source in an
+    // HDR session, an HDR source in an SDR one). 203 by default (BT.2408
+    // reference white); the host passes nova.toml [hdr] sdr_white_nits.
+    void SetSdrWhiteNits(float nits) { m_sdrWhiteNits = nits > 0 ? nits : 203.0f; }
+    // The same, from a picture already on the GPU: a CUDA array (an imported
+    // DMA-BUF's texture, mapped by egl_dmabuf.cpp). Copied device-to-device
+    // into the upload buffer, then scaled like UploadRgb: the frame never
+    // touches host memory. Must be called with `array` mapped.
+    bool UploadArray(cuda::CUarray array, int srcWidth, int srcHeight, bool swapRb,
+                     int dx, int dy, int dw, int dh, Source source = Source::Rgb8);
     bool HasHeldPicture() const { return m_haveHeld; }
+
+    // Tests: the held picture, tightly packed, into `dst`: BGRA (width *
+    // height * 4 bytes), or P010 luma then chroma (width * height * 3 bytes).
+    bool ReadHeld(uint8_t* dst);
+    bool IsP010() const { return m_p010; }
+    int Width() const { return m_width; }
+    int Height() const { return m_height; }
 
     // Copy the held picture into the next input buffer and encode it.
     // Returns whether the frame is an IDR; throws on failure.
@@ -67,6 +94,12 @@ public:
 
 private:
     bool EnsureStaging(int width, int height);
+    bool EnsureHeld();
+    // Copy `m` (its destination filled in here) into the upload buffer, then
+    // scale that into the held picture. The context must be current.
+    bool CopyAndScale(cuda::CUDA_MEMCPY2D& m, int srcWidth, int srcHeight, bool swapRb,
+                      int dx, int dy, int dw, int dh, Source source);
+    bool EnsureKernels();
 
     cuda::CUcontext   m_ctx      = nullptr;
     NvEncoderCuda*    m_enc      = nullptr;   // owned by m_session once it exists
@@ -79,6 +112,11 @@ private:
     cuda::CUdeviceptr m_held     = 0;         // BGRA at the encoder's size
     size_t            m_heldPitch = 0;
     bool              m_haveHeld = false;
+    bool              m_p010     = false;     // an HDR session: m_held is P010
+    float             m_sdrWhiteNits = 203.0f;
+    cuda::CUmodule    m_module2  = nullptr;   // cuda_kernels.cu, loaded on first use
+    cuda::CUfunction  m_rgb10    = nullptr;
+    cuda::CUfunction  m_toP010   = nullptr;
     int               m_width = 0, m_height = 0;
     std::string       m_deviceName;
 };

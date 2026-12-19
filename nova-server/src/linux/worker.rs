@@ -37,7 +37,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior};
 
-use super::capture::{Capture, FrameData};
+use super::capture::{Capture, DmabufOffer, FrameData};
 use super::nvenc;
 use super::portal::ScreenCast;
 use super::test_pattern::TestPattern;
@@ -221,9 +221,10 @@ impl HwEnc {
     }
 }
 
-/// `XB24` / `AB24`: R,G,B,x in memory (BGRx is `XR24` / `AR24`).
+/// `XB24` / `AB24` (and the 10-bit `XB30` / `AB30`): red in the low bits
+/// (BGRx is `XR24` / `AR24` / `XR30` / `AR30`).
 fn rgb_byte_order_is_rgbx(drm_fourcc: u32) -> bool {
-    matches!(drm_fourcc, 0x3432_4258 | 0x3432_4241)
+    matches!(drm_fourcc, 0x3432_4258 | 0x3432_4241 | 0x3033_4258 | 0x3033_4241)
 }
 
 /// A captured-desktop session.
@@ -296,12 +297,13 @@ impl Stream {
 
 /// Open the portal session and its PipeWire stream (interactive: the share
 /// dialog may be shown on the host when no restore token is saved).
-/// `allow_dmabuf = false` (NVENC) asks for shared memory only.
-async fn start_capture(allow_dmabuf: bool) -> Result<(ScreenCast, Capture), String> {
+/// `dmabuf = None` asks for shared memory only; `ten_bit` also offers the
+/// 10-bit formats (an encoder that takes them).
+async fn start_capture(dmabuf: Option<DmabufOffer>, ten_bit: bool) -> Result<(ScreenCast, Capture), String> {
     let cast = ScreenCast::start(true).await?;
     let remote = cast.open_pipewire_remote().await?;
     let node = cast.node_id;
-    let capture = tokio::task::spawn_blocking(move || Capture::start(remote, node, allow_dmabuf))
+    let capture = tokio::task::spawn_blocking(move || Capture::start(remote, node, dmabuf, ten_bit))
         .await
         .map_err(|e| e.to_string())??;
     Ok((cast, capture))
@@ -353,7 +355,14 @@ fn start_session(
                         aq_mode: cfg.stream.nvenc_aq_mode(),
                         aq_strength: i32::from(cfg.stream.nvenc_aq_strength),
                     };
-                    let enc = nvenc::Encoder::open(
+                    // HDR10 when the client confirmed it and it is offered at
+                    // all (an HDR capture, HEVC): never up-converted SDR.
+                    let hdr = cs.hdr_confirmed && codec == Codec::Hevc && crate::encoder::hdr_offered();
+                    if cs.hdr_confirmed && !hdr {
+                        println!("🎨 Worker: the client asked for HDR10, but this desktop's capture is SDR — encoding SDR");
+                    }
+                    nvenc::set_hdr_metadata(cfg.hdr.max_luminance_nits, cfg.hdr.max_cll_nits, cfg.hdr.max_fall_nits);
+                    let mut enc = nvenc::Encoder::open_hdr(
                         codec,
                         width,
                         height,
@@ -362,7 +371,11 @@ fn start_session(
                         cs.echo_session && cfg.echo.intra_refresh,
                         !cs.echo_session || cfg.echo.long_term_refs,
                         tuning,
+                        hdr,
                     )?;
+                    // SDR white between SDR and HDR, both ways (an SDR window
+                    // in an HDR session, an HDR desktop in an SDR one).
+                    enc.set_sdr_white_nits(f32::from(cfg.hdr.sdr_white_nits.max(80)));
                     HwEnc::Nvenc(enc)
                 }
                 Backend::Vaapi { gpu, .. } => {
@@ -383,11 +396,19 @@ fn start_session(
                     None
                 }
             };
-            let allow_dmabuf = matches!(enc, HwEnc::Vaapi { .. });
+            // What the encoder's GPU can import: LINEAR for VA-API; for
+            // NVENC whatever EGL on the NVIDIA GPU reports (its tiled
+            // layouts), none when EGL or the CUDA interop is missing.
+            let (dmabuf, ten_bit) = match &enc {
+                HwEnc::Vaapi { .. } => (Some(DmabufOffer::linear()), false),
+                HwEnc::Nvenc(_) => (DmabufOffer::query(nvenc::dmabuf_modifiers, true), true),
+            };
+            let is_hdr = matches!(&enc, HwEnc::Nvenc(e) if e.hdr);
             println!(
-                "🎬 Worker: streaming the desktop as {width}x{height}@{fps} {} at {kbps} Kbps ({}) to \"{}\" \
+                "🎬 Worker: streaming the desktop as {width}x{height}@{fps} {}{} at {kbps} Kbps ({}) to \"{}\" \
                  ({kind} session, frames from #{start_index})",
                 codec.as_str(),
+                if is_hdr { " HDR10" } else { "" },
                 enc.name(),
                 cs.device_name,
             );
@@ -401,9 +422,9 @@ fn start_session(
                         fps: fps as i32,
                         bitrate_kbps: kbps as i32,
                         codec,
-                        is_hdr: false,
+                        is_hdr,
                     },
-                    source: Source::Starting(tokio::spawn(start_capture(allow_dmabuf))),
+                    source: Source::Starting(tokio::spawn(start_capture(dmabuf, ten_bit))),
                     last_seq: 0,
                     have_picture: false,
                     refine: StaticRefine::new(),
@@ -484,6 +505,9 @@ impl HwStream {
             return false;
         }
         self.last_seq = frame.seq;
+        // What the desktop delivers decides whether HDR10 is offered to the
+        // next session.
+        crate::encoder::set_hdr_capture(frame.hdr);
         let dst = Rect::fit((frame.width, frame.height), self.enc.size());
         let result = match (&mut self.enc, &frame.data) {
             (HwEnc::Vaapi { enc, .. }, FrameData::Dmabuf { modifier, planes }) => enc.upload_dmabuf(
@@ -493,16 +517,42 @@ impl HwStream {
             (HwEnc::Vaapi { enc, .. }, FrameData::Shm { bytes, stride }) => {
                 enc.upload_shm(bytes, *stride, frame.fourcc, frame.width, frame.height, dst)
             }
-            (HwEnc::Nvenc(enc), FrameData::Shm { bytes, stride }) => enc.upload_rgb(
+            (HwEnc::Nvenc(enc), FrameData::Shm { bytes, stride }) => enc.upload_pixels(
                 bytes,
                 *stride,
                 frame.width,
                 frame.height,
                 rgb_byte_order_is_rgbx(frame.fourcc),
+                nvenc::Pixels::of(frame.fourcc, frame.hdr),
                 (dst.x, dst.y, dst.width, dst.height),
             ),
-            // Capture is opened shared-memory only for NVENC.
-            (HwEnc::Nvenc(_), FrameData::Dmabuf { .. }) => Err("a DMA-BUF frame reached the NVENC path".into()),
+            (HwEnc::Nvenc(enc), FrameData::Dmabuf { modifier, planes }) => {
+                let frame_ref = DmabufRef {
+                    drm_fourcc: frame.fourcc,
+                    width: frame.width,
+                    height: frame.height,
+                    modifier: *modifier,
+                    planes,
+                };
+                match enc.upload_dmabuf(
+                    &frame_ref,
+                    rgb_byte_order_is_rgbx(frame.fourcc),
+                    frame.hdr,
+                    (dst.x, dst.y, dst.width, dst.height),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(nvenc::DmabufError::Unimportable) => {
+                        // Not this GPU's memory, or a layout it advertised and
+                        // refused: stop offering it (shared memory at worst).
+                        println!(
+                            "⚠️  Worker: NVENC cannot import the compositor's buffers (modifier 0x{modifier:016x}) — renegotiating capture"
+                        );
+                        capture.drop_modifier(*modifier);
+                        Err("an unimportable DMA-BUF".into())
+                    }
+                    Err(nvenc::DmabufError::Failed) => Err("the zero-copy import failed (logged)".into()),
+                }
+            }
         };
         match result {
             Ok(()) => {

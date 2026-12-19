@@ -78,6 +78,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/cuda_driver.h");
     println!("cargo:rerun-if-changed=shim/nvenc_cuda.cpp");
     println!("cargo:rerun-if-changed=shim/nvenc_cuda.h");
+    println!("cargo:rerun-if-changed=shim/cuda_kernels_ptx.h");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.cpp");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderCuda.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
@@ -126,7 +127,7 @@ fn main() {
 /// The shim files that compile on Linux. shim.cpp itself (D3D11, WASAPI,
 /// AMF, VPL) stays Windows-only; nvenc_linux.cpp is the Linux C API over the
 /// same session core the Windows DLL uses.
-const LINUX_NVENC_SRCS: [&str; 7] = [
+const LINUX_NVENC_SRCS: [&str; 8] = [
     "shim/NvEncoder/NvEncoder.cpp",
     "shim/NvEncoder/NvEncoderCuda.cpp",
     "shim/nvenc_session.cpp",
@@ -134,6 +135,8 @@ const LINUX_NVENC_SRCS: [&str; 7] = [
     "shim/cuda_driver.cpp",
     "shim/nvenc_cuda.cpp",
     "shim/nvenc_linux.cpp",
+    // Zero-copy DMA-BUF import (EGL → GL → CUDA), all loaded at run time.
+    "shim/egl_dmabuf.cpp",
 ];
 
 fn build_linux_nvenc() {
@@ -181,6 +184,8 @@ fn build_linux_nvenc() {
         "shim/encode_requests.h",
         "shim/cuda_driver.h",
         "shim/nvenc_cuda.h",
+        "shim/egl_dmabuf.h",
+        "shim/cuda_kernels_ptx.h",
         "shim/include/nvEncodeAPI.h",
     ] {
         println!("cargo:rerun-if-changed={header}");

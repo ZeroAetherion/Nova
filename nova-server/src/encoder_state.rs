@@ -100,21 +100,69 @@ pub fn codec_mode_ceiling() -> u32 {
 }
 
 /// Linux decides its ceiling at start-up, from what the chosen video backend
-/// encodes (8-bit only: VA-API HDR is not wired): H.264 alone for the test
-/// pattern, the probed codecs for a VA-API GPU. Set before the Master starts.
+/// encodes: H.264 alone for the test pattern, the probed codecs for a GPU.
+/// Set before the Master starts.
 #[cfg(target_os = "linux")]
 static CODEC_MODE_CEILING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x0001);
 
+/// HEVC Main10 (`0x200`), the HDR10 bit clients key `dynamicRangeMode` on.
+#[cfg(target_os = "linux")]
+pub const SCM_HEVC_MAIN10: u32 = 0x0200;
+
+/// Linux HDR10 is offered only when BOTH hold: the encoder does it (NVENC's
+/// probed HEVC Main10, set at start-up) and the desktop's capture was last
+/// seen delivering BT.2020 PQ frames. An SDR desktop never advertises HDR —
+/// nothing is up-converted to look like it.
+#[cfg(target_os = "linux")]
+static HDR_ENCODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static HDR_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
 pub fn codec_mode_ceiling() -> u32 {
-    CODEC_MODE_CEILING.load(Ordering::Relaxed)
+    let base = CODEC_MODE_CEILING.load(Ordering::Relaxed);
+    if hdr_offered() && base & 0x0100 != 0 { base | SCM_HEVC_MAIN10 } else { base & !SCM_HEVC_MAIN10 }
+}
+
+/// The encoder can make HDR10 (start-up probe).
+#[cfg(target_os = "linux")]
+pub fn set_hdr_encode_supported(yes: bool) {
+    HDR_ENCODE.store(yes, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub fn hdr_encode_supported() -> bool {
+    HDR_ENCODE.load(Ordering::Relaxed)
+}
+
+/// What the latest capture delivers. Logs when this changes what clients
+/// are offered; it applies from the next session on (a client fixes its
+/// decoder when it connects).
+#[cfg(target_os = "linux")]
+pub fn set_hdr_capture(hdr: bool) {
+    if HDR_CAPTURE.swap(hdr, Ordering::Relaxed) != hdr && hdr_encode_supported() {
+        if hdr {
+            println!(
+                "🌈 HDR: the desktop's capture is BT.2020 PQ — HEVC Main10 HDR10 is now offered (ServerCodecModeSupport {:#06x}); it applies from the next session",
+                advertised_codec_modes(codec_mode_ceiling())
+            );
+        } else {
+            println!("🌈 HDR: the desktop's capture is SDR again — HDR10 is no longer offered");
+        }
+    }
+}
+
+/// HDR10 is advertised (encoder able and capture HDR).
+#[cfg(target_os = "linux")]
+pub fn hdr_offered() -> bool {
+    HDR_ENCODE.load(Ordering::Relaxed) && HDR_CAPTURE.load(Ordering::Relaxed)
 }
 
 /// H.264 is always kept: every client can decode it, and a session is never
 /// left with no codec to negotiate.
 #[cfg(target_os = "linux")]
 pub fn set_codec_mode_ceiling(bits: u32) {
-    CODEC_MODE_CEILING.store(bits | 0x0001, Ordering::Relaxed);
+    CODEC_MODE_CEILING.store((bits | 0x0001) & !SCM_HEVC_MAIN10, Ordering::Relaxed);
 }
 
 const AV1_UNKNOWN: u8 = 0;
@@ -210,6 +258,27 @@ pub struct EncoderConfig {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_offers_hdr10_only_for_an_hdr_capture_on_an_hdr_encoder() {
+        use super::*;
+        let saved = (CODEC_MODE_CEILING.load(Ordering::Relaxed), hdr_encode_supported(), HDR_CAPTURE.load(Ordering::Relaxed));
+        set_codec_mode_ceiling(0x0301); // a Main10 bit passed in is not kept
+        set_hdr_encode_supported(true);
+        set_hdr_capture(false);
+        assert_eq!(codec_mode_ceiling(), 0x0101, "an SDR desktop never advertises HDR");
+        set_hdr_capture(true);
+        assert_eq!(codec_mode_ceiling(), 0x0301);
+        set_hdr_encode_supported(false);
+        assert_eq!(codec_mode_ceiling(), 0x0101, "an encoder without HDR never advertises it");
+        set_hdr_encode_supported(true);
+        set_codec_mode_ceiling(0x0001);
+        assert_eq!(codec_mode_ceiling(), 0x0001, "HDR10 needs HEVC");
+        CODEC_MODE_CEILING.store(saved.0, Ordering::Relaxed);
+        set_hdr_encode_supported(saved.1);
+        HDR_CAPTURE.store(saved.2, Ordering::Relaxed);
+    }
+
     use super::*;
 
     #[test]
