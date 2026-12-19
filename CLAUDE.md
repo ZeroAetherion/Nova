@@ -121,6 +121,17 @@ notes below are history for this box.
   copy), and exporting a texture as a DMA-BUF drops its contents (the test
   buffer is filled after export). Imports are cached (8, keyed by inode +
   layout). CUDA's GL interop entry points are optional in `cuda_driver`.
+  **The GPU copy is a `glBlitFramebuffer`, never `glCopyImageSubData`**: a
+  raw texel copy moves the driver's internal storage, and NVIDIA stores an
+  imported `AR24` (PipeWire BGRA, COSMIC's format) with R and B the other way
+  from its label — the first live COSMIC stream had red and blue swapped
+  while XR24/XB24/AB24 were right. The blit converts by meaning, so the CUDA
+  array is always R-first and the DMA-BUF upload has **no swap flag**
+  (`rgb_byte_order_is_rgbx` is for shared memory only). 10-bit blits into an
+  RGB10_A2 texture first, then raw-copies into the registered RGBA8 one.
+  Test `nvenc_dmabuf_colours_as_a_compositor_draws_them` draws red/blue/cyan
+  THROUGH each of the 8 labels; a test that writes and reads the same raw
+  bytes cannot catch this.
 - **Modifier negotiation** (`linux/capture.rs` `DmabufOffer`): NVENC offers
   the modifiers NVIDIA's EGL can import (12 block-linear ones for XR24 on
   this GPU; one = MANDATORY Long, several = Enum with DONT_FIXATE), VA-API

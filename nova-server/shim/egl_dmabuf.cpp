@@ -66,6 +66,15 @@ constexpr GLint  GL_NEAREST            = 0x2600;
 constexpr GLint  GL_RGBA8              = 0x8058;
 constexpr GLenum GL_BGRA               = 0x80E1;
 constexpr GLenum GL_UNSIGNED_BYTE      = 0x1401;
+constexpr GLenum GL_FRAMEBUFFER          = 0x8D40;
+constexpr GLenum GL_READ_FRAMEBUFFER     = 0x8CA8;
+constexpr GLenum GL_DRAW_FRAMEBUFFER     = 0x8CA9;
+constexpr GLenum GL_COLOR_ATTACHMENT0    = 0x8CE0;
+constexpr GLenum GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+constexpr GLuint GL_COLOR_BUFFER_BIT     = 0x4000;
+constexpr GLint  GL_RGB10_A2             = 0x8059;
+constexpr GLenum GL_RGBA                 = 0x1908;
+constexpr GLenum GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
 
 #define EGL_NO_DISPLAY ((EGLDisplay)nullptr)
 #define EGL_NO_CONTEXT ((EGLContext)nullptr)
@@ -104,6 +113,14 @@ struct Egl {
     void (*Finish)();
     void (*CopyImageSubData)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint,
                              GLsizei, GLsizei, GLsizei);
+    void (*GenFramebuffers)(GLsizei, GLuint*);
+    void (*DeleteFramebuffers)(GLsizei, const GLuint*);
+    void (*BindFramebuffer)(GLenum, GLuint);
+    void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+    GLenum (*CheckFramebufferStatus)(GLenum);
+    void (*BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLuint, GLenum);
+    void (*ClearColor)(float, float, float, float);
+    void (*Clear)(GLuint);
 };
 
 struct Entry {
@@ -128,9 +145,24 @@ EGLDisplay        g_dpy = EGL_NO_DISPLAY;
 EGLContext        g_ctx = EGL_NO_CONTEXT;
 std::vector<Entry> g_cache;
 // CUDA cannot read a texture that is only an EGLImage sibling (it maps as
-// zeros), so each frame is copied on the GPU (glCopyImageSubData, raw texel
-// bits) into this GL-owned texture, registered with CUDA once per size.
+// zeros), so each frame is copied on the GPU into this GL-owned RGBA8
+// texture, registered with CUDA once per size.
+//
+// The copy is a BLIT (glBlitFramebuffer), which converts by meaning: red
+// lands in the R channel whatever the source's storage. A raw texel copy
+// (glCopyImageSubData) is not safe here: NVIDIA stores an imported AR24
+// image (PipeWire BGRA, COSMIC's screencast format) with red and blue in the
+// other order from its DRM label, so a raw copy streamed red as blue, while
+// XR24, XB24 and AB24 happened to agree. After the blit the array is always
+// R,G,B,A (8-bit) or R-in-the-low-bits 2:10:10:10 (10-bit), so the scaler is
+// always told to swap, whatever the fourcc.
 GLuint            g_copyTex = 0;
+// 10-bit pictures blit into this RGB10_A2 texture first (same meaning-based
+// conversion, no loss of precision), then raw-copy into g_copyTex: a raw copy
+// between two of GL's OWN textures in the same 32-bit class keeps the
+// standard packed layout.
+GLuint            g_tenTex = 0;
+GLuint            g_readFbo = 0, g_drawFbo = 0;
 uint32_t          g_copyW = 0, g_copyH = 0;
 cuda::CUgraphicsResource g_copyRes = nullptr;
 cuda::CUcontext   g_cacheCtx = nullptr;   // the CUDA context g_copyRes belongs to
@@ -257,7 +289,12 @@ bool InitLocked(int cudaDevice) {
            && Proc(g.DeleteTextures, "glDeleteTextures") && Proc(g.BindTexture, "glBindTexture")
            && Proc(g.TexParameteri, "glTexParameteri") && Proc(g.TexImage2D, "glTexImage2D")
            && Proc(g.TexSubImage2D, "glTexSubImage2D") && Proc(g.GLGetError, "glGetError") && Proc(g.Finish, "glFinish")
-           && Proc(g.CopyImageSubData, "glCopyImageSubData");
+           && Proc(g.CopyImageSubData, "glCopyImageSubData") && Proc(g.GenFramebuffers, "glGenFramebuffers")
+           && Proc(g.DeleteFramebuffers, "glDeleteFramebuffers") && Proc(g.BindFramebuffer, "glBindFramebuffer")
+           && Proc(g.FramebufferTexture2D, "glFramebufferTexture2D")
+           && Proc(g.CheckFramebufferStatus, "glCheckFramebufferStatus")
+           && Proc(g.BlitFramebuffer, "glBlitFramebuffer") && Proc(g.ClearColor, "glClearColor")
+           && Proc(g.Clear, "glClear");
     if (!gl) {
         ShimLog("➖ NVENC zero-copy: OpenGL entry points are missing — shared memory\n");
         return false;
@@ -282,6 +319,11 @@ void ForgetLocked(const cuda::Api* cu) {
     g_copyRes = nullptr;
     if (g_copyTex) g.DeleteTextures(1, &g_copyTex);
     g_copyTex = 0;
+    if (g_tenTex) g.DeleteTextures(1, &g_tenTex);
+    g_tenTex = 0;
+    if (g_readFbo) g.DeleteFramebuffers(1, &g_readFbo);
+    if (g_drawFbo) g.DeleteFramebuffers(1, &g_drawFbo);
+    g_readFbo = g_drawFbo = 0;
     g_copyW = g_copyH = 0;
     g_cacheCtx = nullptr;
 }
@@ -293,7 +335,17 @@ bool EnsureCopyTarget(const cuda::Api* cu, uint32_t width, uint32_t height) {
     g_copyRes = nullptr;
     if (g_copyTex) g.DeleteTextures(1, &g_copyTex);
     g_copyTex = 0;
+    if (g_tenTex) g.DeleteTextures(1, &g_tenTex);
+    g_tenTex = 0;
     while (g.GLGetError() != 0) {}
+    if (!g_readFbo) g.GenFramebuffers(1, &g_readFbo);
+    if (!g_drawFbo) g.GenFramebuffers(1, &g_drawFbo);
+    g.GenTextures(1, &g_tenTex);
+    g.BindTexture(GL_TEXTURE_2D, g_tenTex);
+    g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    g.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, (GLsizei)width, (GLsizei)height, 0, GL_RGBA,
+                 GL_UNSIGNED_INT_2_10_10_10_REV, nullptr);
     g.GenTextures(1, &g_copyTex);
     g.BindTexture(GL_TEXTURE_2D, g_copyTex);
     g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -311,6 +363,25 @@ bool EnsureCopyTarget(const cuda::Api* cu, uint32_t width, uint32_t height) {
     g_copyW = width;
     g_copyH = height;
     return true;
+}
+
+// Copy `src` into `dst` by meaning (see g_copyTex). Context current.
+bool BlitTexture(GLuint src, GLuint dst, uint32_t width, uint32_t height) {
+    g.BindFramebuffer(GL_READ_FRAMEBUFFER, g_readFbo);
+    g.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+    g.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_drawFbo);
+    g.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+    bool ok = g.CheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+           && g.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (ok) {
+        g.BlitFramebuffer(0, 0, (GLint)width, (GLint)height, 0, 0, (GLint)width, (GLint)height, GL_COLOR_BUFFER_BIT,
+                          (GLenum)GL_NEAREST);
+    }
+    // Detach, so a cached import is never left bound to a framebuffer.
+    g.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    g.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    g.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    return ok;
 }
 
 EGLImage Import(const Picture& pic) {
@@ -361,7 +432,7 @@ std::vector<uint64_t> ModifiersFor(uint32_t fourcc) {
     return out;
 }
 
-int Upload(NvencCudaPipeline& pipe, const Picture& pic, bool swapRb, int dx, int dy, int dw, int dh,
+int Upload(NvencCudaPipeline& pipe, const Picture& pic, int dx, int dy, int dw, int dh,
            NvencCudaPipeline::Source source) {
     std::lock_guard<std::mutex> lock(g_lock);
     const cuda::Api* cu = cuda::Driver();
@@ -437,11 +508,16 @@ int Upload(NvencCudaPipeline& pipe, const Picture& pic, bool swapRb, int dx, int
 
     if (!EnsureCopyTarget(cu, pic.width, pic.height)) return -2;
     while (g.GLGetError() != 0) {}
-    g.CopyImageSubData(entry->texture, GL_TEXTURE_2D, 0, 0, 0, 0, g_copyTex, GL_TEXTURE_2D, 0, 0, 0, 0,
-                       (GLsizei)pic.width, (GLsizei)pic.height, 1);
+    const bool tenBit = source != NvencCudaPipeline::Source::Rgb8;
+    bool blitted = BlitTexture(entry->texture, tenBit ? g_tenTex : g_copyTex, pic.width, pic.height);
+    if (blitted && tenBit) {
+        g.CopyImageSubData(g_tenTex, GL_TEXTURE_2D, 0, 0, 0, 0, g_copyTex, GL_TEXTURE_2D, 0, 0, 0, 0,
+                           (GLsizei)pic.width, (GLsizei)pic.height, 1);
+    }
     const GLenum copyErr = g.GLGetError();
-    if (copyErr != 0) {
-        ShimLog("⚠️  NVENC zero-copy: copying the imported DMA-BUF on the GPU failed (GL 0x%x)\n", copyErr);
+    if (!blitted || copyErr != 0) {
+        ShimLog("⚠️  NVENC zero-copy: copying the imported DMA-BUF on the GPU failed (%s, GL 0x%x)\n",
+                blitted ? "copy" : "framebuffer incomplete", copyErr);
         return -1;
     }
 
@@ -453,10 +529,9 @@ int Upload(NvencCudaPipeline& pipe, const Picture& pic, bool swapRb, int dx, int
     }
     cuda::CUarray array = nullptr;
     r = cu->cuGraphicsSubResourceGetMappedArray(&array, g_copyRes, 0, 0);
-    // The copy target is RGBA8, but glCopyImageSubData moves raw texel bits
-    // within a size class, so a 10-bit picture arrives unchanged for the
-    // 10-bit kernels to unpack.
-    bool ok = r == 0 && pipe.UploadArray(array, (int)pic.width, (int)pic.height, swapRb, dx, dy, dw, dh, source);
+    // R first, whatever the fourcc (see g_copyTex): the scaler always swaps
+    // into its B,G,R order.
+    bool ok = r == 0 && pipe.UploadArray(array, (int)pic.width, (int)pic.height, true, dx, dy, dw, dh, source);
     cu->cuGraphicsUnmapResources(1, &g_copyRes, nullptr);
     if (r != 0) ShimLog("❌ NVENC zero-copy: no array for the imported picture: %s\n", cuda::ErrorName(r));
     return ok ? 0 : -2;
@@ -517,6 +592,37 @@ bool MakeTestBuffer(const uint8_t* pixels, uint32_t width, uint32_t height, Pict
     out->planeCount = planes;
     for (int i = 0; i < planes; i++) out->planes[i] = { fds[i], (uint32_t)offsets[i], (uint32_t)strides[i] };
     return true;
+}
+
+
+bool RenderTestColor(const Picture& pic, float r, float gr, float b) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (!g_ok) return false;
+    Current gl;
+    if (!gl.ok) return false;
+    EGLImage image = Import(pic);
+    if (image == EGL_NO_IMAGE) return false;
+    while (g.GLGetError() != 0) {}
+    GLuint tex = 0, fbo = 0;
+    g.GenTextures(1, &tex);
+    g.BindTexture(GL_TEXTURE_2D, tex);
+    g.EGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+    g.BindTexture(GL_TEXTURE_2D, 0);
+    g.GenFramebuffers(1, &fbo);
+    g.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    g.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    bool ok = g.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (ok) {
+        g.ClearColor(r, gr, b, 1.0f);
+        g.Clear(GL_COLOR_BUFFER_BIT);
+        g.Finish();
+        ok = g.GLGetError() == 0;
+    }
+    g.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    g.DeleteFramebuffers(1, &fbo);
+    g.DeleteTextures(1, &tex);
+    g.DestroyImageKHR(g_dpy, image);
+    return ok;
 }
 
 } // namespace egl_dmabuf

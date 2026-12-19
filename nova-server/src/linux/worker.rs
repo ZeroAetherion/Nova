@@ -222,7 +222,9 @@ impl HwEnc {
 }
 
 /// `XB24` / `AB24` (and the 10-bit `XB30` / `AB30`): red in the low bits
-/// (BGRx is `XR24` / `AR24` / `XR30` / `AR30`).
+/// (BGRx is `XR24` / `AR24` / `XR30` / `AR30`). For SHARED MEMORY only, whose
+/// bytes the scaler reads as they lie; a DMA-BUF's order is the importer's
+/// business (it converts by the label on the GPU).
 fn rgb_byte_order_is_rgbx(drm_fourcc: u32) -> bool {
     matches!(drm_fourcc, 0x3432_4258 | 0x3432_4241 | 0x3033_4258 | 0x3033_4241)
 }
@@ -536,7 +538,6 @@ impl HwStream {
                 };
                 match enc.upload_dmabuf(
                     &frame_ref,
-                    rgb_byte_order_is_rgbx(frame.fourcc),
                     frame.hdr,
                     (dst.x, dst.y, dst.width, dst.height),
                 ) {

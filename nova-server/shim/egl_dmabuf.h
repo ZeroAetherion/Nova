@@ -6,6 +6,7 @@
 //
 //   DMA-BUF --EGL_EXT_image_dma_buf_import--> EGLImage
 //           --glEGLImageTargetTexture2DOES--> GL texture
+//           --glBlitFramebuffer-------------> a GL-owned RGBA8 texture
 //           --cuGraphicsGLRegisterImage-----> CUDA array (mapped per frame)
 //
 // and NvencCudaPipeline::UploadArray copies that array device-to-device into
@@ -63,10 +64,12 @@ bool Init(int cudaDevice);
 std::vector<uint64_t> ModifiersFor(uint32_t fourcc);
 
 // Import `pic` (cached per buffer: the compositor recycles a handful) and
-// scale it into the pipeline's held picture: swapRb as for UploadRgb, the
-// destination rectangle (dx, dy, dw, dh). 0; -1 the import failed (the
-// modifier is unusable here: renegotiate without it); -2 a CUDA step failed.
-int Upload(NvencCudaPipeline& pipe, const Picture& pic, bool swapRb, int dx, int dy, int dw, int dh,
+// scale it into the pipeline's held picture at the destination rectangle
+// (dx, dy, dw, dh). Channel order comes from the fourcc itself (the GPU copy
+// converts by meaning), so there is no swap flag. 0; -1 the import failed
+// (the modifier is unusable here: renegotiate without it); -2 a CUDA step
+// failed.
+int Upload(NvencCudaPipeline& pipe, const Picture& pic, int dx, int dy, int dw, int dh,
            NvencCudaPipeline::Source source);
 
 // Drop every cached import (session end, renegotiation).
@@ -76,5 +79,9 @@ void Forget();
 // filled from `pixels` (B,G,R,A bytes, tightly packed), exported with
 // EGL_MESA_image_dma_buf_export. The caller closes `out->planes[*].fd`.
 bool MakeTestBuffer(const uint8_t* pixels, uint32_t width, uint32_t height, Picture* out);
+
+// Tests: render a solid colour into `pic` through its own fourcc (EGLImage as
+// a framebuffer), as a compositor draws its output into a screencast buffer.
+bool RenderTestColor(const Picture& pic, float r, float g, float b);
 
 } // namespace egl_dmabuf

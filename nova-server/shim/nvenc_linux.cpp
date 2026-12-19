@@ -270,7 +270,7 @@ int nova_nvenc_dmabuf_modifiers(uint32_t fourcc, uint64_t* out, int max) {
 // nova_nvenc_upload_rgb does for a host one). 0; -1 this buffer layout cannot
 // be imported here (renegotiate without its modifier); -2 a GPU step failed.
 int nova_nvenc_upload_dmabuf(uint32_t width, uint32_t height, uint32_t fourcc, uint64_t modifier, int planes,
-                             const int* fds, const uint32_t* offsets, const uint32_t* pitches, int swap_rb,
+                             const int* fds, const uint32_t* offsets, const uint32_t* pitches,
                              int dx, int dy, int dw, int dh, int source) {
     if (!g_pipe.IsOpen() || planes < 1 || planes > 4 || !fds || !offsets || !pitches) return -2;
     egl_dmabuf::Picture pic = {};
@@ -280,7 +280,7 @@ int nova_nvenc_upload_dmabuf(uint32_t width, uint32_t height, uint32_t fourcc, u
     pic.modifier = modifier;
     pic.planeCount = planes;
     for (int i = 0; i < planes; i++) pic.planes[i] = { fds[i], offsets[i], pitches[i] };
-    return egl_dmabuf::Upload(g_pipe, pic, swap_rb != 0, dx, dy, dw, dh, SourceOf(source));
+    return egl_dmabuf::Upload(g_pipe, pic, dx, dy, dw, dh, SourceOf(source));
 }
 
 // Tests: the session's held picture (BGRA, width * height * 4 bytes; P010
@@ -307,6 +307,19 @@ int nova_nvenc_test_dmabuf(const uint8_t* pixels, uint32_t width, uint32_t heigh
     }
     *planes = pic.planeCount;
     return 0;
+}
+
+// Tests: draw a solid colour into a DMA-BUF through `fourcc`. 0 or -1.
+int nova_nvenc_test_render(uint32_t width, uint32_t height, uint32_t fourcc, uint64_t modifier, int fd,
+                           uint32_t offset, uint32_t pitch, float r, float g, float b) {
+    egl_dmabuf::Picture pic = {};
+    pic.width = width;
+    pic.height = height;
+    pic.fourcc = fourcc;
+    pic.modifier = modifier;
+    pic.planeCount = 1;
+    pic.planes[0] = { fd, offset, pitch };
+    return egl_dmabuf::RenderTestColor(pic, r, g, b) ? 0 : -1;
 }
 
 void nova_nvenc_close(void) {

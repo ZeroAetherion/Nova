@@ -74,7 +74,6 @@ extern "C" {
         fds: *const c_int,
         offsets: *const u32,
         pitches: *const u32,
-        swap_rb: c_int,
         dx: c_int,
         dy: c_int,
         dw: c_int,
@@ -95,6 +94,20 @@ extern "C" {
         offset: *mut u32,
         pitch: *mut u32,
         planes: *mut c_int,
+    ) -> c_int;
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn nova_nvenc_test_render(
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        fd: c_int,
+        offset: u32,
+        pitch: u32,
+        r: f32,
+        g: f32,
+        b: f32,
     ) -> c_int;
 }
 
@@ -389,11 +402,13 @@ impl Encoder {
 
     /// Import a captured DMA-BUF and scale it into `dst` of the session's
     /// picture, as [`Encoder::upload_rgb`] does for a host picture. The
-    /// buffer is only read during the call: drop the frame afterwards.
+    /// buffer is only read during the call: drop the frame afterwards. The
+    /// channel order comes from the fourcc: the GPU copy converts by meaning,
+    /// so there is no swap flag (unlike shared memory, whose bytes are read
+    /// as they lie).
     pub fn upload_dmabuf(
         &mut self,
         frame: &super::vaapi::DmabufRef<'_>,
-        swap_rb: bool,
         pq: bool,
         dst: (u32, u32, u32, u32),
     ) -> Result<(), DmabufError> {
@@ -421,7 +436,6 @@ impl Encoder {
                 fds.as_ptr(),
                 offsets.as_ptr(),
                 pitches.as_ptr(),
-                c_int::from(swap_rb),
                 dst.0 as c_int,
                 dst.1 as c_int,
                 dst.2 as c_int,
@@ -610,6 +624,72 @@ mod tests {
         matches!(fourcc, 0x3432_4258 | 0x3432_4241)
     }
 
+    /// What a compositor hands out: it DRAWS its output into the screencast
+    /// buffer through the buffer's own fourcc, and the stream must show the
+    /// colour it drew. (A buffer filled through an RGBA8 texture and read
+    /// back the same way cannot catch a channel-order bug: it agrees with
+    /// itself whatever the driver stores.) Every 8-bit label, red, blue and
+    /// cyan, through the production upload and swap rule.
+    /// `cargo test -p nova-server --lib nvenc_dmabuf_colours -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn nvenc_dmabuf_colours_as_a_compositor_draws_them() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        assert!(available(), "NVENC is not available");
+        assert!(!dmabuf_modifiers(0x3432_5258).is_empty(), "the NVIDIA GPU should import XR24 DMA-BUFs");
+        // Not the import test's size: the shim keeps one test buffer per size.
+        let (w, h) = (256u32, 256u32);
+        let mut enc = Encoder::open(Codec::H264, w, h, 60, 4000, false, false, Tuning::default()).unwrap();
+        let blank = vec![0u8; (w * h * 4) as usize];
+        let (mut fd, mut fourcc, mut modifier, mut offset, mut pitch, mut planes) = (-1, 0u32, 0u64, 0u32, 0u32, 0);
+        // SAFETY: out-pointers to locals; `blank` covers w*h*4 bytes.
+        let rc = unsafe {
+            nova_nvenc_test_dmabuf(blank.as_ptr(), w, h, &mut fd, &mut fourcc, &mut modifier, &mut offset, &mut pitch, &mut planes)
+        };
+        assert_eq!(rc, 0, "EGL could not export a test DMA-BUF");
+        // SAFETY: a fresh fd the shim handed over.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let planes = vec![(owned, offset, pitch)];
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        for (name, label) in [
+            ("XR24", 0x3432_5258u32),
+            ("AR24", 0x3432_5241),
+            ("XB24", 0x3432_4258),
+            ("AB24", 0x3432_4241),
+            ("XR30", 0x3033_5258),
+            ("AR30", 0x3033_5241),
+            ("XB30", 0x3033_4258),
+            ("AB30", 0x3033_4241),
+        ] {
+            if !dmabuf_modifiers(label).contains(&modifier) {
+                println!("{name}: modifier 0x{modifier:016x} not offered for it, skipped");
+                continue;
+            }
+            for (colour, rgb) in [("red", [1.0f32, 0.0, 0.0]), ("blue", [0.0, 0.0, 1.0]), ("cyan", [0.0, 1.0, 1.0])] {
+                // SAFETY: the fd stays open for the call.
+                let rc = unsafe {
+                    nova_nvenc_test_render(w, h, label, modifier, planes[0].0.as_raw_fd(), offset, pitch, rgb[0], rgb[1], rgb[2])
+                };
+                assert_eq!(rc, 0, "could not draw into the buffer as {name}");
+                let frame = super::super::vaapi::DmabufRef { drm_fourcc: label, width: w, height: h, modifier, planes: &planes };
+                enc.upload_dmabuf(&frame, false, (0, 0, w, h)).expect("import");
+                let px = held(w, h);
+                let c = ((h / 2 * w + w / 2) * 4) as usize;
+                let got = [px[c + 2], px[c + 1], px[c]]; // R, G, B
+                let want = rgb.map(|v| (v * 255.0) as u8);
+                checked += 1;
+                println!("{name} {colour}: streamed R,G,B = {got:?}");
+                if got.iter().zip(want).any(|(g, w)| g.abs_diff(w) > 3) {
+                    failures.push(format!("{name} drawn {colour} streamed as R,G,B {got:?}"));
+                }
+            }
+        }
+        assert!(checked > 0, "no 8-bit label could be checked");
+        assert!(failures.is_empty(), "colours changed on the way: {failures:#?}");
+    }
+
+
     /// Zero-copy import, end to end on the GPU: a DMA-BUF made the way a
     /// compositor makes one (a GL texture exported with
     /// EGL_MESA_image_dma_buf_export, in the driver's own tiled layout), then
@@ -645,7 +725,7 @@ mod tests {
         // SAFETY: a fresh fd the shim handed over.
         let planes = vec![(unsafe { OwnedFd::from_raw_fd(fd) }, offset, pitch)];
         let frame = super::super::vaapi::DmabufRef { drm_fourcc: fourcc, width: w, height: h, modifier, planes: &planes };
-        enc.upload_dmabuf(&frame, is_rgbx(fourcc), false, (0, 0, w, h)).expect("import");
+        enc.upload_dmabuf(&frame, false, (0, 0, w, h)).expect("import");
         let got = held(w, h);
         assert!(
             bgr(&got) == bgr(&first),
@@ -660,32 +740,31 @@ mod tests {
             nova_nvenc_test_dmabuf(second.as_ptr(), w, h, &mut fd, &mut fourcc, &mut modifier, &mut offset, &mut pitch, &mut 0)
         };
         assert_eq!(rc, 0);
-        enc.upload_dmabuf(&frame, is_rgbx(fourcc), false, (0, 0, w, h)).expect("cached import");
+        enc.upload_dmabuf(&frame, false, (0, 0, w, h)).expect("cached import");
         assert!(bgr(&held(w, h)) == bgr(&second), "a cached import must show the buffer's current pixels");
 
         // Scaled into a letterbox: no error, black bars.
-        enc.upload_dmabuf(&frame, is_rgbx(fourcc), false, (64, 0, 128, 64)).expect("scaled import");
+        enc.upload_dmabuf(&frame, false, (64, 0, 128, 64)).expect("scaled import");
         assert_eq!(&held(w, h)[..4], &[0, 0, 0, 255], "outside the rectangle is black");
 
-        // The same memory labelled XR24 (B,G,R,x): what COSMIC hands out. Read
-        // raw, the bytes R,G,B now mean B,G,R, so the picture arrives with red
-        // and blue traded — proving the import copies memory bytes as they are
-        // for both orders, which is what the swap rule assumes.
+        // The same memory labelled XR24 (B,G,R,x): the bytes R,G,B now mean
+        // B,G,R, so the picture must arrive with red and blue traded — the
+        // import honours the label, not the bytes.
         assert!(is_rgbx(fourcc), "the test buffer is expected to be AB24");
         let as_xr24 = super::super::vaapi::DmabufRef { drm_fourcc: 0x3432_5258, ..frame };
-        enc.upload_dmabuf(&as_xr24, false, false, (0, 0, w, h)).expect("XR24 import");
+        enc.upload_dmabuf(&as_xr24, false, (0, 0, w, h)).expect("XR24 import");
         let swapped: Vec<[u8; 3]> = bgr(&second).into_iter().map(|[b, g, r]| [r, g, b]).collect();
-        assert!(bgr(&held(w, h)) == swapped, "XR24 must be imported as raw B,G,R,x bytes");
+        assert!(bgr(&held(w, h)) == swapped, "XR24 must be read as B,G,R,x memory");
 
         let out = enc.encode(1).unwrap().expect("a frame");
         assert!(out.idr);
         // An unknown layout is refused as unimportable, never crashes.
         let bad = super::super::vaapi::DmabufRef { modifier: 0x0bad_0000_0000_0001, ..frame };
-        assert_eq!(enc.upload_dmabuf(&bad, false, false, (0, 0, w, h)), Err(DmabufError::Unimportable));
+        assert_eq!(enc.upload_dmabuf(&bad, false, (0, 0, w, h)), Err(DmabufError::Unimportable));
     }
 
     /// A LINEAR system-memory DMA-BUF (`/dev/udmabuf`), with both byte
-    /// orders: the swap flag must turn RGBx into the encoder's BGRx.
+    /// orders: each must arrive in its label's channel order.
     #[test]
     #[ignore = "needs an NVIDIA GPU and /dev/udmabuf"]
     fn nvenc_dmabuf_import_linear() {
@@ -734,7 +813,7 @@ mod tests {
             }
             let planes = vec![(buf.try_clone().unwrap(), 0, w * 4)];
             let frame = super::super::vaapi::DmabufRef { drm_fourcc: fourcc, width: w, height: h, modifier: 0, planes: &planes };
-            match enc.upload_dmabuf(&frame, swap, false, (0, 0, w, h)) {
+            match enc.upload_dmabuf(&frame, false, (0, 0, w, h)) {
                 Ok(()) => {
                     assert!(bgr(&held(w, h)) == bgr(&pic), "fourcc 0x{fourcc:08x}: wrong pixels");
                     println!("LINEAR 0x{fourcc:08x}: imported, pixels exact");
