@@ -447,9 +447,17 @@ jobs:
           grep -q 'VA-API library: /usr/bin/../lib/nova/libnova_vaapi.so (ABI ok)' /tmp/probe.txt
           systemd-analyze verify --user /usr/lib/systemd/user/nova.service
           test -e /usr/lib/udev/rules.d/60-nova-uinput.rules
+          files=$(dpkg -L nova-server | while read -r f; do [ -f "$f" ] || [ -L "$f" ] && echo "$f"; done)
           sudo apt-get remove -y nova-server
-          if dpkg -L nova-server >/dev/null 2>&1 || [ -e /usr/bin/nova-server ] || [ -e /usr/lib/nova ]; then
-            echo "::error::nova-server left files behind after removal"; exit 1
+          # Removed: every file it installed is gone (dpkg keeps the package
+          # in its config-files state, for its postrm, until a purge).
+          left=$(for f in $files; do [ -e "$f" ] || [ -L "$f" ] && echo "$f"; done)
+          if [ -n "$left" ]; then
+            echo "::error::nova-server left files behind after removal: $left"; exit 1
+          fi
+          sudo apt-get purge -y nova-server
+          if dpkg-query -W nova-server >/dev/null 2>&1; then
+            echo "::error::dpkg still knows nova-server after a purge: $(dpkg-query -W -f='${db:Status-Abbrev}' nova-server)"; exit 1
           fi
 
       - name: Upload the .deb
