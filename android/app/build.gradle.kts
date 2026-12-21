@@ -25,7 +25,7 @@ val releaseStoreFile = releaseSecret("ECHO_RELEASE_STORE_FILE")
 
 android {
     namespace = "com.nova.echo"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.nova.echo"
@@ -33,7 +33,7 @@ android {
         // decode, and the NDK's own minimum all sit at or below this, and going
         // lower would buy devices that cannot decode 1080p60 anyway.
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 2
         versionName = "0.1.1"
         ndk { abiFilters += "arm64-v8a" }

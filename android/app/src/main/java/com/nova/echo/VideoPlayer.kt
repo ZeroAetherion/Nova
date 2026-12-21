@@ -768,9 +768,10 @@ class VideoPlayer(
 
         fun claims(info: MediaCodecInfo, mime: String, w: Int, h: Int, fps: Int): Boolean =
             runCatching {
+                // Null for a non-video codec (nullable in the API 36 stubs).
                 info.getCapabilitiesForType(mime)
                     .videoCapabilities
-                    .areSizeAndRateSupported(w, h, fps.toDouble())
+                    ?.areSizeAndRateSupported(w, h, fps.toDouble()) == true
             }.getOrDefault(false)
 
         /**
