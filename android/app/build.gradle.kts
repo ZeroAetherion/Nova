@@ -28,7 +28,12 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.nova.echo"
+        // The Play Store package name. Deliberately different from `namespace`
+        // (com.nova.echo), which is the Kotlin package and is baked into the
+        // JNI export names in echo-android (Java_com_nova_echo_EchoNative_*).
+        // Renaming the namespace would mean moving every source file and every
+        // native symbol; applicationId is the only thing Play checks.
+        applicationId = "com.origin1985.echo"
         // API 26 floors us at Android 8.0. MediaCodec's low-latency path, HEVC
         // decode, and the NDK's own minimum all sit at or below this, and going
         // lower would buy devices that cannot decode 1080p60 anyway.
