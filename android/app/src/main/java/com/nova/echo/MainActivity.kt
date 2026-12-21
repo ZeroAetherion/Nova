@@ -1,5 +1,9 @@
 package com.nova.echo
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -171,6 +175,22 @@ private fun EchoScreen(controller: EchoController) {
     // reflexively, and a declined permission is much harder to recover from
     // than an un-asked one.
     val context = LocalContext.current
+
+    // Landscape while a stream is up, the device's own choice otherwise. The
+    // manifest no longer locks it (see the comment there), so the dashboard,
+    // pairing and settings work in portrait — including on a folded phone's
+    // outer screen. Keyed on `streaming`, which a handover deliberately leaves
+    // true (`path_resuming`), so a network blip never flips the picture; it
+    // goes false only where the stream UI is replaced by the dashboard anyway.
+    // The rotation does not recreate the Activity (configChanges covers it), so
+    // the decoder's Surface survives and just reports a new size.
+    val activity = remember(context) { context.findActivity() }
+    LaunchedEffect(activity, state.streaming) {
+        activity?.requestedOrientation =
+            if (state.streaming) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
     // Read live rather than snapshotted: the Clean UI switch is in the same
     // settings sheet the dashboard opens, and `prefsState` is Compose state, so
     // flipping it recomposes the overlay while a stream is running.
@@ -543,4 +563,11 @@ private fun OverlayToggle(label: String, checked: Boolean, onChange: (Boolean) -
         )
         Text(label, color = Text, fontSize = 12.sp)
     }
+}
+
+/** The Activity behind a Compose context, unwrapping any theme wrappers. */
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
