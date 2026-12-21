@@ -35,9 +35,8 @@ cipher = "0.4"
 hex = "0.4"
 url = "2"
 rusty_enet = "0.4"
-socket2 = "0.5"
+socket2.workspace = true
 reed-solomon-erasure = "6"
-clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml  = "0.8"
 # Echo side-channel wire format (echo_rpc.rs). Pure Rust, no native linkage —
@@ -59,6 +58,9 @@ igd-next = { version = "0.17.1", default-features = false, features = ["aio_toki
 # shim's device, ViGEm, the tray, WASAPI + Opus. Gated so a Linux build of the
 # protocol core compiles none of it (see src/linux/mod.rs).
 [target.'cfg(windows)'.dependencies]
+# Command-line parsing for the Windows host's flags (lib.rs run()); the Linux
+# CLI is hand-parsed.
+clap = { version = "4", features = ["derive"] }
 # Opus encoder for the GameStream audio stream (builds bundled libopus via cmake)
 audiopus = "0.2"
 # Virtual Xbox 360 controller via ViGEmBus, for split-seat gamepad passthrough

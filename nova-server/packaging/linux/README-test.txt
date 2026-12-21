@@ -2,16 +2,21 @@ Nova — Linux test bundle
 ========================
 
 A portable build of the Nova host for x86_64 Linux. It runs straight from
-this folder, or Nova Setup installs it for your user (~/.local/lib/nova)
-with launchers, a tray icon and start-at-sign-in.
+this folder, or nova-install.sh installs it (with launchers, a tray icon and
+start-at-sign-in) on any distribution: it installs the packages Nova needs
+with apt, dnf, pacman or zypper. On Debian, Ubuntu and Pop!_OS the .deb
+(nova-server_<version>_amd64.deb, `sudo apt install ./nova-server_*.deb`)
+does the same as a package.
 
+  nova-install.sh       the universal installer (./nova-install.sh --help)
   Nova Setup.desktop    click-to-run setup (see "The quick way" below)
-  nova-setup.sh         the same setup as a script (run it again to update)
-  nova-host.sh          Nova Host: start the host and show its log in a window
+  nova-setup.sh         nova-install.sh for your user, in a terminal window
+  nova-launch.sh        Nova: start the host in the background (icon by the clock)
+  nova-host.sh          run the host in a terminal window, showing its log
   nova-pair.sh          Nova Pair: a dialog for the PIN a client shows
   nova-log.sh           Nova Log: open nova.log (--folder: its folder, --follow: live)
   nova-probe.sh         Nova Probe: test-probe.sh in a window
-  nova-uninstall.sh     undo Nova Setup for your user (keeps pairings and the log)
+  nova-uninstall.sh     remove a user install (keeps pairings and the log)
   nova-term.sh          shared by the scripts above
   nova.png              the launchers' icon
   nova-server           the host (Master + Worker in one process)
@@ -24,32 +29,33 @@ with launchers, a tray icon and start-at-sign-in.
 
 The quick way (no typing)
 -------------------------
-  1. Copy nova-linux-test.tar.gz to your home folder (not a FAT/NTFS stick),
+  1. Copy the .tar.gz to your home folder (not a FAT/NTFS stick),
      double-click it and choose Extract.
-  2. Open the nova-linux-test folder, right-click nova-setup.sh and choose
-     "Run as a Program". (On a desktop that launches .desktop files, opening
+  2. Open the folder, right-click nova-setup.sh and choose "Run as a
+     Program". (On a desktop that launches .desktop files, opening
      "Nova Setup.desktop" does the same; GNOME may ask you to right-click it
      and choose "Allow Launching" first.)
      A terminal opens and Nova Setup:
-       - installs libva2, libva-drm2 and your GPU's VA-API driver if missing
-         (and zenity, for Nova's dialogs),
-       - installs the uinput rule so remote mouse and keyboard work,
-       - installs Nova in ~/.local/lib/nova,
-       - adds Nova Host, Nova Pair, Nova Log and Nova Probe to the app grid
-         (and all but the probe to the desktop),
-       - asks whether Nova should run in the background now and whenever
-         you sign in (answer Enter for yes),
+       - installs what Nova needs if missing: libva, Opus, PipeWire with
+         WirePlumber, xdg-desktop-portal, your GPU's VA-API driver, zenity
+         and notify-send,
+       - installs the uinput rule so remote mouse, keyboard and pads work,
+       - installs Nova in ~/.local/lib/nova (and ~/.local/bin/nova-server),
+       - adds Nova, Nova Pair, Nova Log and Nova Probe to the app grid,
        - runs the probe.
      It asks for your password for the system changes (a live USB does not).
-  3. If you said yes, Nova is already running: its icon is by the clock.
-     Otherwise start Nova Host. The first start asks which screen to share:
-     pick it and allow it.
+  3. Start "Nova" from the app grid. The first time it asks whether Nova
+     should start whenever you sign in (the icon by the clock changes it
+     later), and the host asks which screen to share: pick it and allow it.
   4. Start pairing on the client: a PIN dialog opens on this desktop; type
      the PIN the client shows. (Nova Pair does the same, any time.)
 
-The desktop icons may need "Allow Launching" (right-click) once each.
 Nova Setup is safe to run again; it skips what is already done, and running
-it from a newer bundle updates the installed copy.
+it from a newer bundle updates the installed copy (a Nova running from its
+sign-in unit restarts onto the new version).
+
+For every user of the PC instead: `./nova-install.sh --system` (/usr/local).
+To build an image: `./nova-install.sh --system --prefix=/usr --destdir=DIR`.
 
 
 Controllers
@@ -87,7 +93,7 @@ Start at sign-in is a systemd user unit (~/.config/systemd/user/nova.service):
   nova-server service status      installed? enabled? running?
   journalctl --user -u nova       the journal's copy of the log
 
-Quit Nova in the tray stops it until the next sign-in (or Nova Host).
+Quit Nova in the tray stops it until the next sign-in (or the Nova launcher).
 
 Everything below is the same thing by hand, in a terminal.
 

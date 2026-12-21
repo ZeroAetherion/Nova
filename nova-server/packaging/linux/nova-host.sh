@@ -14,7 +14,6 @@ nova_in_terminal "$dir/nova-host.sh" "$@"
 
 cd "$dir" || exit 1
 log=$("$dir/nova-server" log-path)
-unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/nova.service"
 
 follow() {
     echo "Nova is running in the background. Its log, live:"
@@ -24,7 +23,8 @@ follow() {
     exec tail -n 60 -F "$log"
 }
 
-if [ -f "$unit" ] && command -v systemctl >/dev/null 2>&1; then
+# A unit in ~/.config (Nova Setup) or from the package (/usr/lib/systemd/user).
+if command -v systemctl >/dev/null 2>&1 && systemctl --user cat nova.service >/dev/null 2>&1; then
     systemctl --user start nova.service 2>/dev/null ||
         echo "⚠️  systemctl could not start nova.service; see: systemctl --user status nova"
     sleep 1

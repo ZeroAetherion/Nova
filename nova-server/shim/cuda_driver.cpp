@@ -65,6 +65,14 @@ static void Load() {
             return;   // the library stays loaded; nothing else is kept
         }
     }
+    struct { void** slot; const char* name; } optional[] = {
+        { (void**)&g_api.cuGraphicsGLRegisterImage,           "cuGraphicsGLRegisterImage" },
+        { (void**)&g_api.cuGraphicsUnregisterResource,        "cuGraphicsUnregisterResource" },
+        { (void**)&g_api.cuGraphicsMapResources,              "cuGraphicsMapResources" },
+        { (void**)&g_api.cuGraphicsUnmapResources,            "cuGraphicsUnmapResources" },
+        { (void**)&g_api.cuGraphicsSubResourceGetMappedArray, "cuGraphicsSubResourceGetMappedArray" },
+    };
+    for (auto& e : optional) *e.slot = Sym(lib, e.name);
     const CUresult r = g_api.cuInit(0);
     if (r != 0) {
         NovaShimLogExternal("[CUDA] cuInit failed: %d\n", r);

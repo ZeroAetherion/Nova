@@ -1,0 +1,100 @@
+.TH NOVA-SERVER 1 "2026-12-18" "nova-server" "User Commands"
+.SH NAME
+nova-server \- game-streaming host for Moonlight and Echo clients
+.SH SYNOPSIS
+.B nova-server
+.br
+.B nova-server pin
+.I PIN
+.RI [ NAME ]
+.br
+.B nova-server
+.RB { probe | running | log-path | browse
+.RI [ SECONDS ] }
+.br
+.B nova-server service
+.RB { install | uninstall | status }
+.br
+.B nova-server service unit
+.I EXE
+.SH DESCRIPTION
+.B nova-server
+streams the signed-in user's desktop, games and audio to Moonlight clients
+(the GameStream protocol) and to Nova's own Echo clients. It encodes on the
+GPU: NVENC on NVIDIA, VA-API on AMD and Intel.
+.PP
+With no arguments it runs the host until it is quit from its tray icon, or
+until SIGINT or SIGTERM. The screen is captured through the
+xdg-desktop-portal ScreenCast interface; the first start asks which screen to
+share and remembers the answer. Remote keyboard, mouse and gamepads are
+virtual devices created through
+.IR /dev/uinput .
+.PP
+Usually it is started from the
+.B Nova
+entry in the application menu, or at sign-in by the systemd user unit
+.BR nova.service .
+.SH COMMANDS
+.TP
+.BI pin " PIN " \fR[\fINAME\fR]
+Answer a pairing request with the PIN the client shows (the PIN dialog does
+the same).
+.TP
+.B probe
+Report the GPU encoders, screen capture and input Nova would use. Exit 0:
+hardware streaming is available; 1: Nova would stream a test pattern; 2:
+Nova cannot run here.
+.TP
+.B running
+Exit 0 if a host already runs for this user, else 1.
+.TP
+.B log-path
+Print where the host's log file is.
+.TP
+.BR browse " [\fISECONDS\fR]"
+List the Nova hosts advertised on the local network.
+.TP
+.B service install
+Start Nova whenever this user signs in, and start it now.
+.TP
+.B service uninstall
+Stop starting Nova at sign-in.
+.TP
+.B service status
+Say whether the unit is installed, enabled and running.
+.TP
+.BI "service unit " EXE
+Print the systemd user unit for the binary
+.IR EXE ,
+for packagers.
+.SH FILES
+.TP
+.I ~/.config/nova/
+Settings
+.RI ( nova.toml ),
+pairings and the log
+.RI ( nova.log ).
+.B $NOVA_DATA_DIR
+or
+.B $XDG_CONFIG_HOME
+move it.
+.TP
+.I /usr/lib/systemd/user/nova.service
+The sign-in unit; enabled per user, never by default.
+.TP
+.I /usr/lib/udev/rules.d/60-nova-uinput.rules
+Gives the signed-in user access to
+.IR /dev/uinput .
+.SH ENVIRONMENT
+.TP
+.B NOVA_CAPTURE=test-pattern
+Stream the built-in test pattern instead of the screen.
+.TP
+.B NOVA_CAPTURE_SHM=1
+Capture through shared memory instead of DMA-BUF.
+.TP
+.B NOVA_RENDER_NODE
+The VA-API render node to encode on.
+.SH SEE ALSO
+.BR journalctl (1),
+.BR systemctl (1)

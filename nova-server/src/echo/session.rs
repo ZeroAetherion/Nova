@@ -331,18 +331,21 @@ impl SessionRequest {
 
         // Linux: grant what the chosen video backend encodes (the codec
         // ceiling: H.264 alone for the test pattern, the probed codecs for a
-        // VA-API GPU), and SDR — the VA-API path is 8-bit.
+        // GPU), and HDR10 only while it is offered: NVENC, HEVC, and a desktop
+        // whose capture is BT.2020 PQ (encoder::hdr_offered).
         #[cfg(target_os = "linux")]
         let (codec, hdr) = {
-            let granted = linux_grant(codec, crate::encoder::codec_mode_ceiling());
+            let ceiling = crate::encoder::codec_mode_ceiling();
+            let granted = linux_grant(codec, ceiling);
             if granted != codec {
                 println!("🎞️  Echo: {} requested — this Linux host's encoder cannot; granting {}",
                     codec.as_str(), granted.as_str());
             }
-            if hdr {
-                println!("🎨 Echo: HDR10 requested — the Linux encoder is 8-bit; granting SDR");
+            let hdr_ok = hdr && granted == Codec::Hevc && ceiling & crate::encoder::SCM_HEVC_MAIN10 != 0;
+            if hdr && !hdr_ok {
+                println!("🎨 Echo: HDR10 requested — this desktop's capture is SDR (or the encoder has no HDR10); granting SDR");
             }
-            (granted, false)
+            (granted, hdr_ok)
         };
 
         Ok(StreamParams {
