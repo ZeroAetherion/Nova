@@ -32,12 +32,12 @@
 | **Play** on Android 8.0+ | `echo-android-v<version>.apk` | [Latest release](https://github.com/ZeroAetherion/Nova/releases/latest) (sideload) |
 | **Play** on anything else | Moonlight | [moonlight-stream.org](https://moonlight-stream.org) |
 
-1. **Install Nova on the PC.** On **Linux**: `sudo apt install ./nova-server_<version>-1_amd64.deb`, or on any other distribution extract `nova-linux-test.tar.gz` and run `./nova-install.sh`; then open **Nova** from your app grid (details in [Linux](#linux)). On **Windows**: run `Nova_Setup_<version>.exe` (it needs administrator rights). It sets up the Nova service, the virtual display, the virtual controller driver and the firewall rules; nothing else needs installing first. The files are not code-signed yet, so Windows SmartScreen warns about an unknown publisher: check the file against `SHA256SUMS.txt` from the release, then choose **More info → Run anyway**.
+1. **Install Nova on the PC.** On **Linux**: `sudo apt install ./nova-server_<version>-1_amd64.deb`, or on any other distribution extract `nova-linux-test.tar.gz` and run `./nova-install.sh`; then open **Nova** from your app grid (details in [Linux](#linux)). On **Windows**: run `Nova_Setup_<version>.exe` (it needs administrator rights). It sets up the Nova service, the virtual display, the virtual controller driver and the firewall rules, and offers to install **VB-CABLE** for the microphone (see below); nothing else needs installing first. The files are not code-signed yet, so Windows SmartScreen warns about an unknown publisher: check the file against `SHA256SUMS.txt` from the release, then choose **More info → Run anyway**.
 2. **Install a client** from the table above.
 3. **Pair.** Pick your PC in the client (it appears by itself on the same network). The client shows a PIN; type it into the dialog Nova opens on the PC.
 4. **Stream.** Choose **Virtual Desktop** to stream onto a monitor of its own, at the client's resolution, while the PC's own screens are left alone. Choose **Desktop** to mirror your main monitor.
 
-Optional extras: install [Steam](https://store.steampowered.com) on the PC so its **Steam Streaming Speakers** keep the PC's own speakers quiet while you stream; install [VB-CABLE](https://vb-audio.com/Cable/) to use your phone or Xbox headset as the PC's microphone; enable **UPnP** on your router so Echo works from cellular (pair on Wi-Fi once first).
+Optional extras: install [Steam](https://store.steampowered.com) on the PC so its **Steam Streaming Speakers** keep the PC's own speakers quiet while you stream; [VB-CABLE](https://vb-audio.com/Cable/) by VB-Audio Software lets your phone or Xbox headset be the PC's microphone (**without it, microphone passthrough does not work**; setup and Nova both offer to install it); enable **UPnP** on your router so Echo works from cellular (pair on Wi-Fi once first).
 
 Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
 See the [code signing policy](#code-signing-policy).
@@ -125,7 +125,7 @@ See the [code signing policy](#code-signing-policy).
 | Symptom | Try this |
 |---|---|
 | The client doesn't find the PC | Make sure both are on the same network. Some Wi-Fi access points block multicast: add the PC's IP address by hand in the client. |
-| The PC's speakers keep playing during a stream | Install Steam on the PC. Its Steam Streaming Speakers are where Nova sends the audio it streams. |
+| The PC's speakers keep playing during a stream | Nova mutes them for the stream when there is no Steam Streaming Speakers device (it unmutes them afterwards); a few sound cards can only mute in software, which would silence the stream too, so Nova leaves those playing. Installing Steam on the PC adds Steam Streaming Speakers, which works on every PC. |
 | Echo can't connect over cellular | Enable UPnP on your router, and pair once on Wi-Fi before leaving. Without UPnP, forward TCP 8443 and UDP 47998 to the PC yourself. If Nova's log reports carrier-grade NAT, your ISP's network can't be reached from outside at all. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan). |
 | Android won't install the APK over an older Echo | Builds before 0.1.1 were signed with a different key. Uninstall the old Echo, install the new one and pair again. |
 | 4K 120 Hz stutters or won't start in H.264 | Choose HEVC or AV1 in the client: H.264 tops out below 4K120 on many decoders. |
@@ -188,13 +188,33 @@ The two are kept apart by construction: the microphone renders into VB-CABLE,
 and the game-audio ghost sink resolver refuses to select it. Pointing both at
 one cable would feed the game back to the remote user as their own microphone.
 
-**Microphone setup — VB-CABLE.** Microphone passthrough is built on
-[VB-Audio Virtual Cable](https://vb-audio.com/Cable/) by VB-Audio Software
-(donationware — thank you, VB-Audio). Install it on the host PC; Echo's
-microphone then appears in Windows as **"CABLE Output"**, ready for games,
-Discord and anything else that takes a microphone. Leave the game-audio side
-alone: Nova sends game audio through Steam Streaming Speakers (or NVIDIA
-Virtual Audio) on purpose, for the reason above.
+**Microphone setup — VB-CABLE (required for the microphone).** Microphone
+passthrough is built on [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)
+by VB-Audio Software. **If VB-CABLE is not installed, microphone passthrough
+does not work**; everything else streams normally.
+
+- **The Nova installer** offers it as a ticked option ("Install VB-CABLE by
+  VB-Audio Software") whenever it is missing. Nova does not ship VB-CABLE: the
+  installer downloads VB-Audio's own package from vb-audio.com, checks it
+  against a pinned checksum and VB-Audio's code signature, and opens
+  VB-Audio's own setup window. Click **Install Driver** there.
+- **If you skipped it**, Nova asks on the PC the first time a client turns its
+  microphone on, and installs it the same way. The microphone starts working
+  a few seconds after VB-CABLE is installed, without restarting Nova.
+- **By hand:** download it from [vb-audio.com/Cable](https://vb-audio.com/Cable/),
+  unzip it, and run `VBCABLE_Setup_x64.exe` as administrator.
+
+Installing VB-CABLE can make Windows switch your default speakers or
+microphone to the cable; Nova's installer puts them back. Echo's microphone
+then appears in Windows as **"CABLE Output"**, ready for games, Discord and
+anything else that takes a microphone. Leave the game-audio side alone: Nova
+sends game audio through Steam Streaming Speakers (or NVIDIA Virtual Audio) on
+purpose, for the reason above.
+
+The origin of VB-CABLE : www.vb-cable.com. VB-CABLE is a donationware, all
+participations are welcome: if you use it, please consider
+[supporting VB-Audio](https://vb-audio.com/Cable/). Licensing:
+[vb-audio.com/Services/licensing.htm](https://vb-audio.com/Services/licensing.htm).
 
 On the Xbox the headset plugs into the controller and the audio travels as
 Opus. The microphone level (0 = off, 50 = as captured, 100 = +6 dB) is on the
@@ -647,8 +667,8 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
   - Ran into a quirk? Choose **Report an Issue…** from Nova's tray icon; it saves a log zip to your Desktop and opens a GitHub issue form to attach it to.
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
-- **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)
-- **Echo microphone passthrough:** [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (optional — only needed to use a client's microphone on the PC)
+- **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — without one, Nova mutes the PC's speakers for the stream when they mute in hardware, and unmutes them afterwards)
+- **Echo microphone passthrough:** [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) by VB-Audio Software (donationware). The installer offers it; **without it, microphone passthrough does not work**
 - **USB over the network:** [VirtualHere](https://www.virtualhere.com/) (optional, third-party — works alongside Nova and Echo)
 
 ---
@@ -666,7 +686,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 - **Scheduled-task deployment** (`--install`) still works but cannot capture the secure desktop or lock screen, and does not get the Master/Worker split — the service deployment is required for those.
 - **Echo's clients have no Opus packet-loss concealment.** Android's `MediaCodec` exposes no concealment entry point, and the Xbox renders a lost packet as silence too, so a lost audio packet is a 20 ms gap rather than an extrapolated one. Loss is reported separately from silence so the two are never confused. Software PLC is on the backlog.
 - **Echo's A/V sync costs input latency** when enabled — it works by holding video back. Off by default; leave it off while playing.
-- **Echo game audio requires a virtual sink** (Steam Streaming Speakers or NVIDIA Virtual Audio). Without one the host has no ghost sink to capture and the stream is silent. VB-CABLE is deliberately excluded from that list — it is the microphone's endpoint.
+- **Without a virtual sink** (Steam Streaming Speakers or NVIDIA Virtual Audio), Nova captures the PC's default speakers and mutes them for the stream, but only when they mute in hardware (a software mute would silence the captured audio too); otherwise they keep playing. VB-CABLE is deliberately never used as the sink — it is the microphone's endpoint.
 
 ---
 

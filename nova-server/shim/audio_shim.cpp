@@ -13,6 +13,7 @@
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <stdio.h>
 
@@ -897,3 +898,66 @@ void CleanupProbeCapture()
     if (g_probeEnum)   { g_probeEnum->Release();   g_probeEnum   = nullptr; }
 }
 
+
+// ── Host speaker mute (the fallback when no ghost sink exists) ───────────────
+// With no virtual sink to route application audio into, the only driver-free
+// way to keep the host's speakers quiet during a client-only stream is to mute
+// the endpoint being loopback-captured. That is safe ONLY when the endpoint
+// mutes in hardware: the audio engine then hands the stream to the driver
+// untouched, so the loopback tap still carries it (measured on a Realtek
+// endpoint, 2026-12-21: identical peak muted and unmuted). A software-only
+// mute is applied by the engine and could silence the loopback too, so callers
+// must not mute an endpoint without the hardware bit.
+
+static IAudioEndpointVolume* OpenEndpointVolume(const WCHAR* device_id, IMMDevice** out_dev, IMMDeviceEnumerator** out_en)
+{
+    *out_dev = nullptr; *out_en = nullptr;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return nullptr;
+    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                          __uuidof(IMMDeviceEnumerator), (void**)out_en);
+    if (FAILED(hr)) return nullptr;
+    hr = (*out_en)->GetDevice(device_id, out_dev);
+    if (FAILED(hr)) return nullptr;
+    IAudioEndpointVolume* vol = nullptr;
+    hr = (*out_dev)->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol);
+    return SUCCEEDED(hr) ? vol : nullptr;
+}
+
+static void CloseEndpointVolume(IAudioEndpointVolume* vol, IMMDevice* dev, IMMDeviceEnumerator* en)
+{
+    if (vol) vol->Release();
+    if (dev) dev->Release();
+    if (en)  en->Release();
+}
+
+// Returns <0 on error, else bit 0 = currently muted, bit 1 = hardware mute.
+extern "C" __declspec(dllexport)
+int EndpointMuteState(const WCHAR* device_id)
+{
+    if (!device_id) return -1;
+    IMMDevice* dev; IMMDeviceEnumerator* en;
+    IAudioEndpointVolume* vol = OpenEndpointVolume(device_id, &dev, &en);
+    if (!vol) { CloseEndpointVolume(nullptr, dev, en); return -2; }
+    BOOL muted = FALSE;
+    DWORD hw = 0;
+    int out = -3;
+    if (SUCCEEDED(vol->GetMute(&muted)) && SUCCEEDED(vol->QueryHardwareSupport(&hw))) {
+        out = (muted ? 1 : 0) | ((hw & ENDPOINT_HARDWARE_SUPPORT_MUTE) ? 2 : 0);
+    }
+    CloseEndpointVolume(vol, dev, en);
+    return out;
+}
+
+// Returns 0 on success, <0 on error.
+extern "C" __declspec(dllexport)
+int SetEndpointMute(const WCHAR* device_id, int mute)
+{
+    if (!device_id) return -1;
+    IMMDevice* dev; IMMDeviceEnumerator* en;
+    IAudioEndpointVolume* vol = OpenEndpointVolume(device_id, &dev, &en);
+    if (!vol) { CloseEndpointVolume(nullptr, dev, en); return -2; }
+    HRESULT hr = vol->SetMute(mute ? TRUE : FALSE, nullptr);
+    CloseEndpointVolume(vol, dev, en);
+    return SUCCEEDED(hr) ? 0 : -3;
+}

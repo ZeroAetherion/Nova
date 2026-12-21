@@ -81,6 +81,10 @@ extern "C" {
     fn EndpointIsVirtualCable(device_id: *const u16) -> i32;
     /// The endpoint's friendly name, for log lines. 0 on success.
     fn GetEndpointFriendlyName(device_id: *const u16, out: *mut u16, cch: i32) -> i32;
+    /// <0 on error, else bit 0 = muted now, bit 1 = the endpoint mutes in hardware.
+    fn EndpointMuteState(device_id: *const u16) -> i32;
+    /// 0 on success.
+    fn SetEndpointMute(device_id: *const u16, mute: i32) -> i32;
 }
 
 /// Ids of every render endpoint that is active right now (NUL-terminated).
@@ -303,6 +307,7 @@ fn restore_original_endpoint() {
 /// no-ops. Safe to call with no session active.
 pub fn emergency_restore_default_endpoint() {
     restore_original_endpoint();
+    unmute_host_speakers();
     // The microphone default is armed on the same kind of process-death path
     // and must come back with it. Claim-once, so a normal stop that already ran
     // makes this a no-op.
@@ -531,6 +536,112 @@ struct SinkGuard {
     capture_id: Option<Vec<u16>>,
 }
 
+// ── Speaker mute: the fallback when there is no ghost sink ───────────────────
+//
+// A PC without Steam Streaming Speakers (or another sink in `kGhostSinkNames`)
+// has nowhere silent to send application audio, so a client-only stream used to
+// play out of the host's speakers AND the client — a fresh install's normal
+// state. The driver-free answer is to mute the endpoint being captured.
+//
+// That is only correct when the endpoint mutes IN HARDWARE: the audio engine
+// then passes the stream to the driver unchanged and the loopback tap still
+// carries it. Measured on this project's Realtek endpoint (2026-12-21): the
+// loopback peak was identical muted and unmuted. A software-only mute is
+// applied by the engine itself and could silence the stream we are sending, so
+// such an endpoint is left playing, with a log line saying why.
+//
+// Same claim-once discipline as every other restore here, plus a file beside
+// the exe so a killed Worker's mute is undone by the next process to start.
+
+/// The endpoint Nova muted, if any. Claim-once.
+static MUTED_SPEAKERS: Mutex<Option<Vec<u16>>> = Mutex::new(None);
+
+const SPEAKER_MUTE_PATH: &str = "nova_speaker_mute.txt";
+
+fn speaker_mute_file() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(SPEAKER_MUTE_PATH)))
+        .unwrap_or_else(|| std::path::PathBuf::from(SPEAKER_MUTE_PATH))
+}
+
+fn lock_muted_speakers() -> MutexGuard<'static, Option<Vec<u16>>> {
+    MUTED_SPEAKERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Mute the current default output for a client-only stream with no ghost
+/// sink. Never mutes an endpoint that is already muted (the operator's own
+/// mute must survive the stream) or one without hardware mute.
+fn mute_host_speakers() {
+    let mut slot = lock_muted_speakers();
+    if slot.is_some() {
+        return;
+    }
+    let mut cur = [0u16; DEVICE_ID_CCH];
+    if unsafe { GetDefaultAudioDeviceId(cur.as_mut_ptr(), DEVICE_ID_CCH as i32) } != 0 {
+        eprintln!("⚠️  Audio: no streaming sink, and the default output could not be read — audio will also play on host speakers");
+        return;
+    }
+    let id = wide_id(&cur);
+    let name = endpoint_name(&id);
+    let state = unsafe { EndpointMuteState(id.as_ptr()) };
+    if state < 0 {
+        eprintln!("⚠️  Audio: no streaming sink, and \"{name}\" would not report its mute state — audio will also play on host speakers");
+        return;
+    }
+    if state & 1 != 0 {
+        println!("🔇 Audio: no streaming sink; \"{name}\" is already muted — leaving it as it is");
+        return;
+    }
+    if state & 2 == 0 {
+        eprintln!("⚠️  Audio: no streaming sink, and \"{name}\" mutes only in software (muting it would silence the stream too) — audio will also play on host speakers. Install Steam Streaming Speakers to fix this.");
+        return;
+    }
+    if let Err(e) = std::fs::write(speaker_mute_file(), String::from_utf16_lossy(strip_nul(&id))) {
+        eprintln!("⚠️  Audio: could not record the speaker mute ({e}) — not muting, so a crash cannot leave the speakers muted");
+        return;
+    }
+    if unsafe { SetEndpointMute(id.as_ptr(), 1) } != 0 {
+        let _ = std::fs::remove_file(speaker_mute_file());
+        eprintln!("⚠️  Audio: could not mute \"{name}\" — audio will also play on host speakers");
+        return;
+    }
+    *slot = Some(id);
+    println!("🔇 Audio: client-only — no streaming sink, so \"{name}\" is muted for the stream (still captured; unmuted when the stream ends)");
+}
+
+/// Undo [`mute_host_speakers`]. Claim-once; a no-op when Nova muted nothing.
+pub fn unmute_host_speakers() {
+    let Some(id) = lock_muted_speakers().take() else {
+        return;
+    };
+    if unsafe { SetEndpointMute(id.as_ptr(), 0) } == 0 {
+        println!("🔊 Audio: host speakers unmuted (\"{}\")", endpoint_name(&id));
+    } else {
+        eprintln!("⚠️  Audio: failed to unmute the host speakers — unmute them in Windows sound settings");
+    }
+    let _ = std::fs::remove_file(speaker_mute_file());
+}
+
+/// Unmute speakers a previous process muted and never got to unmute (a killed
+/// Worker, a crash, a power cut). Called at process start, before any stream.
+pub fn heal_speaker_mute_at_startup() {
+    let path = speaker_mute_file();
+    let Ok(saved) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let saved = saved.trim();
+    if !saved.is_empty() {
+        let id: Vec<u16> = saved.encode_utf16().chain(std::iter::once(0)).collect();
+        if unsafe { SetEndpointMute(id.as_ptr(), 0) } == 0 {
+            println!("🔊 Audio: unmuted the speakers a previous run muted for a stream");
+        } else {
+            eprintln!("⚠️  Audio: could not unmute the speakers recorded in {SPEAKER_MUTE_PATH}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 impl SinkGuard {
     fn engage(host_audio: bool) -> Self {
         if host_audio {
@@ -539,7 +650,9 @@ impl SinkGuard {
         }
 
         let Some(sink_id) = find_virtual_sink_id() else {
-            eprintln!("⚠️  Audio: no streaming sink found (set [audio] endpoint_override in nova.toml, or install Steam Streaming Speakers / VB-CABLE) — audio will also play on host speakers");
+            // No ghost sink (no Steam Streaming Speakers): capture the default
+            // output and mute it, when that is safe. See `mute_host_speakers`.
+            mute_host_speakers();
             return Self { capture_id: None };
         };
 
@@ -556,7 +669,8 @@ impl SinkGuard {
 
         let ret = unsafe { SetDefaultAudioDevice(sink_id.as_ptr()) };
         if ret != 0 {
-            eprintln!("⚠️  Audio: could not switch default output to virtual sink (code {}) — audio will also play on host speakers", ret);
+            eprintln!("⚠️  Audio: could not switch default output to virtual sink (code {}) — muting the host speakers instead where possible", ret);
+            mute_host_speakers();
             return Self { capture_id: None };
         }
 
@@ -578,6 +692,7 @@ impl Drop for SinkGuard {
         // Claim-once: restores the armed pre-stream endpoint, or falls back to
         // live recovery if another path (emergency shutdown) already claimed it.
         restore_original_endpoint();
+        unmute_host_speakers();
     }
 }
 
@@ -1210,6 +1325,113 @@ fn send_pcm_loop(
     }
 
     SendExit::SessionStopped
+}
+
+// ── Installer: keep VB-CABLE from taking the default devices ─────────────────
+//
+// Installing VB-CABLE adds two endpoints, "CABLE Input" (playback) and "CABLE
+// Output" (recording), and Windows readily makes a newly arrived device the
+// default. Either one taking over is silent and confusing: the host's speakers
+// go quiet, or every application on the PC records from a cable that carries
+// nothing until an Echo client sends microphone audio (see
+// `engage_default_capture`, which switches to the cable only while it does).
+//
+// So the installer runs `--audio-defaults save` before VB-CABLE's setup and
+// `--audio-defaults restore` after it. Restore acts only when the current
+// default IS the cable: a device the user picked on purpose is never moved.
+
+/// The installer's own log: this binary has no console when the installer runs it.
+fn installer_log(path: &str, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn default_endpoint(capture: bool) -> Option<Vec<u16>> {
+    let mut cur = [0u16; DEVICE_ID_CCH];
+    let rc = unsafe { GetDefaultEndpointId(i32::from(capture), cur.as_mut_ptr(), DEVICE_ID_CCH as i32) };
+    (rc == 0).then(|| wide_id(&cur))
+}
+
+/// Whether `id` is VB-CABLE's endpoint for that direction.
+fn is_cable_endpoint(id: &[u16], capture: bool) -> bool {
+    if capture {
+        find_capture_id(MIC_CAPTURE_DEVICE).is_some_and(|cable| cable == id)
+    } else {
+        let is_cable = unsafe { EndpointIsVirtualCable(id.as_ptr()) };
+        is_cable == 1
+    }
+}
+
+/// `--audio-defaults save <file> <log>`: record the default playback and
+/// recording devices. Always exits 0: a failed save only costs the restore.
+pub fn save_defaults_for_installer(file: &str, log: &str) -> i32 {
+    let mut text = String::new();
+    for (key, capture) in [("render", false), ("capture", true)] {
+        match default_endpoint(capture) {
+            Some(id) => {
+                installer_log(log, &format!("saved default {key}: {}", endpoint_name(&id)));
+                text.push_str(&format!("{key}={}\n", String::from_utf16_lossy(strip_nul(&id))));
+            }
+            None => installer_log(log, &format!("no default {key} device to save")),
+        }
+    }
+    if let Err(e) = std::fs::write(file, text) {
+        installer_log(log, &format!("could not write {file}: {e}"));
+    }
+    0
+}
+
+/// `--audio-defaults restore <file> <log>`: put back a default that moved onto
+/// VB-CABLE since `save`. Watches for a few seconds, because Windows can pick
+/// the new device as default a moment after its setup program has exited.
+pub fn restore_defaults_for_installer(file: &str, log: &str) -> i32 {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        installer_log(log, "nothing saved; leaving the default devices alone");
+        return 0;
+    };
+    let saved = |key: &str| -> Option<Vec<u16>> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
+    };
+    let targets: Vec<(&str, bool, Vec<u16>)> = [("render", false), ("capture", true)]
+        .into_iter()
+        .filter_map(|(key, capture)| saved(key).map(|id| (key, capture, id)))
+        .collect();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        for (key, capture, want) in &targets {
+            let Some(cur) = default_endpoint(*capture) else { continue };
+            if cur != *want && is_cable_endpoint(&cur, *capture) {
+                let ok = unsafe { SetDefaultAudioDevice(want.as_ptr()) } == 0;
+                installer_log(
+                    log,
+                    &format!(
+                        "default {key} had moved to {}; {} {}",
+                        endpoint_name(&cur),
+                        if ok { "restored" } else { "FAILED to restore" },
+                        endpoint_name(want)
+                    ),
+                );
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    for (key, capture, _) in &targets {
+        if let Some(cur) = default_endpoint(*capture) {
+            installer_log(log, &format!("default {key} is now: {}", endpoint_name(&cur)));
+        }
+    }
+    let _ = std::fs::remove_file(file);
+    0
 }
 
 
