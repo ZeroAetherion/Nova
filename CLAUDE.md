@@ -145,6 +145,24 @@ authenticated, 0 refused).
   the prompts): "The origin of VB-CABLE : www.vb-cable.com" and "VB-CABLE is a
   donationware, all participations are welcome." Every user-facing text says
   **without VB-CABLE, microphone passthrough does not work.**
+- **No ghost sink ⇒ the host's speakers are MUTED for the stream** (same
+  fresh-install test: game audio played out of the TV AND the PC, because a
+  PC without Steam has no `kGhostSinkNames` endpoint). `SinkGuard::engage`
+  now calls `audio::mute_host_speakers` there: it mutes the default output
+  only if it is not already muted AND reports **hardware** mute
+  (`EndpointMuteState` bit 1, shim) — measured on the Realtek: loopback peak
+  identical muted and unmuted; a software-only mute is applied by the engine
+  and could silence the loopback, so it is left playing with a log line.
+  Claim-once restore on SinkGuard drop + `emergency_restore_default_endpoint`,
+  file `nova_speaker_mute.txt` beside the exe, healed by
+  `heal_speaker_mute_at_startup` (Worker, monolithic `run()`, Master mic
+  thread). Logs: `🔇 Audio: client-only — no streaming sink, so "…" is muted`,
+  `🔊 Audio: host speakers unmuted`.
+- **The mic default switch already existed** (`engage_default_capture`, on
+  the first authenticated mic packet: default recording device → "CABLE
+  Output" for all three roles, restored at session end). An app with its own
+  microphone selected, or one opened before the switch that does not follow
+  default changes, keeps using the physical mic — that is the app's setting.
 - Versions: host 0.1.2 (`Cargo.toml`, `nova.iss`). Local ISCC builds need
   `target\release\nova_shim.dll`: a `-p nova-server` build leaves it in
   `target\release\build\` only.

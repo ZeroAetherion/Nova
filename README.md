@@ -124,7 +124,7 @@ See the [code signing policy](#code-signing-policy).
 | Symptom | Try this |
 |---|---|
 | The client doesn't find the PC | Make sure both are on the same network. Some Wi-Fi access points block multicast: add the PC's IP address by hand in the client. |
-| The PC's speakers keep playing during a stream | Install Steam on the PC. Its Steam Streaming Speakers are where Nova sends the audio it streams. |
+| The PC's speakers keep playing during a stream | Nova mutes them for the stream when there is no Steam Streaming Speakers device (it unmutes them afterwards); a few sound cards can only mute in software, which would silence the stream too, so Nova leaves those playing. Installing Steam on the PC adds Steam Streaming Speakers, which works on every PC. |
 | Echo can't connect over cellular | Enable UPnP on your router, and pair once on Wi-Fi before leaving. Without UPnP, forward TCP 8443 and UDP 47998 to the PC yourself. If Nova's log reports carrier-grade NAT, your ISP's network can't be reached from outside at all. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan). |
 | Android won't install the APK over an older Echo | Builds before 0.1.1 were signed with a different key. Uninstall the old Echo, install the new one and pair again. |
 | 4K 120 Hz stutters or won't start in H.264 | Choose HEVC or AV1 in the client: H.264 tops out below 4K120 on many decoders. |
@@ -664,7 +664,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
   - Ran into a quirk? Choose **Report an Issue…** from Nova's tray icon; it saves a log zip to your Desktop and opens a GitHub issue form to attach it to.
 - **VDD:** Bundled in installer (`VDD.Control.25.7.23`) — no manual install needed
 - **Gamepad passthrough:** [ViGEmBus](https://github.com/ViGEm/ViGEmBus) (optional — Nova offers to install it on first run)
-- **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — falls back to host speakers)
+- **Audio routing:** Steam Streaming Speakers or another virtual audio device (optional — without one, Nova mutes the PC's speakers for the stream when they mute in hardware, and unmutes them afterwards)
 - **Echo microphone passthrough:** [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) by VB-Audio Software (donationware). The installer offers it; **without it, microphone passthrough does not work**
 - **USB over the network:** [VirtualHere](https://www.virtualhere.com/) (optional, third-party — works alongside Nova and Echo)
 
@@ -683,7 +683,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 - **Scheduled-task deployment** (`--install`) still works but cannot capture the secure desktop or lock screen, and does not get the Master/Worker split — the service deployment is required for those.
 - **Echo's clients have no Opus packet-loss concealment.** Android's `MediaCodec` exposes no concealment entry point, and the Xbox renders a lost packet as silence too, so a lost audio packet is a 20 ms gap rather than an extrapolated one. Loss is reported separately from silence so the two are never confused. Software PLC is on the backlog.
 - **Echo's A/V sync costs input latency** when enabled — it works by holding video back. Off by default; leave it off while playing.
-- **Echo game audio requires a virtual sink** (Steam Streaming Speakers or NVIDIA Virtual Audio). Without one the host has no ghost sink to capture and the stream is silent. VB-CABLE is deliberately excluded from that list — it is the microphone's endpoint.
+- **Without a virtual sink** (Steam Streaming Speakers or NVIDIA Virtual Audio), Nova captures the PC's default speakers and mutes them for the stream, but only when they mute in hardware (a software mute would silence the captured audio too); otherwise they keep playing. VB-CABLE is deliberately never used as the sink — it is the microphone's endpoint.
 
 ---
 

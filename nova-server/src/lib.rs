@@ -945,6 +945,7 @@ fn spawn_mic_passthrough(
     // the cable is put back at startup rather than at the end of the next
     // session — which could be days away, or never.
     audio::heal_capture_endpoint_at_startup();
+    audio::heal_speaker_mute_at_startup();
 
     let endpoint_override = endpoint_override.to_string();
     // `waiting_for_cable`: the renderer could not start because VB-CABLE is
@@ -3431,6 +3432,7 @@ pub async fn run_worker() -> Result<()> {
 
     input::check_vigem_driver_at_startup();
     audio::recover_stuck_sink();
+    audio::heal_speaker_mute_at_startup();
     let _desktop_switch_monitor = capture::desktop_switch::DesktopSwitchMonitor::spawn();
 
     // Connect to Master's IPC pipes BEFORE any VDD/capture/encoder work —
@@ -4739,6 +4741,7 @@ pub async fn run() -> Result<()> {
     // device, fix that up before anything else (host would otherwise stay
     // silent with no client connected).
     audio::recover_stuck_sink();
+    audio::heal_speaker_mute_at_startup();
 
     // Desktop-switch detection (Phase 15.1b — observe + log only). Runs for
     // the whole process lifetime; logs interactive↔secure desktop transitions
