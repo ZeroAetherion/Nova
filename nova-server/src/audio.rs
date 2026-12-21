@@ -1212,6 +1212,113 @@ fn send_pcm_loop(
     SendExit::SessionStopped
 }
 
+// ── Installer: keep VB-CABLE from taking the default devices ─────────────────
+//
+// Installing VB-CABLE adds two endpoints, "CABLE Input" (playback) and "CABLE
+// Output" (recording), and Windows readily makes a newly arrived device the
+// default. Either one taking over is silent and confusing: the host's speakers
+// go quiet, or every application on the PC records from a cable that carries
+// nothing until an Echo client sends microphone audio (see
+// `engage_default_capture`, which switches to the cable only while it does).
+//
+// So the installer runs `--audio-defaults save` before VB-CABLE's setup and
+// `--audio-defaults restore` after it. Restore acts only when the current
+// default IS the cable: a device the user picked on purpose is never moved.
+
+/// The installer's own log: this binary has no console when the installer runs it.
+fn installer_log(path: &str, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn default_endpoint(capture: bool) -> Option<Vec<u16>> {
+    let mut cur = [0u16; DEVICE_ID_CCH];
+    let rc = unsafe { GetDefaultEndpointId(i32::from(capture), cur.as_mut_ptr(), DEVICE_ID_CCH as i32) };
+    (rc == 0).then(|| wide_id(&cur))
+}
+
+/// Whether `id` is VB-CABLE's endpoint for that direction.
+fn is_cable_endpoint(id: &[u16], capture: bool) -> bool {
+    if capture {
+        find_capture_id(MIC_CAPTURE_DEVICE).is_some_and(|cable| cable == id)
+    } else {
+        let is_cable = unsafe { EndpointIsVirtualCable(id.as_ptr()) };
+        is_cable == 1
+    }
+}
+
+/// `--audio-defaults save <file> <log>`: record the default playback and
+/// recording devices. Always exits 0: a failed save only costs the restore.
+pub fn save_defaults_for_installer(file: &str, log: &str) -> i32 {
+    let mut text = String::new();
+    for (key, capture) in [("render", false), ("capture", true)] {
+        match default_endpoint(capture) {
+            Some(id) => {
+                installer_log(log, &format!("saved default {key}: {}", endpoint_name(&id)));
+                text.push_str(&format!("{key}={}\n", String::from_utf16_lossy(strip_nul(&id))));
+            }
+            None => installer_log(log, &format!("no default {key} device to save")),
+        }
+    }
+    if let Err(e) = std::fs::write(file, text) {
+        installer_log(log, &format!("could not write {file}: {e}"));
+    }
+    0
+}
+
+/// `--audio-defaults restore <file> <log>`: put back a default that moved onto
+/// VB-CABLE since `save`. Watches for a few seconds, because Windows can pick
+/// the new device as default a moment after its setup program has exited.
+pub fn restore_defaults_for_installer(file: &str, log: &str) -> i32 {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        installer_log(log, "nothing saved; leaving the default devices alone");
+        return 0;
+    };
+    let saved = |key: &str| -> Option<Vec<u16>> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
+    };
+    let targets: Vec<(&str, bool, Vec<u16>)> = [("render", false), ("capture", true)]
+        .into_iter()
+        .filter_map(|(key, capture)| saved(key).map(|id| (key, capture, id)))
+        .collect();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        for (key, capture, want) in &targets {
+            let Some(cur) = default_endpoint(*capture) else { continue };
+            if cur != *want && is_cable_endpoint(&cur, *capture) {
+                let ok = unsafe { SetDefaultAudioDevice(want.as_ptr()) } == 0;
+                installer_log(
+                    log,
+                    &format!(
+                        "default {key} had moved to {}; {} {}",
+                        endpoint_name(&cur),
+                        if ok { "restored" } else { "FAILED to restore" },
+                        endpoint_name(want)
+                    ),
+                );
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    for (key, capture, _) in &targets {
+        if let Some(cur) = default_endpoint(*capture) {
+            installer_log(log, &format!("default {key} is now: {}", endpoint_name(&cur)));
+        }
+    }
+    let _ = std::fs::remove_file(file);
+    0
+}
+
 
 #[cfg(test)]
 mod tests {

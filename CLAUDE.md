@@ -104,7 +104,52 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-18 (latest): **Release v0.1.1 — versions tick on every release from now on**
+## 2026-12-21 (latest): **v0.1.2 — the microphone needs VB-CABLE, and now Nova installs it** (branch `fix/echo-mic-vbcable-installer`)
+
+**Symptom:** after a fresh install the Echo microphone did nothing. **Cause:**
+VB-CABLE was never installed (the installer did not offer it), `mic::start`
+failed (`🎤 microphone disabled: no active render endpoint matching "CABLE
+Input"`) and `spawn_mic_passthrough` returned for good, so even installing it
+later needed a service restart. The client side was fine (12,000+ packets
+authenticated, 0 refused).
+
+- **Installer task `vbcable`** (ticked, hidden when the `VBAudioVACMME`
+  service key exists) runs `nova-server --install-vbcable <log>` in
+  `BeforeServiceStart`. Exit codes = `vbcable::Outcome`: 0 installed, 3
+  already, 2 setup closed without "CABLE Input" (⇒ `NeedRestart` when the
+  service key exists), 1 download/checksum/signature, 4 setup did not start.
+  Skipped in silent installs (VB-Audio's setup needs a click).
+- **`src/vbcable.rs`:** downloads the pinned
+  `VBCABLE_Driver_Pack46.zip` (SHA-256 `BC44E897…45B6EB90`) with PowerShell
+  (`.status()`, never `.output()`), checks VB-Audio's Authenticode signer
+  (`BUREL VINCENT`), unzips, **saves the default playback + recording
+  devices** (`audio::save_defaults_for_installer`), runs
+  `VBCABLE_Setup_x64.exe` VISIBLY (the user clicks "Install Driver"), restores
+  the defaults wherever the cable took them (twice: after setup and after the
+  endpoints appear), waits ≤20 s for "CABLE Input". **A new pack = a new hash.**
+- **The Master no longer gives up.** With the cable missing it keeps the mic
+  inbox, authenticates datagrams and drops them, polls for the cable every 3 s
+  and starts the renderer when it appears (`🎤 VB-CABLE is installed —
+  microphone passthrough is on`), and while a client's authenticated mic audio
+  arrives it sends **`ControlMsg::PromptInstallVbCable` (IPC tag 26)** at most
+  once a minute. The Worker asks with a Yes/No box **once per Worker
+  lifetime** (a "No" holds until the next sign-in; no permanent marker) and
+  installs the same way. Any other `mic::start` failure (the ghost-sink
+  collision) is still permanent.
+- **Licensing, as decided with the operator:** VB-Audio's site allows
+  distributing the package as is with an application under the donationware
+  model; its readme forbids integrating it in another installer without the
+  author's agreement. Nova therefore does not ship it and does not run it
+  silently: it fetches VB-Audio's unmodified package from VB-Audio's server
+  and shows VB-Audio's own setup. Credit lines (README, THIRD_PARTY_NOTICES,
+  the prompts): "The origin of VB-CABLE : www.vb-cable.com" and "VB-CABLE is a
+  donationware, all participations are welcome." Every user-facing text says
+  **without VB-CABLE, microphone passthrough does not work.**
+- Versions: host 0.1.2 (`Cargo.toml`, `nova.iss`). Local ISCC builds need
+  `target\release\nova_shim.dll`: a `-p nova-server` build leaves it in
+  `target\release\build\` only.
+
+## 2026-12-18: **Release v0.1.1 — versions tick on every release from now on**
 
 **Versions shipped:** Nova host **0.1.1**, Echo for Android **0.1.1**
 (`versionCode` 2), Echo for Xbox **0.1.7.0** (uploaded to Partner Center).
@@ -212,8 +257,8 @@ does not have. Everything else they import ships with Windows.
   bcryptprimitives, one api-ms-win-core. Workspace tests pass crt-static.
   **Not yet run on hardware:** the installer on a fresh PC (ViGEmBus's silent
   switches, the firewall rules, the start check).
-- **Not bundled, by licence or nature:** VB-CABLE (Echo mic; not
-  redistributable) and Steam Streaming Speakers (the ghost sink; comes with
+- **Not bundled, by licence or nature:** VB-CABLE (Echo mic; downloaded
+  from VB-Audio at install time since 0.1.2, see the 0.1.2 section) and Steam Streaming Speakers (the ghost sink; comes with
   Steam). Without the latter the host's speakers keep playing during a stream.
 
 ## 2026-12-17: **Linux port, Phase 6 — gamepads over uinput + the first Linux Preview release** (branch `feat/linux-phase6`)

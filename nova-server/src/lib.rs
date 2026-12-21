@@ -69,6 +69,12 @@ mod mic;
 // user-session application can capture — see the module docs.
 #[cfg(windows)]
 pub mod mic_probe;
+/// For the installer's `--audio-defaults` (around VB-CABLE's setup).
+#[cfg(windows)]
+pub use audio::{restore_defaults_for_installer, save_defaults_for_installer};
+/// VB-CABLE (Echo microphone passthrough): download + VB-Audio's setup.
+#[cfg(windows)]
+pub mod vbcable;
 /// Master↔Worker IPC transport (Session-Survival Architecture, Phase 1).
 /// Public so the binary's `--worker` mode and `service.rs`'s Master-side
 /// spawn/accept logic can both reach it.
@@ -908,7 +914,7 @@ pub async fn start_master_network() -> MasterHandles {
         );
         // Linux: no microphone sink yet (a PipeWire virtual source, later).
         #[cfg(windows)]
-        spawn_mic_passthrough(&cfg.audio.endpoint_override, rtp_sender.clone(), sessions);
+        spawn_mic_passthrough(&cfg.audio.endpoint_override, rtp_sender.clone(), sessions, worker_link.clone());
     }
 
     tokio::spawn(session_watcher(client_info.clone(), worker_link.clone(), cfg, rtp_sender.clone(), audio_tx, worker_caps, echo_sessions));
@@ -933,19 +939,36 @@ fn spawn_mic_passthrough(
     endpoint_override: &str,
     rtp_sender: Arc<Mutex<rtp::RtpSender>>,
     sessions: Arc<echo::session::SessionManager>,
+    worker_link: ipc::WorkerLink,
 ) {
     // Before the renderer exists, so a microphone a previous run left pointed at
     // the cable is put back at startup rather than at the end of the next
     // session — which could be days away, or never.
     audio::heal_capture_endpoint_at_startup();
 
-    let sink = match mic::start(Some(endpoint_override)) {
-        Ok(sink) => sink,
+    let endpoint_override = endpoint_override.to_string();
+    // `waiting_for_cable`: the renderer could not start because VB-CABLE is
+    // not installed. The inbox stays open anyway, so the Master can see a
+    // client's microphone is on and ask the Worker to offer the install, and
+    // the renderer starts by itself the moment the cable appears (no service
+    // restart). Any other failure (a configuration clash) is permanent.
+    let mut waiting_for_cable = false;
+    let mut sink = match mic::start(Some(&endpoint_override)) {
+        Ok(sink) => Some(sink),
         Err(why) => {
             // Not an error: a host without a virtual cable simply has no
             // microphone passthrough, and everything else works unchanged.
             println!("🎤 {why}");
-            return;
+            if !mic::cable_installed() {
+                waiting_for_cable = true;
+                println!(
+                    "🎤 Watching for VB-CABLE: the microphone starts as soon as it is installed, \
+                     and Nova offers to install it when a client turns its microphone on"
+                );
+            } else {
+                return;
+            }
+            None
         }
     };
 
@@ -957,8 +980,14 @@ fn spawn_mic_passthrough(
         // not turn this into a log-flooding amplifier, and a real failure is a
         // steady condition rather than an event.
         let mut last_notice: Option<std::time::Instant> = None;
+        // When the Worker was last asked to offer VB-CABLE. Repeated while the
+        // microphone stays on (a Worker that was not connected drops it; the
+        // Worker itself asks at most once per sign-in).
+        let mut last_prompt: Option<std::time::Instant> = None;
         let mut report = tokio::time::interval(Duration::from_secs(10));
         report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cable_poll = tokio::time::interval(Duration::from_secs(3));
+        cable_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -969,7 +998,24 @@ fn spawn_mic_passthrough(
                         // returns the packet rather than rendering, so nothing is
                         // held across the handoff to the render thread. That same
                         // mutex is taken by `seal_video` for every video frame.
-                        Ok(Some(packet)) => sink.submit(packet),
+                        Ok(Some(packet)) => match sink.as_ref() {
+                            Some(sink) => sink.submit(packet),
+                            // Authentic microphone audio and no cable to play
+                            // it into: ask the Worker to offer the install.
+                            None if waiting_for_cable => {
+                                if last_prompt.map_or(true, |t| t.elapsed() > Duration::from_secs(60)) {
+                                    if last_prompt.is_none() {
+                                        println!(
+                                            "🎤 An Echo client's microphone is on but VB-CABLE is not \
+                                             installed — asking the Worker to offer the install"
+                                        );
+                                    }
+                                    worker_link.send(ipc::ControlMsg::PromptInstallVbCable);
+                                    last_prompt = Some(std::time::Instant::now());
+                                }
+                            }
+                            None => {}
+                        },
                         // Authentic but not new: a duplicate or a late arrival.
                         Ok(None) => {}
                         Err(why) => {
@@ -982,6 +1028,18 @@ fn spawn_mic_passthrough(
                         }
                     }
                 }
+                _ = cable_poll.tick(), if waiting_for_cable => {
+                    if mic::cable_installed() {
+                        match mic::start(Some(&endpoint_override)) {
+                            Ok(started) => {
+                                println!("🎤 VB-CABLE is installed — microphone passthrough is on");
+                                sink = Some(started);
+                            }
+                            Err(why) => println!("🎤 VB-CABLE appeared but {why}"),
+                        }
+                        waiting_for_cable = false;
+                    }
+                }
                 _ = report.tick() => {
                     // Both halves in one line, because they answer different
                     // questions and are useless apart: the channel counters say
@@ -991,7 +1049,13 @@ fn spawn_mic_passthrough(
                     // problem. Silent when nothing is arriving.
                     let r = mic::stats();
                     if let Some((s, highest)) = sessions.mic_stats() {
-                        if s.applied > 0 && !r.running {
+                        if s.applied > 0 && sink.is_none() {
+                            println!(
+                                "🎤 Echo mic: {} packets arriving but VB-CABLE is not installed — \
+                                 audio is being discarded",
+                                s.applied
+                            );
+                        } else if s.applied > 0 && !r.running {
                             // Audio is arriving and being authenticated, but the
                             // renderer is not running — so it died, and every
                             // packet since is going nowhere. Said explicitly
@@ -3844,6 +3908,10 @@ pub async fn run_worker() -> Result<()> {
                                     }).is_err() {
                                         break; // main loop gone
                                     }
+                                }
+                                Some(Ok(ipc::ControlMsg::PromptInstallVbCable)) => {
+                                    println!("🎤 Worker: an Echo client's microphone is on and VB-CABLE is missing — offering the install");
+                                    vbcable::offer_install();
                                 }
                                 Some(Ok(ipc::ControlMsg::OpenPairDialog)) => {
                                     println!("🔑 Worker: Master requests the pair dialog — opening");

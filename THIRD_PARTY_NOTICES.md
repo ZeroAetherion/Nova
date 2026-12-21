@@ -129,10 +129,30 @@ these publishers.
 | Software | Publisher | What Nova uses it for |
 |---|---|---|
 | [VirtualHere](https://www.virtualhere.com/) USB Server and USB Client | VirtualHere | USB devices over the network, alongside a stream. Nova 2.0 plans per-session integration; VirtualHere will still have to be obtained and licensed from VirtualHere. |
-| [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) | VB-Audio Software (donationware) | The PC-side endpoint for Echo's microphone passthrough |
+| [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) | VB-Audio Software (donationware) | The PC-side endpoint for Echo's microphone passthrough. **Required for the microphone: without it, microphone passthrough does not work.** See below. |
 | Steam Streaming Speakers | Valve Corporation (installed with Steam) | Silent "ghost" audio output so game audio plays on the client only |
 | NVIDIA Virtual Audio | NVIDIA Corporation (installed with the NVIDIA driver) | Alternative ghost audio output |
 | [Moonlight](https://moonlight-stream.org/) | The Moonlight project (GPL-3.0) | A client Nova streams to. Nova implements the GameStream protocol independently and contains no Moonlight code. |
+
+### VB-CABLE (VB-Audio Virtual Cable)
+
+The origin of VB-CABLE : www.vb-cable.com
+
+VB-CABLE is a donationware, all participations are welcome.
+
+VB-CABLE is written and owned by Vincent Burel / VB-Audio Software
+(<https://vb-audio.com/Cable/>), licensed under VB-Audio's terms
+(<https://vb-audio.com/Services/licensing.htm>). Nova's microphone passthrough
+plays the client's microphone into it, so **if VB-CABLE is not installed,
+microphone passthrough does not work.**
+
+Nova does not include VB-CABLE. When the user agrees, the Nova installer (or
+Nova itself, the first time a client turns its microphone on) downloads
+VB-Audio's unmodified driver package from VB-Audio's own server
+(`download.vb-audio.com`), checks it against a pinned SHA-256 and VB-Audio's
+code signature, and runs VB-Audio's own setup program, which the user clicks
+through. Nova uninstalls nothing of VB-CABLE; remove it with VB-Audio's setup.
+Corporate or professional deployments must license VB-CABLE from VB-Audio.
 
 ---
 

@@ -3,7 +3,7 @@
 ; Place this file in the root of your project (next to Cargo.toml)
 
 #define MyAppName "Nova Server"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #define MyAppPublisher "Zero"
 #define MyAppURL "Origin1985.com"
 #define MyAppExeName "nova-server.exe"
@@ -11,7 +11,7 @@
 ; [workspace.package] version in Cargo.toml, which nova-server.exe,
 ; nova_shim.dll and nova-relay.exe carry (SignPath: one product version per
 ; build, product name "Nova" on every signed file).
-#define MyAppFileVersion "0.1.1"
+#define MyAppFileVersion "0.1.2"
 
 [Setup]
 AppId={{73D98A91-6B50-4367-9514-D155DB9DF4D6}
@@ -58,6 +58,13 @@ Name: "upnp"; \
 Name: "wakeonlan"; \
     Description: "Turn on Wake-on-LAN on this PC's network adapter, so Echo and Moonlight can wake it from sleep"; \
     GroupDescription: "Network changes Nova makes. Untick either to set it up yourself (you can change these later in nova.toml):"
+; VB-CABLE: VB-Audio Software's virtual audio cable, which Echo's microphone
+; passthrough plays into. Donationware, not shipped in this installer: setup
+; downloads VB-Audio's own package from vb-audio.com (checksum and signature
+; checked) and opens VB-Audio's setup window. Hidden when already installed.
+Name: "vbcable"; \
+    Description: "Install VB-CABLE by VB-Audio Software (www.vb-cable.com, donationware) for Echo's microphone passthrough. Without it, the microphone will not work. VB-Audio's setup opens: click ""Install Driver"""; \
+    GroupDescription: "Microphone:"; Check: not VBCableInstalled
 
 [Files]
 ; Main binaries (relative to .iss location)
@@ -245,9 +252,68 @@ begin
       mbError, MB_OK, IDOK);
 end;
 
+// --- VB-CABLE (Echo microphone passthrough) ---
+// VB-Audio's driver registers the kernel service VBAudioVACMME.
+var
+  VBCableNeedsRestart: Boolean;
+
+function VBCableInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VBAudioVACMME');
+end;
+
+procedure InstallVBCable;
+var
+  ResultCode: Integer;
+  LogFile: String;
+  Manual: String;
+begin
+  if VBCableInstalled then
+  begin
+    Log('VB-CABLE is already installed; leaving it alone.');
+    exit;
+  end;
+  Manual := 'Until VB-CABLE is installed, Echo''s microphone passthrough will not work; everything else does. ' +
+    'Install it from https://vb-audio.com/Cable/ (VB-Audio Software, donationware). Nova picks it up within a few seconds, ' +
+    'and also offers to install it when a device turns its microphone on.';
+  if not WizardIsTaskSelected('vbcable') then
+  begin
+    Log('VB-CABLE task not selected: microphone passthrough stays off.');
+    exit;
+  end;
+  if WizardSilent then
+  begin
+    Log('Silent install: VB-CABLE''s setup needs a click, so it is skipped.');
+    exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Downloading VB-CABLE from VB-Audio. In VB-Audio''s setup window, click "Install Driver"...';
+  LogFile := ExpandConstant('{tmp}\vbcable.log');
+  // nova-server.exe downloads the pinned package, checks its SHA-256 and
+  // VB-Audio's signature, keeps the default speakers and microphone where they
+  // are, and runs VB-Audio's setup visibly. 0 = installed, 2 = setup closed
+  // without the cable appearing (cancelled or needs a restart), 1/4 = failed.
+  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--install-vbcable "' + LogFile + '"', '',
+              SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  Log('VB-CABLE install exit code: ' + IntToStr(ResultCode));
+  if (ResultCode = 0) or (ResultCode = 3) then
+    exit;
+  if ResultCode = 2 then
+  begin
+    if VBCableInstalled then
+      VBCableNeedsRestart := True
+    else
+      SuppressibleMsgBox('VB-CABLE was not installed (VB-Audio''s setup was closed).' + #13#10#13#10 + Manual,
+        mbInformation, MB_OK, IDOK);
+    exit;
+  end;
+  SuppressibleMsgBox('VB-CABLE could not be downloaded or installed (error ' + IntToStr(ResultCode) + ').' + #13#10#13#10 + Manual,
+    mbError, MB_OK, IDOK);
+end;
+
 function NeedRestart(): Boolean;
 begin
-  Result := ViGEmNeedsRestart;
+  Result := ViGEmNeedsRestart or VBCableNeedsRestart;
 end;
 
 // --- Windows Defender Firewall ---
@@ -302,6 +368,7 @@ end;
 procedure BeforeServiceStart;
 begin
   InstallViGEmBus;
+  InstallVBCable;
   ConfigureFirewall;
   RecordNetworkChoices;
 end;

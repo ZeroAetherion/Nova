@@ -155,6 +155,35 @@ fn main() {
             nova_server::debug::exit(code);
         }
 
+        // ── Installer: default audio devices around VB-CABLE's setup ──────────
+        // `--audio-defaults <save|restore> <file> <log path>`. The installer
+        // saves the default playback and recording devices before VB-CABLE
+        // installs and restores any that moved onto the cable. Always exits 0:
+        // the installer must not fail over it. See `audio::*_for_installer`.
+        // Installer (nova.iss): download VB-CABLE from VB-Audio and run its
+        // setup visibly. Exit code = vbcable::Outcome.
+        Some("--install-vbcable") => {
+            let log = args.get(2).map(std::path::PathBuf::from);
+            let outcome = nova_server::vbcable::install(log.as_deref());
+            nova_server::debug::exit(outcome as i32);
+        }
+        Some("--audio-defaults") => {
+            let file = args.get(3).cloned().unwrap_or_default();
+            let log = args.get(4).cloned().unwrap_or_else(|| {
+                "C:\\Windows\\Temp\\nova-audio-defaults.log".to_string()
+            });
+            let code = match args.get(2).map(String::as_str) {
+                Some("save") if !file.is_empty() => {
+                    nova_server::save_defaults_for_installer(&file, &log)
+                }
+                Some("restore") if !file.is_empty() => {
+                    nova_server::restore_defaults_for_installer(&file, &log)
+                }
+                _ => 1,
+            };
+            nova_server::debug::exit(code);
+        }
+
         // ── SYSTEM launcher service (Phase 15.2c) ─────────────────────────────
         // The service runs as LocalSystem and spawns the host (the no-arg mode
         // above) into the interactive console session with an elevated token.
