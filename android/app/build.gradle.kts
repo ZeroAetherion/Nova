@@ -1,7 +1,27 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// ── Release signing ─────────────────────────────────────────────────────────
+// The Play upload key never lives in the repo. Credentials come from the
+// untracked android/local.properties, else from environment variables of the
+// same names (CI). Keys: ECHO_RELEASE_STORE_FILE, ECHO_RELEASE_STORE_PASSWORD,
+// ECHO_RELEASE_KEY_ALIAS, ECHO_RELEASE_KEY_PASSWORD. Without them a debug
+// build still works; a release build fails rather than ship unsigned.
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun releaseSecret(key: String): String? {
+    val local: String? = localProps.getProperty(key)
+    if (!local.isNullOrBlank()) return local
+    val env: String? = System.getenv(key)
+    return if (env.isNullOrBlank()) null else env
+}
+val releaseStoreFile = releaseSecret("ECHO_RELEASE_STORE_FILE")
 
 android {
     namespace = "com.nova.echo"
@@ -19,8 +39,20 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    signingConfigs {
+        if (releaseStoreFile != null) {
+            create("release") {
+                storeFile = file(releaseStoreFile)
+                storePassword = releaseSecret("ECHO_RELEASE_STORE_PASSWORD")
+                keyAlias = releaseSecret("ECHO_RELEASE_KEY_ALIAS")
+                keyPassword = releaseSecret("ECHO_RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseStoreFile != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -87,3 +119,13 @@ val cargoNdk = tasks.register<Exec>("cargoNdk") {
 }
 
 tasks.named("preBuild") { dependsOn(cargoNdk) }
+
+// An unsigned bundle cannot be uploaded to Play; say so at the start, not after
+// a full Rust + Kotlin build.
+tasks.matching { it.name == "bundleRelease" || it.name == "assembleRelease" }.configureEach {
+    doFirst {
+        check(releaseStoreFile != null) {
+            "Release signing is not configured: set ECHO_RELEASE_* in android/local.properties or the environment."
+        }
+    }
+}
