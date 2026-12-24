@@ -56,13 +56,20 @@
              simply stops consuming. The keyboard covering part of the picture
              is the wanted behaviour anyway: it is an overlay on a game, not a
              form to be scrolled. -->
+
+        <!-- No android:screenOrientation, deliberately. The dashboard, pairing
+             and settings follow the device; EchoScreen locks landscape only
+             while a stream is up. A manifest-wide lock forced the home screen
+             sideways on a folded phone's outer display, and Android 16 ignores
+             it on large screens anyway. The `orientation|screenSize` entries in
+             configChanges keep the Activity (and the stream's Surface) alive
+             across the rotation that happens when a stream starts or ends. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:resizeableActivity="true"
             android:preferMinimalPostProcessing="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden|navigation|touchscreen|layoutDirection|fontScale"
-            android:screenOrientation="landscape"
             android:windowSoftInputMode="adjustNothing">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
