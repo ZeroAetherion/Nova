@@ -838,3 +838,11 @@ are logged as `EchoMenu` each time it opens; only the round trip is on screen.
 started a second instance; the first one's `surfaceDestroyed` then cleared the new
 Surface ("no surface to decode onto"). The Activity is `singleTop`, and
 `surfaceDestroyed` clears only its own Surface.
+
+### Release 0.1.3 (versionCode 4), 2027-01-01
+
+`gradlew bundleRelease` -> `android/app/build/outputs/bundle/release/app-release.aab`,
+signed with `echo-upload` (certificate SHA-256 `8D:BA:CB:53:...:F3:1D:45`; credentials
+in the untracked `android/local.properties`). To check a bundle without bundletool, put
+`base/manifest/AndroidManifest.xml` and `base/resources.pb` at the root of a zip and
+run `aapt2 dump badging` on it. Each upload needs a higher `versionCode`.

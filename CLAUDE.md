@@ -122,6 +122,11 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
   are open: TCP 8443 and UDP 47998 must be forwarded (**never 48011**). A VPN on
   the PC makes STUN report the VPN's address. Log: `public address ... from STUN`.
 
+- **Echo for Android 0.1.3 (`versionCode` 4)**, for the Play closed track. Android
+  only: the host is still 0.1.2 and its changes above ship with the next host
+  release. An older host ignores `hdr_range` and streams full range, which the app
+  handles.
+
 ## 2026-12-21: **v0.1.2 — the microphone needs VB-CABLE, and now Nova installs it** (branch `fix/echo-mic-vbcable-installer`)
 
 **Symptom:** after a fresh install the Echo microphone did nothing. **Cause:**
