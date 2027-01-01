@@ -36,6 +36,7 @@ struct NvencSessionConfig {
     int  width = 0, height = 0;
     int  bitrateKbps = 0, fps = 60;
     bool hdr = false;
+    bool hdrLimited = false;          // HDR10 input is studio range, not full
     // [stream] nvenc_preset / nvenc_aq / nvenc_aq_strength (shim SetEncoderTuning).
     int  preset = 1, aqMode = 0, aqStrength = 0;
     // Per-session switches set by the Worker before InitEncoder.

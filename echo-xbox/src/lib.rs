@@ -1205,6 +1205,8 @@ fn start_session(config_json: &str) -> Result<u64, String> {
         // asking for PQ on a panel that cannot present it buys nothing and
         // costs the accuracy of the SDR path.
         hdr: cfg.get("hdr").and_then(|v| v.as_bool()).unwrap_or(defaults.hdr),
+        // The console's renderer converts with a full-range matrix.
+        hdr_limited: false,
         // Which app the session opens into. Absent means Desktop, matching the
         // host's own default.
         app_id: cfg.get("app_id").and_then(|v| v.as_u64()).unwrap_or(defaults.app_id as u64) as u32,

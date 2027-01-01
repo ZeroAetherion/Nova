@@ -194,6 +194,9 @@ pub struct ConfigureStart {
     /// carry decode damage it never reports, Moonlight asks for a keyframe on
     /// every loss it sees — see `encoder::set_intra_refresh_allowed`.
     pub echo_session: bool,
+    /// HDR10 only: encode limited (studio) range instead of full. Negotiated by
+    /// Echo clients whose display path expects it (Android); false otherwise.
+    pub hdr_limited: bool,
 }
 
 /// Worker -> Master: the ACTUAL params the encoder ended up running, once
@@ -511,6 +514,7 @@ impl ConfigureStart {
         write_u32(out, self.min_fec_packets);
         write_u32(out, self.start_frame_index);
         out.push(self.echo_session as u8);
+        out.push(self.hdr_limited as u8);
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
@@ -542,11 +546,13 @@ impl ConfigureStart {
         let start_frame_index = read_u32(bytes, at)?;
         let echo_session = *bytes.get(*at).ok_or_else(|| invalid_data("truncated ConfigureStart"))? != 0;
         *at += 1;
+        let hdr_limited = *bytes.get(*at).ok_or_else(|| invalid_data("truncated ConfigureStart"))? != 0;
+        *at += 1;
         Ok(ConfigureStart {
             width, height, fps, codec, hdr_confirmed, bitrate_kbps, app_id, launch_app,
             device_name, rikey, rikeyid, host_audio, audio_encryption,
             audio_packet_duration_ms, packet_size, min_fec_packets, start_frame_index,
-            echo_session,
+            echo_session, hdr_limited,
         })
     }
 }
@@ -1413,6 +1419,7 @@ mod tests {
                 device_name: "X".to_string(), rikey: [7; 16], rikeyid: 42,
                 host_audio: false, audio_encryption: true, audio_packet_duration_ms: 5,
                 packet_size: 1392, min_fec_packets: 2, start_frame_index: 1, echo_session,
+                hdr_limited: echo_session,
             };
             let msg = ControlMsg::ConfigureStart(cs);
             assert_eq!(ControlMsg::decode(&msg.encode()).unwrap(), msg);

@@ -251,6 +251,12 @@ extern "C" __declspec(dllexport) uint32_t LastFrameAvgQp() { return g_lastFrameA
 // run() ever serves); the Worker sets it per session from ConfigureStart.
 // The DPB-depth tiering it combines with is in nvenc_session.cpp.
 static bool g_intraRefreshAllowed = false;
+// HDR10 sessions only: write (and signal) studio-range P010 instead of full
+// range. Requested per session by the Worker before the encoder is built, and
+// latched by SetConversionGeometry/InitEncoder so the shaders and the VUI of one
+// encoder can never disagree. See SetHdrLimitedRange.
+static bool g_hdrLimitedRequested = false;
+static bool g_hdrLimited          = false;
 
 // How many frames' worth of bits the CBR rate controller may hold in its VBV.
 // One value for NVENC, AMF and QSV; the reasoning (and the filler-data rule
@@ -483,13 +489,22 @@ float3 PQ(float3 L) {
     float3 Lp = pow(L, m1);
     return pow((c1 + c2*Lp)/(1.0f + c3*Lp), m2);
 }
+cbuffer ToneMapParams : register(b0) {
+    float gSdrWhiteScRGB;   // SDR white in scRGB units (nits / 80)
+    float gHdrYScale;       // HDR10 code range: 1/0/1 full, studio swing otherwise
+    float gHdrYOffset;
+    float gHdrCScale;
+};
+// Full-range [0,1] luma / [-0.5,0.5] chroma -> the session's P010 code range.
+float  hdr_y (float  y) { return y * gHdrYScale + gHdrYOffset; }
+float2 hdr_uv(float2 c) { return c * gHdrCScale + 0.5f; }
 float  ps_hdr_y (VS_OUT i) : SV_TARGET {
     float3 yuv = mul(BT2020_to_YUV, PQ(mul(scRGB_to_BT2020, src.SampleLevel(smp,i.uv,0).rgb)));
-    return yuv.x;
+    return hdr_y(yuv.x);
 }
 float2 ps_hdr_uv(VS_OUT i) : SV_TARGET {
     float3 yuv = mul(BT2020_to_YUV, PQ(mul(scRGB_to_BT2020, src.SampleLevel(smp,i.uv,0).rgb)));
-    return float2(yuv.y + 0.5f, yuv.z + 0.5f);
+    return hdr_uv(yuv.yz);
 }
 
 // ── Cross-conversions: capture colour space != session colour space ──────
@@ -522,10 +537,7 @@ float3 linear_to_srgb(float3 c) {
 // prompt swapping WGC/FP16 for DDA/BGRA8). Fed from
 // VirtualDisplay::query_sdr_white_level via SetSdrWhiteLevel; the default is
 // BT.2408 reference white (203 nits) for when the query is unavailable.
-cbuffer ToneMapParams : register(b0) {
-    float gSdrWhiteScRGB;   // SDR white in scRGB units (nits / 80)
-    float3 _toneMapPad;
-};
+// (cbuffer ToneMapParams is declared above ps_hdr_y.)
 
 // ── SDR BGRA8 capture → HDR10 P010 (BT.2020 NCL PQ, full range) ──────────
 float3 sdr_src_to_scrgb(float2 uv) {
@@ -533,11 +545,11 @@ float3 sdr_src_to_scrgb(float2 uv) {
 }
 float  ps_sdr2hdr_y (VS_OUT i) : SV_TARGET {
     float3 yuv = mul(BT2020_to_YUV, PQ(mul(scRGB_to_BT2020, sdr_src_to_scrgb(i.uv))));
-    return yuv.x;
+    return hdr_y(yuv.x);
 }
 float2 ps_sdr2hdr_uv(VS_OUT i) : SV_TARGET {
     float3 yuv = mul(BT2020_to_YUV, PQ(mul(scRGB_to_BT2020, sdr_src_to_scrgb(i.uv))));
-    return float2(yuv.y + 0.5f, yuv.z + 0.5f);
+    return hdr_uv(yuv.yz);
 }
 
 // ── HDR FP16 capture → SDR NV12 (BT.709 limited range) ───────────────────
@@ -575,10 +587,22 @@ static ID3D11PixelShader*  g_hdr2sdrUVPS = nullptr;  // FP16  → R8G8_UNORM  UV
 // Set from Rust via SetSdrWhiteLevel whenever the captured display changes;
 // defaults to BT.2408 reference white (203 nits) until then. `g_sdrWhiteDirty`
 // makes the GPU upload happen on the render thread, not the caller's.
-struct ToneMapParams { float sdrWhiteScRGB; float pad[3]; };
+struct ToneMapParams { float sdrWhiteScRGB; float hdrYScale, hdrYOffset, hdrCScale; };
+// Studio swing for 10-bit codes held in the top bits of a 16-bit UNORM plane:
+// luma 64..940, chroma 512 +/- 448.
+static constexpr float kHdrLimYScale  = 876.0f * 64.0f / 65535.0f;
+static constexpr float kHdrLimYOffset =  64.0f * 64.0f / 65535.0f;
+static constexpr float kHdrLimCScale  = 896.0f * 64.0f / 65535.0f;
+static ToneMapParams CurrentToneMapParams();
 static ID3D11Buffer*     g_toneMapCB    = nullptr;
 static std::atomic<float> g_sdrWhiteScRGB{203.0f / 80.0f};
 static std::atomic<bool>  g_sdrWhiteDirty{true};
+
+static ToneMapParams CurrentToneMapParams() {
+    return g_hdrLimited
+        ? ToneMapParams{ g_sdrWhiteScRGB.load(), kHdrLimYScale, kHdrLimYOffset, kHdrLimCScale }
+        : ToneMapParams{ g_sdrWhiteScRGB.load(), 1.0f, 0.0f, 1.0f };
+}
 
 /// Rust -> shim: the captured display's SDR white level, in scRGB units.
 /// Applied to the SDR<->HDR conversion shaders on the next encoded frame.
@@ -1157,6 +1181,8 @@ extern "C" __declspec(dllexport) void SetHdrMetadata(
 // and the AMF/QSV path (OpenHwEncoder) — vendor-neutral by construction.
 static void SetConversionGeometry(int width, int height, bool is_hdr) {
     g_isHdr      = is_hdr;
+    g_hdrLimited = is_hdr && g_hdrLimitedRequested;
+    g_sdrWhiteDirty.store(true);   // the HDR code range shares that buffer
     g_encWidth   = (UINT)width;
     g_encHeight  = (UINT)height;
     g_captureFmt = is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1498,6 +1524,7 @@ extern "C" __declspec(dllexport) int InitEncoder(
 
     g_encoderCodec = NvencCodecId(codec);
     g_isHdr = is_hdr;
+    g_hdrLimited = is_hdr && g_hdrLimitedRequested;
 
     ShimLog("🔧 Initializing NVENC (%s%s @ %dx%d, %d Kbps, %d fps)...\n",
            codec, is_hdr ? "/HDR10" : "", width, height, bitrate_kbps, fps);
@@ -1535,6 +1562,7 @@ extern "C" __declspec(dllexport) int InitEncoder(
         cfg.bitrateKbps         = bitrate_kbps;
         cfg.fps                 = fps;
         cfg.hdr                 = is_hdr;
+        cfg.hdrLimited          = g_hdrLimited;
         cfg.preset              = g_nvencPreset.load();
         cfg.aqMode              = g_nvencAqMode.load();
         cfg.aqStrength          = g_nvencAqStrength.load();
@@ -1714,9 +1742,9 @@ static bool ConvertFrameIntoEncoderInput(ID3D11Texture2D* dxgiFrame) {
         g_context->OMSetRenderTargets(1, &nullRTV, nullptr);
 
         // Aspect-ratio bars, when the capture's shape differs from the
-        // session's. Full-range PQ black is Y=0, neutral chroma is 0.5.
+        // session's. PQ black is Y=0 (code 64 in studio range), neutral chroma 0.5.
         if (g_letterboxed) {
-            const float blackY[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const float blackY[4]  = { g_hdrLimited ? kHdrLimYOffset : 0.0f, 0.0f, 0.0f, 0.0f };
             const float neutral[4] = { 0.5f, 0.5f, 0.0f, 0.0f };
             g_context->ClearRenderTargetView(g_p010YRtv,  blackY);
             g_context->ClearRenderTargetView(g_p010UVRtv, neutral);
@@ -1730,7 +1758,7 @@ static bool ConvertFrameIntoEncoderInput(ID3D11Texture2D* dxgiFrame) {
         // SDR white level (b0) — uploaded only when Rust reported a change.
         if (g_toneMapCB) {
             if (g_sdrWhiteDirty.exchange(false)) {
-                ToneMapParams p = { g_sdrWhiteScRGB.load(), { 0.0f, 0.0f, 0.0f } };
+                ToneMapParams p = CurrentToneMapParams();
                 g_context->UpdateSubresource(g_toneMapCB, 0, nullptr, &p, 0, 0);
             }
             g_context->PSSetConstantBuffers(0, 1, &g_toneMapCB);
@@ -1816,7 +1844,7 @@ static bool ConvertFrameIntoEncoderInput(ID3D11Texture2D* dxgiFrame) {
         // SDR white level (b0) — uploaded only when Rust reported a change.
         if (g_toneMapCB) {
             if (g_sdrWhiteDirty.exchange(false)) {
-                ToneMapParams p = { g_sdrWhiteScRGB.load(), { 0.0f, 0.0f, 0.0f } };
+                ToneMapParams p = CurrentToneMapParams();
                 g_context->UpdateSubresource(g_toneMapCB, 0, nullptr, &p, 0, 0);
             }
             g_context->PSSetConstantBuffers(0, 1, &g_toneMapCB);
@@ -1987,6 +2015,13 @@ extern "C" __declspec(dllexport) void SetDeepDpbAuthorized(int authorized) {
 
 extern "C" __declspec(dllexport) void SetIntraRefreshAllowed(int allowed) {
     g_intraRefreshAllowed = (allowed != 0);
+}
+
+// The code range of an HDR10 session's P010: 0 = full (Nova's default: Xbox and
+// Moonlight), 1 = limited. Conversion, letterbox bars and VUI all follow it.
+// Read when an encoder is built, so set it before that.
+extern "C" __declspec(dllexport) void SetHdrLimitedRange(int limited) {
+    g_hdrLimitedRequested = (limited != 0);
 }
 
 extern "C" __declspec(dllexport) void SetLtrAllowed(int allowed) {
@@ -2298,6 +2333,7 @@ extern "C" __declspec(dllexport) int OpenHwEncoder(
     cfg.bitrate_kbps = bitrate_kbps;
     cfg.codec        = strcmp(codec, "hevc") == 0 ? 1 : strcmp(codec, "av1") == 0 ? 2 : 0;
     cfg.hdr          = is_hdr != 0;
+    cfg.hdr_limited  = cfg.hdr && g_hdrLimitedRequested;
     cfg.vbv_frames   = (int)kVbvFrames;
     // Same rule as NVENC's: the sweep is for Echo sessions; Moonlight asks for
     // an IDR on every loss, and these backends have no RFI/LTR to repair with,

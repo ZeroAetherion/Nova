@@ -33,7 +33,8 @@ struct NovaHwConfig {
     int  fps           = 60;
     int  bitrate_kbps  = 0;
     int  codec         = 0;     // 0 = H.264, 1 = HEVC, 2 = AV1 (shim.cpp's numbering)
-    bool hdr           = false; // 10-bit BT.2020 PQ, full range (what the HDR shaders write)
+    bool hdr           = false; // 10-bit BT.2020 PQ
+    bool hdr_limited   = false; // HDR only: studio range instead of full (what the HDR shaders write)
     bool intra_refresh = false; // rolling intra sweep (Echo sessions only, as for NVENC)
     int  vbv_frames    = 4;     // VBV depth in frames, NVENC's kVbvFrames
 

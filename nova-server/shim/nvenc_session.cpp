@@ -303,14 +303,14 @@ void NvencSession::Create(const NvencSessionConfig& cfg,
     encodeConfig.rcParams.enableTemporalAQ = temporalAq ? 1 : 0;
 
     // VUI colour description must match what the conversion wrote into the
-    // input buffer — BT.709 limited range for SDR, BT.2020 PQ full range for
-    // HDR — otherwise the decoder applies the wrong YUV->RGB matrix/range and
+    // input buffer — BT.709 limited range for SDR, BT.2020 PQ for HDR (full
+    // range unless the client asked for limited) — otherwise the decoder applies the wrong YUV->RGB matrix/range and
     // the picture comes out wrong-coloured despite decoding fine.
     NV_ENC_CONFIG_H264_VUI_PARAMETERS vuiParams = {};
     vuiParams.videoSignalTypePresentFlag   = 1;
     vuiParams.videoFormat                  = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
     // CS outputs full-range [0,1] YCbCr; SDR VP outputs studio range.
-    vuiParams.videoFullRangeFlag           = is_hdr ? 1 : 0;
+    vuiParams.videoFullRangeFlag           = (is_hdr && !cfg.hdrLimited) ? 1 : 0;
     vuiParams.colourDescriptionPresentFlag = 1;
     vuiParams.bitstreamRestrictionFlag     = 1;
     if (is_hdr) {
@@ -414,7 +414,7 @@ void NvencSession::Create(const NvencSessionConfig& cfg,
             // typedef and the struct-by-value copy silently drops fields.
             hevc.hevcVUIParameters.videoSignalTypePresentFlag   = 1;
             hevc.hevcVUIParameters.videoFormat                  = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-            hevc.hevcVUIParameters.videoFullRangeFlag           = 1; // full-range CS output
+            hevc.hevcVUIParameters.videoFullRangeFlag           = cfg.hdrLimited ? 0 : 1;
             hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
             hevc.hevcVUIParameters.colourPrimaries              = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
             hevc.hevcVUIParameters.transferCharacteristics      = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
@@ -453,7 +453,7 @@ void NvencSession::Create(const NvencSessionConfig& cfg,
             av1.colorPrimaries          = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
             av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
             av1.matrixCoefficients      = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-            av1.colorRange              = 1;
+            av1.colorRange              = cfg.hdrLimited ? 0 : 1;
         } else {
             av1.colorPrimaries          = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
             av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
@@ -550,7 +550,7 @@ void NvencSession::Create(const NvencSessionConfig& cfg,
     }
 
     ShimLog("✅ NVENC READY (%s%s @ %dx%d, %d Kbps, %d fps)\n",
-           codec, is_hdr ? "/HDR10/Main10" : "", width, height, cfg.bitrateKbps, fps);
+           codec, is_hdr ? (cfg.hdrLimited ? "/HDR10/Main10/limited-range" : "/HDR10/Main10") : "", width, height, cfg.bitrateKbps, fps);
     // Single-line codec summary so the operator can instantly confirm
     // which pipeline is running without parsing the full init log.
     const char* codec_label =

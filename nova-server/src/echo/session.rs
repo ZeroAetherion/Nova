@@ -167,6 +167,9 @@ pub struct SessionRequest {
     pub height: u32,
     pub fps: u32,
     pub hdr: bool,
+    /// The client wants HDR10 in limited (studio) range. Absent on the wire =
+    /// full range, which is what every client before 2027 was built for.
+    pub hdr_limited: bool,
     pub codec: Codec,
     pub bitrate_kbps: u32,
     /// Nova app to launch (see `app_launcher`); 1 = Desktop.
@@ -182,6 +185,7 @@ impl Default for SessionRequest {
             height: 1080,
             fps: 60,
             hdr: false,
+            hdr_limited: false,
             codec: Codec::Hevc,
             bitrate_kbps: 20_000,
             app_id: 1,
@@ -199,6 +203,9 @@ pub struct StreamParams {
     pub height: u32,
     pub fps: u32,
     pub hdr: bool,
+    /// HDR10 is encoded limited range. The grant says so, and the client tags
+    /// its decoder from the grant.
+    pub hdr_limited: bool,
     pub codec: Codec,
     pub bitrate_kbps: u32,
     pub app_id: u32,
@@ -353,6 +360,9 @@ impl SessionRequest {
             height,
             fps,
             hdr,
+            // Every Windows backend converts in the shim and can write either
+            // range; the Linux CUDA kernels write full range only.
+            hdr_limited: hdr && self.hdr_limited && cfg!(windows),
             codec,
             bitrate_kbps: budget.video_kbps,
             app_id: self.app_id,
@@ -702,6 +712,7 @@ impl MediaPlane for WorkerMediaPlane {
             min_fec_packets: params.min_fec_packets,
             start_frame_index: 1,
             echo_session: true,
+            hdr_limited: params.hdr_limited,
         }));
         Ok(())
     }
@@ -1903,6 +1914,11 @@ mod tests {
         assert!(!with(Codec::Av1).validate(512).unwrap().hdr);
         assert!(!with(Codec::H264).validate(512).unwrap().hdr);
         assert!(!SessionRequest::default().validate(512).unwrap().hdr);
+        // The range is granted only with HDR, and never unless asked for.
+        assert!(!with(Codec::Hevc).validate(512).unwrap().hdr_limited);
+        let limited = |hdr| SessionRequest { hdr, hdr_limited: true, ..SessionRequest::default() };
+        assert!(limited(true).validate(512).unwrap().hdr_limited);
+        assert!(!limited(false).validate(512).unwrap().hdr_limited);
     }
 
     /// Linux with the default ceiling (the test pattern: H.264 only) grants

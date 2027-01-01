@@ -597,6 +597,9 @@ pub fn parse_session_request(params: &Map<String, Value>) -> Result<SessionReque
     if params.contains_key("hdr") {
         req.hdr = param_bool(params, "hdr").ok_or("hdr must be a boolean")?;
     }
+    // An unknown value keeps full range: the grant reports what was chosen.
+    req.hdr_limited = param_str(params, "hdr_range")
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("limited"));
     if let Some(text) = param_str(params, "codec") {
         req.codec = match text.trim().to_ascii_lowercase().as_str() {
             "h264" | "avc" => Codec::H264,
@@ -1101,6 +1104,7 @@ impl Handler {
                     "height": grant.params.height,
                     "fps": grant.params.fps,
                     "hdr": grant.params.hdr,
+                    "hdr_range": if grant.params.hdr_limited { "limited" } else { "full" },
                     "codec": grant.params.codec.as_str(),
                     "bitrate_kbps": grant.params.bitrate_kbps,
                     "packet_size": grant.params.packet_size,

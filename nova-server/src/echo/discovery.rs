@@ -32,6 +32,8 @@
 //! app connect without pairing, it does not belong in a TXT record.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -71,6 +73,35 @@ const IDENTITY_WAIT: Duration = Duration::from_secs(60);
 /// the search and then takes its time over the mapping itself.
 const UPNP_WAIT: Duration = Duration::from_secs(12);
 
+/// How long the FIRST advertisement waits for STUN once UPnP has said no. A
+/// probe is one round trip; this covers a slow resolver at boot. An answer that
+/// arrives later is still published, by [`spawn`]'s refresh loop.
+const STUN_WAIT: Duration = Duration::from_secs(8);
+
+/// Backstop poll for a changed public address. STUN changes wake the loop
+/// directly; UPnP's outcome is a plain cell with nothing to wait on.
+const PUBLIC_REFRESH: Duration = Duration::from_secs(60);
+
+/// Where the STUN gatherer publishes this host's public address, and the signal
+/// it raises when that address changes (`echo::wan`).
+///
+/// UPnP answers the same question only on a router that speaks it. With the
+/// ports forwarded by hand on one that does not, STUN is the only way to learn
+/// the address the forwards live on.
+pub(crate) struct PublicAddress {
+    pub candidates: Arc<Mutex<Vec<super::wan::WanCandidate>>>,
+    pub changes: tokio::sync::watch::Receiver<u64>,
+}
+
+/// The public IPv4 among STUN's candidates. Only the address is used: the port
+/// belongs to the media socket's mapping, not to the relay.
+fn public_from_stun(candidates: &[super::wan::WanCandidate]) -> Option<Ipv4Addr> {
+    candidates.iter().find_map(|c| match c.mapped.ip() {
+        IpAddr::V4(ip) if !crate::upnp::is_private_v4(ip) => Some(ip),
+        _ => None,
+    })
+}
+
 /// Poll interval while waiting. A human-scale event, so this is not hot.
 const IDENTITY_POLL: Duration = Duration::from_millis(100);
 
@@ -104,8 +135,9 @@ fn txt_records(
     let pin = relay_pin.trim();
     if !url.is_empty() && !pin.is_empty() {
         // The address a client should dial, in preference order: the public one
-        // if the router forwarded a port for us, otherwise this host's LAN
-        // address.
+        // (reported by UPnP, else by STUN — a port forwarded by hand is
+        // invisible to Nova, so it is not a condition), otherwise this host's
+        // LAN address.
         //
         // The public address wins because of WHEN a client uses the relay at
         // all. Echo's cascade tries the LAN directly first and only falls
@@ -269,7 +301,9 @@ async fn wait_for_fingerprint() -> Option<String> {
 /// a thread that owns its own state and keeps polling after every handle drops,
 /// so both records outlive the function that registered them — which is already
 /// how the `_nvstream` record survives `start_master_network` returning.
-pub(crate) fn spawn(mdns: &ServiceDaemon, cfg: &EchoConfig) {
+///
+/// `stun` is absent in the monolithic host, which runs no STUN gatherer.
+pub(crate) fn spawn(mdns: &ServiceDaemon, cfg: &EchoConfig, stun: Option<PublicAddress>) {
     if !cfg.enabled {
         println!("📡 Echo mDNS: [echo] enabled = false — not advertising");
         return;
@@ -311,66 +345,114 @@ pub(crate) fn spawn(mdns: &ServiceDaemon, cfg: &EchoConfig) {
         // one and must not delay discovery: the search itself gives up first and
         // reports `Unavailable`, so this returns early in every case except a
         // router that is answering slowly.
-        let public = match crate::upnp::await_outcome(UPNP_WAIT).await {
-            crate::upnp::Outcome::Public(ip) => Some(ip.to_string()),
-            crate::upnp::Outcome::Unavailable => None,
-            crate::upnp::Outcome::Pending => {
-                println!(
-                    "📡 Echo mDNS: the router has not answered after {UPNP_WAIT:?} — advertising \
-                     the LAN relay for now (a WAN client will need the address by hand)"
-                );
-                None
-            }
+        let upnp = crate::upnp::await_outcome(UPNP_WAIT).await;
+        let (stun_candidates, mut stun_changes) = match stun {
+            Some(s) => (Some(s.candidates), Some(s.changes)),
+            None => (None, None),
         };
+        // UPnP first: it has verified a forward exists. STUN knows only the
+        // address, which is exactly what a hand-made forward needs.
+        let public_address = || {
+            crate::upnp::public_ip().map(|ip| (ip, "UPnP")).or_else(|| {
+                let list = stun_candidates.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+                public_from_stun(&list).map(|ip| (ip, "STUN"))
+            })
+        };
+        let wants_relay = !relay_url.trim().is_empty() && !relay_pin.trim().is_empty();
+        if wants_relay && public_address().is_none() {
+            if let Some(rx) = stun_changes.as_mut() {
+                let _ = tokio::time::timeout(STUN_WAIT, rx.wait_for(|generation| *generation > 0)).await;
+            }
+            if public_address().is_none() {
+                println!(
+                    "📡 Echo mDNS: no public address yet (UPnP: {upnp:?}) — advertising the LAN \
+                     relay until one is found"
+                );
+            }
+        }
 
         let label = host_label();
-        let mut records =
-            txt_records(&fingerprint, &label, &relay_url, &relay_pin, &ip, public.as_deref(), &advertise_override);
         // `mac` — the LAN adapter's, for Wake-on-LAN (crate::wol). Clients
         // store it with the host card, because the only time they can learn it
         // is while the PC is awake to answer. Absent rather than a placeholder
         // when unknown: a client that stored a fake MAC would "wake" nothing
         // and never say why. Resolved here, not read from the `_nvstream`
         // task, so the two registrations cannot race.
-        if let Some(adapter) = crate::wol::resolve_for_ip(&ip) {
-            records.push(("mac".to_string(), adapter.mac));
-        }
-        // Say so when the advertised URL is not the configured one, so the log
-        // explains an address the operator never typed.
-        if let Some((_, advertised)) = records.iter().find(|(k, _)| k == "relay") {
-            if advertised != relay_url.trim() {
-                println!(
-                    "📡 Echo mDNS: advertising relay {advertised} in place of the configured {} \
-                     ({})",
-                    relay_url.trim(),
-                    if public.is_some() {
-                        "reachable from outside this network"
-                    } else {
-                        "the configured address means nothing to a client"
-                    }
-                );
-            }
-        }
-        let props: HashMap<String, String> = records.into_iter().collect();
-        let advertises_relay = props.contains_key("relay");
+        let mac = crate::wol::resolve_for_ip(&ip).map(|adapter| adapter.mac);
 
-        let svc =
-            match ServiceInfo::new(SERVICE_TYPE, INSTANCE_NAME, HOST_NAME, ip.as_str(), port, props) {
-                Ok(s) => s,
-                Err(e) => {
-                    println!("⚠️ Echo mDNS: could not build the service record: {e}");
-                    return;
+        // Register, then keep the record true. A phone stores the relay URL now
+        // and dials it from cellular later, so an ISP that changes the address
+        // must reach the record while the phone is still at home to hear it.
+        // `register` under the same name re-announces; nothing is withdrawn.
+        let mut published: Option<Option<Ipv4Addr>> = None;
+        loop {
+            let found = public_address();
+            let public = found.map(|(ip, _)| ip);
+            if published != Some(public) {
+                let public_text = public.map(|ip| ip.to_string());
+                let mut records = txt_records(
+                    &fingerprint, &label, &relay_url, &relay_pin, &ip,
+                    public_text.as_deref(), &advertise_override,
+                );
+                if let Some(mac) = &mac {
+                    records.push(("mac".to_string(), mac.clone()));
+                }
+                // Say so when the advertised URL is not the configured one, so
+                // the log explains an address the operator never typed.
+                if let Some((_, advertised)) = records.iter().find(|(k, _)| k == "relay") {
+                    if advertised != relay_url.trim() {
+                        let why = if !advertise_override.trim().is_empty() {
+                            "[echo.signaling] advertise_url".to_string()
+                        } else if let Some((ip, source)) = found {
+                            format!("public address {ip} from {source}; outside this network it \
+                                     needs the relay's TCP port forwarded to this PC")
+                        } else {
+                            "the configured address means nothing to a client".to_string()
+                        };
+                        println!(
+                            "📡 Echo mDNS: advertising relay {advertised} in place of the \
+                             configured {} ({why})",
+                            relay_url.trim(),
+                        );
+                    }
+                }
+                let props: HashMap<String, String> = records.into_iter().collect();
+                let advertises_relay = props.contains_key("relay");
+                match ServiceInfo::new(SERVICE_TYPE, INSTANCE_NAME, HOST_NAME, ip.as_str(), port, props) {
+                    Ok(svc) => match mdns.register(svc) {
+                        Ok(()) => println!(
+                            "📡 Echo mDNS: {} {SERVICE_TYPE} on {ip}:{port} as \"{label}\" \
+                             (fp {}…, relay {})",
+                            if published.is_none() { "advertising" } else { "re-advertising" },
+                            &fingerprint[..16.min(fingerprint.len())],
+                            if advertises_relay { "advertised" } else { "not configured" },
+                        ),
+                        Err(e) => println!("⚠️ Echo mDNS: registration failed: {e}"),
+                    },
+                    Err(e) => {
+                        println!("⚠️ Echo mDNS: could not build the service record: {e}");
+                        return;
+                    }
+                }
+                published = Some(public);
+            }
+
+            if !wants_relay {
+                return; // nothing in the record depends on the public address
+            }
+            let alive = match stun_changes.as_mut() {
+                Some(rx) => tokio::select! {
+                    changed = rx.changed() => changed.is_ok(),
+                    _ = tokio::time::sleep(PUBLIC_REFRESH) => true,
+                },
+                None => {
+                    tokio::time::sleep(PUBLIC_REFRESH).await;
+                    true
                 }
             };
-
-        match mdns.register(svc) {
-            Ok(()) => println!(
-                "📡 Echo mDNS: advertising {SERVICE_TYPE} on {ip}:{port} as \"{label}\" \
-                 (fp {}…, relay {})",
-                &fingerprint[..16.min(fingerprint.len())],
-                if advertises_relay { "advertised" } else { "not configured" },
-            ),
-            Err(e) => println!("⚠️ Echo mDNS: registration failed: {e}"),
+            if !alive {
+                stun_changes = None;
+            }
         }
     });
 }
@@ -387,6 +469,32 @@ mod tests {
 
     fn get<'a>(txt: &'a [(String, String)], key: &str) -> Option<&'a str> {
         txt.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn stun(addrs: &[&str]) -> Vec<super::super::wan::WanCandidate> {
+        addrs.iter().map(|a| super::super::wan::WanCandidate {
+            mapped: a.parse().unwrap(),
+            via: "192.0.2.1:3478".parse().unwrap(),
+        }).collect()
+    }
+
+    #[test]
+    fn stun_supplies_the_public_address_but_never_a_private_one() {
+        assert_eq!(public_from_stun(&[]), None);
+        // A STUN server inside the network, or carrier-grade NAT: nobody
+        // outside could dial these.
+        assert_eq!(public_from_stun(&stun(&["10.0.0.205:47998", "100.64.0.9:47998"])), None);
+        assert_eq!(
+            public_from_stun(&stun(&["10.0.0.205:47998", "8.8.4.4:61000"])),
+            Some("8.8.4.4".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_stun_address_keeps_the_relays_port_not_the_media_mappings() {
+        let ip = public_from_stun(&stun(&["8.8.4.4:61000"])).unwrap().to_string();
+        let txt = txt_records(FP, "PC", "https://127.0.0.1:8443/v1/signal", FP, LAN, Some(&ip), "");
+        assert_eq!(get(&txt, "relay"), Some("https://8.8.4.4:8443/v1/signal"));
     }
 
     #[test]

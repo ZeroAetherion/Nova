@@ -104,7 +104,25 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
-## 2026-12-21 (latest): **v0.1.2 — the microphone needs VB-CABLE, and now Nova installs it** (branch `fix/echo-mic-vbcable-installer`)
+## 2027-01-01 (latest): **Per-session HDR range + the public address from STUN** (branch `fix/android-hdr-touch-wol`, host deployed)
+
+- **HDR10 code range is negotiated per Echo session.** `start_session` may carry
+  `hdr_range: "limited"`; the grant echoes what was given. Only Echo for Android
+  asks (`HANDOFF_ECHO_ANDROID.md`, last section: it did not fix the Pixel
+  washout, the client's FP16 GPU path does). Everyone else stays full range. Path: `ConfigureStart.hdr_limited`
+  (trailing byte) -> `encoder::set_hdr_limited_range` -> shim `SetHdrLimitedRange`,
+  latched at encoder open so **the pixels and the VUI always change together**.
+  Same codec and size normally do not rebuild the encoder, so
+  `apply_configure_start` rebuilds it when `encoder::hdr_range_stale()`. Test
+  (ignored, GPU): `hdr_code_range_matches_the_signalled_range`, passed on the
+  RTX 5070; AMF's limited path is compile-verified only, VPL's too.
+- **Relay address order: `advertise_url` -> UPnP -> STUN -> LAN**
+  (`echo/discovery.rs`). Registration waits up to 8 s for STUN and re-registers
+  when the address changes. STUN only knows the address, not whether the ports
+  are open: TCP 8443 and UDP 47998 must be forwarded (**never 48011**). A VPN on
+  the PC makes STUN report the VPN's address. Log: `public address ... from STUN`.
+
+## 2026-12-21: **v0.1.2 — the microphone needs VB-CABLE, and now Nova installs it** (branch `fix/echo-mic-vbcable-installer`)
 
 **Symptom:** after a fresh install the Echo microphone did nothing. **Cause:**
 VB-CABLE was never installed (the installer did not offer it), `mic::start`

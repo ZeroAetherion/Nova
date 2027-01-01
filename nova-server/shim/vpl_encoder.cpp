@@ -370,7 +370,7 @@ private:
         m_vsi.VideoFormat              = 5;   // unspecified
         m_vsi.ColourDescriptionPresent = 1;
         if (m_cfg.hdr) {
-            m_vsi.VideoFullRange          = 1;
+            m_vsi.VideoFullRange          = m_cfg.hdr_limited ? 0 : 1;
             m_vsi.ColourPrimaries         = 9;    // BT.2020
             m_vsi.TransferCharacteristics = 16;   // SMPTE ST 2084 (PQ)
             m_vsi.MatrixCoefficients      = 9;    // BT.2020 NCL

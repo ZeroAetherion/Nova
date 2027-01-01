@@ -635,8 +635,10 @@ pub extern "system" fn Java_com_nova_echo_EchoNative_nativeSendInput(
             // overtake a key-down already in flight — arriving out of order
             // would release a key before it was pressed and leave it stuck,
             // which is the exact failure this exists to prevent.
+            //
+            // `a` is the mask of mouse buttons actually held; see `release_held`.
             6 => {
-                return input::release_all()
+                return input::release_held(a as u8)
                     .into_iter()
                     .all(|p| tx.send(p).is_ok());
             }
@@ -1124,6 +1126,7 @@ fn start_session(config_json: &str) -> Result<jlong, String> {
         // it. Today none does, and absent means SDR -- what every Android
         // session has always been.
         hdr: cfg.get("hdr").and_then(|v| v.as_bool()).unwrap_or(defaults.hdr),
+        hdr_limited: cfg.get("hdr_range").and_then(|v| v.as_str()) == Some("limited"),
         // The LAN debug door is deliberately not exposed to Kotlin: the host
         // refuses that port from non-private addresses, so offering it in an app
         // would only produce confusing failures.

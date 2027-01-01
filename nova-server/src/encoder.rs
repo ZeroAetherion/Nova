@@ -49,6 +49,7 @@ extern "C" {
     fn SetDeepDpbAuthorized(authorized: i32);
     fn SetIntraRefreshAllowed(allowed: i32);
     fn SetLtrAllowed(allowed: i32);
+    fn SetHdrLimitedRange(limited: i32);
     fn SetEncoderTuning(preset: i32, aq_mode: i32, aq_strength: i32);
     #[cfg(test)]
     fn SetBenchReconOutput(on: i32);
@@ -403,6 +404,27 @@ pub fn set_intra_refresh_allowed(allowed: bool) {
     unsafe { SetIntraRefreshAllowed(allowed as i32) }
 }
 
+/// The HDR10 code range the session asked for, and the one the current encoder
+/// was built with. Two cells because neither codec nor size changes when an
+/// Xbox (full) hands over to a phone (limited), so nothing else would rebuild.
+static HDR_LIMITED_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HDR_LIMITED_BUILT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Encode this session's HDR10 in limited (studio) range instead of Nova's
+/// default full range. Read at every encoder build, like
+/// [`set_intra_refresh_allowed`]; SDR sessions are limited range regardless.
+pub fn set_hdr_limited_range(limited: bool) {
+    HDR_LIMITED_WANTED.store(limited, std::sync::atomic::Ordering::Relaxed);
+    unsafe { SetHdrLimitedRange(limited as i32) }
+}
+
+/// Whether the live encoder was built for the other HDR10 range and must be
+/// rebuilt before an HDR session may use it.
+pub fn hdr_range_stale() -> bool {
+    HDR_LIMITED_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+        != HDR_LIMITED_BUILT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Permit long-term references (and the second L0 reference that came with
 /// them) for this session. Cleared for Echo sessions unless `[echo]
 /// long_term_refs` is set -- see that field. Read at every `InitEncoder`, like
@@ -526,6 +548,7 @@ unsafe impl Send for Encoder {}
 
 impl Encoder {
     pub fn new(device: &ID3D11Device, config: EncoderConfig) -> Result<Self, String> {
+        HDR_LIMITED_BUILT.store(HDR_LIMITED_WANTED.load(Ordering::Relaxed), Ordering::Relaxed);
         let backend = crate::gpu::device_vendor(device)
             .and_then(Backend::for_vendor)
             .unwrap_or(Backend::Nvenc);
