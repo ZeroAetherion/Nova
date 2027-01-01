@@ -3,6 +3,7 @@ package com.nova.echo
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,10 +16,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -355,11 +364,11 @@ fun SettingsSheet(
 // ── Per-host configuration ──────────────────────────────────────────────────
 
 /**
- * The long-press sheet: everything that is true of one machine.
+ * The card's menu (hold, or ⋮): everything that is true of one machine.
  *
- * Sections expand in place rather than opening further sheets. A bottom sheet
- * stacked on a bottom sheet has no obvious way back on Android, and every
- * action here is two fields and a button.
+ * Sized to fit a phone in landscape without scrolling. Anything that needs more
+ * room (an editor, diagnostics, the forget confirmation) replaces the menu rather
+ * than growing below it, where it would open out of sight.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -369,90 +378,312 @@ fun HostSheet(
     store: HostStore,
     controller: EchoController,
     showTelemetry: Boolean,
+    /** A wake is in flight for this host. */
+    waking: Boolean,
+    onWake: () -> Unit,
+    onConnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var panel by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        // Straight to full height. This activity is locked to landscape, where a
-        // half-expanded sheet is a letterbox: three controls visible and the
-        // rest behind a drag most people do not know is there.
+        // Straight to full height: half-expanded in landscape is a letterbox.
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        // The default (640) wastes the width landscape has and height needs.
+        sheetMaxWidth = 760.dp,
         containerColor = Carbon,
         contentColor = Text,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = Edge) },
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 8.dp, bottom = 6.dp)
+                    .size(width = 32.dp, height = 3.dp)
+                    .background(TextDim.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
+            )
+        },
+    ) {
+        ScrollWithHint(Modifier.weight(1f, fill = false), key = panel) {
+            HostHeader(host, presence)
+            if (showTelemetry && host.fingerprint.isNotBlank()) {
+                Text("FP ${host.fingerprint}", style = Telemetry, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            HorizontalDivider(color = Edge)
+
+            when (panel) {
+                "endpoints" -> SheetPanel("EDIT ENDPOINTS", { panel = "" }) { EndpointEditor(host, store) }
+                "rename" -> SheetPanel("RENAME HOST", { panel = "" }) { RenameEditor(host, store) }
+                "diag" -> SheetPanel("DIAGNOSTICS // PING", { panel = "" }) { DiagnosticsPanel(host) }
+                "forget" -> SheetPanel("FORGET PC", { panel = "" }) {
+                    Text(
+                        "Forgetting deletes the stored identity for this host. Pairing again " +
+                            "means walking to the PC for a new PIN.",
+                        style = Telemetry.copy(color = Amber),
+                    )
+                    ActionRow(
+                        { m -> ActionButton("CANCEL", m, accent = TextDim) { panel = "" } },
+                        { m ->
+                            ActionButton("CONFIRM FORGET", m, accent = Crimson) {
+                                store.forget(host.id)
+                                onDismiss()
+                            }
+                        },
+                    )
+                }
+                else -> {
+                    LaunchModePicker(host, store)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ActionRow(
+                            { m -> ActionButton("CONNECT", m, primary = true, enabled = host.streamable, onClick = onConnect) },
+                            { m ->
+                                ActionButton(
+                                    if (waking) "WAKING… TAP TO RESEND" else "WAKE PC (LAN)", m,
+                                    enabled = host.paired && !host.macAddress.isNullOrBlank(),
+                                    onClick = onWake,
+                                )
+                            },
+                        )
+                        ActionRow(
+                            { m -> ActionButton("EDIT ENDPOINTS", m) { panel = "endpoints" } },
+                            { m -> ActionButton("RENAME HOST", m) { panel = "rename" } },
+                        )
+                        ActionRow(
+                            { m -> ActionButton("DIAGNOSTICS // PING", m) { panel = "diag" } },
+                            // A session outlives the app: a phone that was swiped away
+                            // leaves Nova holding the display with no client left to
+                            // give it back. This needs no session of our own.
+                            { m ->
+                                ActionButton("END SESSION", m, accent = Amber, enabled = host.streamable) {
+                                    controller.releaseHostSession(host)
+                                    onDismiss()
+                                }
+                            },
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        HostInfo(host, Modifier.weight(1f))
+                        ActionButton("FORGET PC", Modifier.width(112.dp), accent = Crimson, quiet = true) { panel = "forget" }
+                    }
+                    RelayWarning(host)
+                }
+            }
+        }
+    }
+}
+
+/** Name, state and last contact on one line. A long name gives way first. */
+@Composable
+private fun HostHeader(host: KnownHost, presence: Presence) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                host.displayName, color = Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Badge(presence.label(), presence.accent())
+        }
+        Text("Last seen ${lastSeen(host.lastSeenMs)}", style = Telemetry, maxLines = 1)
+    }
+}
+
+internal fun lastSeen(atMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (atMs == 0L) return "never"
+    val minutes = ((nowMs - atMs) / 60_000).coerceAtLeast(0)
+    return when {
+        minutes < 1 -> "just now"
+        minutes < 60 -> "$minutes min ago"
+        minutes < 48 * 60 -> "${minutes / 60} h ago"
+        else -> "${minutes / (24 * 60)} days ago"
+    }
+}
+
+/** One of the menu's sub-pages, with its way back. */
+@Composable
+private fun SheetPanel(title: String, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        ActionButton("‹ BACK", Modifier.width(84.dp), accent = TextDim, onClick = onBack)
+        SheetTitle(title)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+}
+
+/** Two equal columns. */
+@Composable
+private fun ActionRow(left: @Composable (Modifier) -> Unit, right: @Composable (Modifier) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        left(Modifier.weight(1f))
+        right(Modifier.weight(1f))
+    }
+}
+
+/**
+ * The menu's button: 38 dp, where Material's outlined button reserves 48.
+ * [primary] is filled; [quiet] drops the tint for something rarely wanted.
+ */
+@Composable
+internal fun ActionButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    accent: Color = Ion,
+    primary: Boolean = false,
+    quiet: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(4.dp)
+    val ground = when {
+        !enabled || quiet -> Color.Transparent
+        primary -> accent
+        else -> accent.copy(alpha = 0.06f)
+    }
+    Box(
+        modifier
+            .height(38.dp)
+            .clip(shape)
+            .background(ground)
+            .border(1.dp, if (enabled) accent.copy(alpha = if (quiet) 0.4f else 0.55f) else Edge, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            style = TelemetryStrong.copy(
+                color = when {
+                    !enabled -> TextDim.copy(alpha = 0.6f)
+                    primary -> Void
+                    else -> accent
+                },
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * A scrolling column that says so: while there is more below, its bottom edge
+ * fades out, and a thin bar shows the position. Neither is drawn when it all fits.
+ */
+@Composable
+private fun ScrollWithHint(modifier: Modifier, key: Any, content: @Composable ColumnScope.() -> Unit) {
+    val scroll = remember(key) { ScrollState(0) }
+    Box(
+        modifier.drawWithContent {
+            drawContent()
+            if (scroll.maxValue == 0 || scroll.maxValue == Int.MAX_VALUE) return@drawWithContent
+            if (scroll.canScrollForward) {
+                val fade = 36.dp.toPx()
+                drawRect(
+                    Brush.verticalGradient(listOf(Carbon.copy(alpha = 0f), Carbon), size.height - fade, size.height),
+                    topLeft = Offset(0f, size.height - fade),
+                    size = Size(size.width, fade),
+                )
+            }
+            val bar = size.height * size.height / (size.height + scroll.maxValue)
+            drawRoundRect(
+                Ion.copy(alpha = 0.45f),
+                topLeft = Offset(size.width - 7.dp.toPx(), (size.height - bar) * scroll.value / scroll.maxValue),
+                size = Size(3.dp.toPx(), bar),
+                cornerRadius = CornerRadius(2.dp.toPx()),
+            )
+        }
     ) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .verticalScroll(scroll)
+                .padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            content = content,
+        )
+    }
+}
+
+/** What a tap on the card opens into. Remembered per host. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LaunchModePicker(host: KnownHost, store: HostStore) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(host.displayName, color = Text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                Badge(presence.label(), presence.accent())
-            }
-            if (showTelemetry && host.fingerprint.isNotBlank()) {
-                Text("FP ${host.fingerprint}", style = Telemetry)
-            }
-
-            HorizontalDivider(color = Edge)
-
-            SheetButton("EDIT ENDPOINTS") { panel = if (panel == "endpoints") "" else "endpoints" }
-            if (panel == "endpoints") EndpointEditor(host, store)
-
-            SheetButton("RENAME HOST") { panel = if (panel == "rename") "" else "rename" }
-            if (panel == "rename") RenameEditor(host, store)
-
-            SheetButton("DIAGNOSTICS // PING") { panel = if (panel == "diag") "" else "diag" }
-            if (panel == "diag") DiagnosticsPanel(host)
-
-            // Host-scoped and genuinely needed: a session outlives the app, so a
-            // phone that was swiped away leaves Nova holding the display for the
-            // grace period with no client left to ask for it back. It needs an
-            // authenticated tunnel and nothing else — no media socket, no keys,
-            // no grant — which is why it works with no session of our own.
-            SheetButton("END SESSION ON HOST", accent = Amber, enabled = host.streamable) {
-                controller.releaseHostSession(host)
-                onDismiss()
-            }
-
-            HorizontalDivider(color = Edge)
-
-            if (panel == "forget") {
-                Text(
-                    "Forgetting deletes the stored identity for this host. Pairing again " +
-                        "means walking to the PC for a new PIN.",
-                    style = Telemetry.copy(color = Amber),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(Modifier.weight(1f)) {
-                        SheetButton("CONFIRM FORGET", accent = Crimson) {
-                            store.forget(host.id)
-                            onDismiss()
-                        }
-                    }
-                    Box(Modifier.weight(1f)) { SheetButton("CANCEL", accent = TextDim) { panel = "" } }
+            LaunchMode.entries.forEach { mode ->
+                ChoiceChip(mode.label, selected = host.launchMode == mode) {
+                    store.update(host.id) { it.copy(launchAppId = mode.appId) }
                 }
-            } else {
-                SheetButton("FORGET / UNPAIR", accent = Crimson) { panel = "forget" }
             }
-
-            // Kept out of the way at the bottom: useful, never the point.
-            Text(
-                "Last seen " + if (host.lastSeenMs == 0L) "never"
-                else "${(System.currentTimeMillis() - host.lastSeenMs) / 60_000} min ago",
-                style = Telemetry,
-            )
         }
-    }}
+        Text("Opens when you tap the card. Mirror shows the PC's own monitor.", style = Telemetry)
+    }
+}
+
+/** The routes this phone holds for the host, in the order a tap tries them. */
+@Composable
+private fun HostInfo(host: KnownHost, modifier: Modifier = Modifier) {
+    val relay = Probe.relayEndpoint(host.relayUrl)
+    Column(
+        modifier
+            .background(Void, RoundedCornerShape(4.dp))
+            .border(1.dp, Edge, RoundedCornerShape(4.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        InfoLine("LAN", host.lanAddress?.let { "$it:${host.port}" })
+        InfoLine("WAN / RELAY", relay?.let { "${it.first}:${it.second}" })
+        host.wanEndpoint?.let { InfoLine("WAN MANUAL", it) }
+        InfoLine("MAC", host.macAddress, unknown = "learned on the PC's own network")
+    }
+}
+
+@Composable
+private fun InfoLine(label: String, value: String?, unknown: String = "not known") {
+    Row {
+        Text(label, style = Telemetry, modifier = Modifier.width(96.dp), maxLines = 1)
+        Text(
+            value ?: unknown,
+            style = if (value != null) Telemetry.copy(color = Text) else Telemetry,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * The URL is learned from the PC over mDNS, so a private one can only be replaced
+ * at home. Saying so here beats a timeout on cellular.
+ */
+@Composable
+private fun RelayWarning(host: KnownHost) {
+    val relay = Probe.relayEndpoint(host.relayUrl) ?: return
+    if (!isPrivateAddress(relay.first)) return
+    Text(
+        "That relay address only works at home. Open Echo on the home Wi-Fi while " +
+            "the PC is on to pick up its public address.",
+        style = Telemetry.copy(color = Amber),
+    )
+}
+
+/** An IPv4 literal nobody outside the local network can dial. Names are not judged. */
+internal fun isPrivateAddress(host: String): Boolean {
+    val parts = host.split('.').map { it.toIntOrNull() ?: return false }
+    if (parts.size != 4) return false
+    val (a, b) = parts
+    return a == 10 || a == 127 || (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
+        (a == 169 && b == 254) || (a == 100 && b in 64..127)
+}
 
 @Composable
 private fun EndpointEditor(host: KnownHost, store: HostStore) {

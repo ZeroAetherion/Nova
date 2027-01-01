@@ -91,7 +91,9 @@ object EchoNative {
     /** [a]=Windows virtual-key code, [b]=1 down / 0 up, [c]=modifier mask. */
     const val INPUT_KEY = 5
     /**
-     * Release every modifier and mouse button. No arguments.
+     * Release every modifier, and the mouse buttons in [a] (bit n-1 = button n).
+     * Only buttons really held: a button-up with no down is a click-like event
+     * to whatever is under the host's cursor.
      *
      * Send whenever input stops mid-gesture — backgrounding, toggling input
      * off, ending a session — or the host is left with a key held down.

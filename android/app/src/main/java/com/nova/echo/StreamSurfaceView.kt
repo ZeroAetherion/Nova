@@ -1,6 +1,7 @@
 package com.nova.echo
 
 import android.content.Context
+import android.graphics.RectF
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
@@ -88,6 +89,32 @@ class StreamSurfaceView(context: Context) : SurfaceView(context), InputManager.I
      */
     var absoluteTouch: Boolean = false
 
+    /**
+     * Whether Echo's in-stream menu is open. While it is, nothing on this view
+     * reaches the host: a tap beside the panel is a tap at the menu, not the PC.
+     */
+    var overlayOpen: Boolean = false
+        set(value) {
+            if (field == value) return
+            // Before the gate closes, so anything held is let go; and the touch
+            // in progress stays ours even if the menu shuts before it lifts.
+            if (value) {
+                releaseAllTouchInput()
+                gestureBlocked = true
+            }
+            field = value
+        }
+
+    /**
+     * Where Echo's own ☰ button is, in window coordinates, or null when it is
+     * not drawn. Presses starting here belong to the button.
+     *
+     * Compose does keep a finger on the button away from this view, but not a
+     * physical mouse: its BUTTON_PRESS is a generic motion event, which goes to
+     * the view under the pointer whatever Compose has drawn on top.
+     */
+    var menuButtonBounds: RectF? = null
+
     /** Reports whether pointer capture is actually held — not merely requested. */
     var onCaptureChanged: ((Boolean) -> Unit)? = null
 
@@ -135,6 +162,13 @@ class StreamSurfaceView(context: Context) : SurfaceView(context), InputManager.I
     private val dragSlop = ViewConfiguration.get(context).scaledTouchSlop
     /** True once the three-finger gesture has already acted on this touch stream. */
     private var gestureConsumed = false
+
+    // ── Touches that may belong to Android or to Echo's own UI ──────────────
+    /** This touch stream never reaches the host. Latched until the next DOWN. */
+    private var gestureBlocked = false
+    /** This touch stream began in a system-gesture edge. See [handleEdgeTouch]. */
+    private var gestureFromEdge = false
+    private val windowOffset = IntArray(2)
 
     // ── Deferred press ──────────────────────────────────────────────────────
     // The state trap that keeps a three-finger keyboard gesture from clicking
@@ -581,7 +615,9 @@ class StreamSurfaceView(context: Context) : SurfaceView(context), InputManager.I
         }
 
         when (event.actionMasked) {
-            MotionEvent.ACTION_BUTTON_PRESS -> buttonOf(event)?.let { c.mouseButton(it, true) }
+            MotionEvent.ACTION_BUTTON_PRESS ->
+                // A captured mouse has no on-screen position to compare.
+                if (captured || !onMenuButton(event)) buttonOf(event)?.let { c.mouseButton(it, true) }
             MotionEvent.ACTION_BUTTON_RELEASE -> buttonOf(event)?.let { c.mouseButton(it, false) }
             MotionEvent.ACTION_SCROLL -> {
                 // Android reports notches as a float; Windows wants WHEEL_DELTA.
@@ -759,6 +795,15 @@ class StreamSurfaceView(context: Context) : SurfaceView(context), InputManager.I
             return super.onTouchEvent(event)
         }
 
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            gestureBlocked = onMenuButton(event)
+            gestureFromEdge = inSystemGestureEdge(event.x, event.y)
+        }
+        if ((absoluteTouch || touchAsPointer) && (gestureBlocked || gestureFromEdge)) {
+            if (!gestureBlocked) handleEdgeTouch(event, c)
+            return true
+        }
+
         // Absolute touch outranks the pointer mode: it is the more specific
         // answer to the same question, and running both would put a mouse click
         // and a touch contact on the host for one finger.
@@ -766,6 +811,72 @@ class StreamSurfaceView(context: Context) : SurfaceView(context), InputManager.I
             absoluteTouch -> { handleAbsoluteTouch(event, c); true }
             touchAsPointer -> { handlePointerTouch(event, c); true }
             else -> super.onTouchEvent(event)
+        }
+    }
+
+    // ── Edges and Echo's own controls ───────────────────────────────────────
+
+    /** Whether [event] is on the ☰ button, with a margin for a finger's width. */
+    private fun onMenuButton(event: MotionEvent): Boolean {
+        val bounds = menuButtonBounds ?: return false
+        getLocationInWindow(windowOffset)
+        val x = event.x + windowOffset[0]
+        val y = event.y + windowOffset[1]
+        return x >= bounds.left - dragSlop && x <= bounds.right + dragSlop &&
+            y >= bounds.top - dragSlop && y <= bounds.bottom + dragSlop
+    }
+
+    /** Whether a point lies where Android starts back, home and shade swipes. */
+    private fun inSystemGestureEdge(x: Float, y: Float): Boolean {
+        val insets = rootWindowInsets ?: return false
+        val edge = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                insets.getInsets(WindowInsets.Type.systemGestures())
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                @Suppress("DEPRECATION")
+                insets.systemGestureInsets
+            }
+            else -> return false
+        }
+        getLocationInWindow(windowOffset)
+        val wx = x + windowOffset[0]
+        val wy = y + windowOffset[1]
+        return wx < edge.left || wx >= rootView.width - edge.right ||
+            wy < edge.top || wy >= rootView.height - edge.bottom
+    }
+
+    /**
+     * A touch that began in a system-gesture edge: nothing is sent unless it
+     * turns out to be a plain tap.
+     *
+     * A back swipe looks like a press for its first 60+ ms, and Android only
+     * sends ACTION_CANCEL once it has recognised the swipe, after the deferred
+     * press has already gone out. So no timer here: the whole touch is withheld,
+     * any travel or second finger makes it Android's for good, and only a lift
+     * without movement is delivered, as one complete tap. Refusing taps too
+     * would put the host's taskbar and close buttons, which live in exactly
+     * these bands, out of reach.
+     */
+    private fun handleEdgeTouch(event: MotionEvent, c: EchoController) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pressX = event.x
+                pressY = event.y
+            }
+            MotionEvent.ACTION_UP -> {
+                if (travelledPastSlop(event)) return
+                if (absoluteTouch) {
+                    val id = event.getPointerId(0)
+                    sendContact(c, id, EchoNative.TOUCH_DOWN, pressX, pressY)
+                    sendContact(c, id, EchoNative.TOUCH_UP, pressX, pressY)
+                } else {
+                    sendTouchAsPointer(pressX, pressY, c)
+                    c.mouseButton(BUTTON_LEFT, true)
+                    c.mouseButton(BUTTON_LEFT, false)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> if (travelledPastSlop(event)) gestureBlocked = true
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> gestureBlocked = true
         }
     }
 
@@ -1427,7 +1538,7 @@ class StreamSurfaceView(context: Context) : SurfaceView(context), InputManager.I
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
-    private fun active(): EchoController? = if (inputEnabled) controller else null
+    private fun active(): EchoController? = if (inputEnabled && !overlayOpen) controller else null
 
     private fun sendAbsolute(event: MotionEvent, c: EchoController) =
         sendAbsoluteAt(event.x, event.y, c)

@@ -56,6 +56,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Installs beside the Play build instead of replacing it: its own
+            // package, data, identity and launcher label ("Echo Debug", from
+            // src/debug/res). It therefore pairs with Nova as a separate device.
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             if (releaseStoreFile != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false

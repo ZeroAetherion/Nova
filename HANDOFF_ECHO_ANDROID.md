@@ -710,9 +710,10 @@ Three layers, each small:
      `KEY_COLOR_RANGE=FULL` — matching the shim's HEVC HDR VUI (full range, not
      limited). No `KEY_PROFILE` (decoder selection already filters on 10-bit).
      `canCarry` compares `hdr`, so a handover across an SDR↔HDR change rebuilds.
-   - **No window-level change.** The decoder tags its output buffers' dataspace
-     and SurfaceFlinger switches the panel to HDR for that SurfaceView layer;
-     `Window.colorMode = HDR` is for HDR *UI* rendering and is not needed.
+   - The decoder tags its output buffers' dataspace and SurfaceFlinger switches
+     the panel to HDR for that SurfaceView layer. Since 2027-01-01 the window is
+     also in `COLOR_MODE_HDR` while an HDR stream is up, and the range is
+     negotiated rather than always FULL (see the last section).
    - Logcat `EchoVideo`: `decoder started: … HDR10`, then on the first output
      format `HDR10 output: transfer=6 standard=6 range=1 static-info=true`
      (6 = ST 2084 / BT.2020). That line is what the display acts on.
@@ -749,3 +750,91 @@ the browse and the relay probe until the host is `onLan` or relay-registered
 requirement). A second burst goes out at 20 s; a second tap re-sends without
 restarting the clock. Hosts seen only before this build have no MAC until they
 are seen awake once, and keep the old tap behaviour until then.
+
+## Echo Debug: washed-out HDR, stray clicks, WAN, card UX (2027-01-01)
+
+Branch `fix/android-hdr-touch-wol`. The debug build type is a separate app
+(`com.origin1985.echo.debug`, "Echo Debug") that installs beside the Play build
+and pairs as its own device.
+
+- **HDR10 washed out full-screen, right in Recents. FIXED by the FP16 path (see the
+  update below); what follows is the first theory, which was wrong.** The
+  operator proved it is the Pixel's hardware overlay: "Disable HW overlays"
+  fixes the picture. Working theory, not proven: the overlay mishandles
+  FULL-range PQ, which HDR10 video never uses. Echo now asks for
+  `hdr_range: "limited"` in `start_session`, and the decoder's
+  `KEY_COLOR_RANGE` follows what the grant says. An older host grants nothing
+  and the stream stays full range. Xbox and Moonlight are unchanged (full).
+  Logcat `EchoVideo`: `decoder output: color-range=…` (2 = limited, 1 = full) and
+  `surface path: …`. An app cannot read whether a layer was composed by the
+  overlay or the GPU; `adb shell dumpsys SurfaceFlinger` shows DEVICE or CLIENT.
+  **If it is still washed out with range 2,** the theory is wrong: render through
+  GLES (decoder -> external texture -> RGBA1010102 BT2020_PQ surface).
+- **Menu / back swipe clicked the PC. FIXED, confirmed on the phone.**
+  `releaseAllInput` sent an UP for all five mouse buttons, held or not; Windows
+  acts on orphan ups. It now releases only held buttons (`input::release_held`).
+  Also: a touch starting in a system-gesture edge is sent only if it ends as a
+  tap without travel; the view sends nothing while the menu is open; a physical
+  mouse press on the menu button stays local. Xbox still calls `release_all`.
+- **Cards: tap connects** in the card's launch mode (remembered per host,
+  default Virtual Desktop, app 5). Hold or the three-dot button opens the sheet:
+  Wake PC, Launch Mode, Host Info (LAN and WAN / relay address), Forget PC. There
+  is no double-tap, because listening for one delays every tap ~300 ms. WoL is
+  never what a tap does: away from home every host looks offline.
+- **WAN without typing an address.** When UPnP fails, the host advertises the
+  public IP it learned from STUN, and re-registers when it changes. The phone
+  stores it from mDNS, so it must see the host on the LAN once, and again
+  after an ISP address change. Connect order: LAN, then relay and hole punch.
+  The router must still forward TCP 8443 and UDP 47998.
+
+### Update, same day: limited range did NOT fix the washout; the pixel format does
+
+The FULL-range theory above was wrong: limited range washed out just the same
+(operator test). Measured on the Pixel 9 Pro XL, Android 17, with an HDR10 test
+clip and `dumpsys SurfaceFlinger`, overlays enabled:
+
+| Full-screen layer | Composition |
+|---|---|
+| decoder YUV, limited or full range | DEVICE (washed out) |
+| GPU-drawn RGBA1010102, BT.2020 PQ | DEVICE |
+| decoder YUV + identity `DisplayLuts` | CLIENT, but the system's tone mapping is bypassed: far too dark |
+| RGBA1010102 tagged BT.709 or Adobe RGB PQ | CLIENT, gamut clipped |
+| no `COMPOSER_OVERLAY` usage; mirrored transforms | DEVICE |
+| **GPU-drawn RGBA_FP16, BT.2020 PQ** | **CLIENT, colours match the system's GPU path to +-1/255** |
+
+`HdrGpuRenderer` is the last row, used for HDR10 on Google Tensor only
+(`wanted`); every other device and every SDR stream keeps the direct path. If it
+cannot open, the player falls back to the direct path. Compare colours with
+`adb exec-out screencap --preserve-display-colors -p`: a plain `screencap` tone
+maps to SDR and hides the difference. The Mali sampler returns 10-bit samples as
+code / 1020.
+
+Live stream: CLIENT, also after background/resume; 60 and 120 fps sustained with a
+test clip. Signed off by the operator on the Pixel (2027-01-01), with the host
+card sheet and the in-stream menu.
+
+**STOP keeps the session on purpose (operator decision, 2027-01-01).** After STOP
+the PC may hold the virtual display for the grace period (10 minutes) so a user can
+reconnect where they left off; END SESSION on the host card tears it down now. The
+log line `could not stop the session cleanly: ... driver has stopped` is that case.
+Do not "fix" it in echo-client.
+
+**When the GPU path cannot be used, HDR10 decodes straight to the SurfaceView.**
+Tested on the Pixel with injected faults during live HDR10 streams, one process
+throughout: no FP16 config, a failure after the window opened, a GPU that answers
+late, and a failure mid-stream (the decoder rebuilds once, on the direct path,
+`gpuRefused`). Rules in `HdrGpuRenderer`: all GL setup happens on a surfaceless
+context before the window is opened, because no decoder can use a Surface that EGL
+holds; no client-side vertex buffer, because Android's bindings do not keep it
+alive; Mali only, because the /1020 sampler scale was not measured on Tensor G5's
+PowerVR GPU. G5 and every non-Tensor phone use the direct path.
+
+**In-stream menu: `StreamMenu.kt`.** Two columns from 500 dp, stacked below that.
+Touch is one choice (`TouchMode`: off, pointer, 1:1); game capture is a separate
+switch, because it concerns a physical mouse. The latency figures it used to show
+are logged as `EchoMenu` each time it opens; only the round trip is on screen.
+
+**A second MainActivity blacked out the stream. FIXED.** The ongoing notification
+started a second instance; the first one's `surfaceDestroyed` then cleared the new
+Surface ("no surface to decode onto"). The Activity is `singleTop`, and
+`surfaceDestroyed` clears only its own Surface.

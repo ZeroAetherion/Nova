@@ -66,6 +66,7 @@
              across the rotation that happens when a stream starts or ends. -->
         <activity
             android:name=".MainActivity"
+            android:launchMode="singleTop"
             android:exported="true"
             android:resizeableActivity="true"
             android:preferMinimalPostProcessing="true"

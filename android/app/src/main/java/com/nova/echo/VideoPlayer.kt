@@ -10,6 +10,8 @@ import android.os.Build
 import android.util.Log
 import android.view.Display
 import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.concurrent.thread
 
 /**
@@ -96,13 +98,19 @@ class VideoPlayer(
     private val fps: Int,
     codec: String,
     /**
-     * Whether the host GRANTED HDR10 — HEVC Main10, BT.2020, SMPTE ST 2084, full
-     * range, with mastering-display and content-light SEI on every IDR. Read
+     * Whether the host GRANTED HDR10 — HEVC Main10, BT.2020, SMPTE ST 2084,
+     * with mastering-display and content-light SEI on every IDR. Read
      * from the grant, never from the request: the host declines HDR for codecs
      * it cannot encode it in, and a PQ-configured decoder over an SDR stream
      * shows a washed-out picture with no error anywhere.
      */
     private val hdr: Boolean,
+    /**
+     * Whether the host granted that HDR10 in LIMITED range. Echo asks for it
+     * (see [EchoController.connect]); a host that predates the option answers
+     * full, and the decoder is tagged with whatever was granted.
+     */
+    private val hdrLimited: Boolean,
     private val onError: (String) -> Unit,
 ) {
     /** Guards [codecInstance] against a surface swap racing start/stop. */
@@ -111,6 +119,10 @@ class VideoPlayer(
     private val mime = mimeFor(codec)
 
     private var codecInstance: MediaCodec? = null
+    /** HDR10 on a Pixel goes through the GPU. Null everywhere else. See [HdrGpuRenderer]. */
+    private var gpu: HdrGpuRenderer? = null
+    /** The GPU path failed once. This player then decodes straight to the screen. */
+    @Volatile private var gpuRefused = false
     private var feeder: Thread? = null
     private var renderer: Thread? = null
     @Volatile private var running = false
@@ -152,7 +164,7 @@ class VideoPlayer(
      * because a mismatch would mean this decoder is draining a session that no
      * longer exists, which is a wedge rather than a glitch.
      */
-    fun canCarry(handle: Long, width: Int, height: Int, fps: Int, codec: String, hdr: Boolean): Boolean {
+    fun canCarry(handle: Long, width: Int, height: Int, fps: Int, codec: String, hdr: Boolean, hdrLimited: Boolean): Boolean {
         if (failed) return false
         if (synchronized(lock) { codecInstance } == null) return false
         return handle == this.handle &&
@@ -160,7 +172,8 @@ class VideoPlayer(
             height == this.height &&
             fps == this.fps &&
             mimeFor(codec) == this.mime &&
-            hdr == this.hdr
+            hdr == this.hdr &&
+            hdrLimited == this.hdrLimited
     }
 
     fun start() {
@@ -178,7 +191,11 @@ class VideoPlayer(
         feeder = thread(name = "echo-feeder") { feedLoop(c) }
         renderer = thread(name = "echo-render") { renderLoop(c) }
         Log.i(TAG, "decoder started: ${c.name} $mime ${width}x$height @${fps}fps" +
-                   if (hdr) " HDR10" else "")
+                   if (hdr) " HDR10 (host range: ${if (hdrLimited) "limited" else "full"})" else "")
+        // Overlay (DEVICE) or GPU (CLIENT) is SurfaceFlinger's decision and no app
+        // API reports it: `adb shell dumpsys SurfaceFlinger` does.
+        Log.i(TAG, "surface path: MediaCodec -> " +
+            (if (gpu != null) "GPU (RGBA_FP16 BT.2020 PQ) -> " else "") + "SurfaceView -> SurfaceFlinger")
     }
 
     private fun createCodec(target: Surface): MediaCodec? {
@@ -193,14 +210,14 @@ class VideoPlayer(
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
 
         // HDR10: say what the host's VUI says (shim.cpp, the HEVC HDR block) —
-        // BT.2020 primaries, PQ transfer, FULL range. The bitstream carries the
+        // BT.2020 primaries, PQ transfer, the granted range. The bitstream carries the
         // same values and a conforming decoder reads them from the SPS, but
         // these keys are what the codec reports and tags its output buffers
         // with until it has parsed one, and a decoder that trusts the format
         // over the VUI would otherwise tag the first frames limited-range SDR.
         // That tag — the buffer's dataspace — is what makes SurfaceFlinger
-        // switch the panel into HDR for this layer; nothing at the window level
-        // is needed for video on a SurfaceView.
+        // switch the panel into HDR for this layer. MainActivity additionally
+        // puts the window in COLOR_MODE_HDR while an HDR stream is up.
         //
         // No KEY_PROFILE: for a decoder it only steers codec selection, which
         // [findHardwareDecoder] already does by inspecting profiles itself, and
@@ -209,7 +226,15 @@ class VideoPlayer(
         if (hdr) {
             format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
             format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+            format.setInteger(
+                MediaFormat.KEY_COLOR_RANGE,
+                if (hdrLimited) MediaFormat.COLOR_RANGE_LIMITED else MediaFormat.COLOR_RANGE_FULL,
+            )
+            // Mastering metadata from the first frame. The host's SEI carries
+            // the real values on every IDR and replaces these once parsed; until
+            // then, or on a decoder that never surfaces the SEI, the display's
+            // tone mapper would be working from its own generic defaults.
+            format.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, hdrStaticInfo())
         }
 
         // Ask for a HARDWARE decoder by name rather than taking whatever
@@ -255,13 +280,53 @@ class VideoPlayer(
             Log.w(TAG, "no HARDWARE decoder for $mime ${width}x${height}@${fps}fps, " +
                        "but a software one claims it — falling back to the platform default")
         }
-        val codec = hardware?.let { openCodec(it, format, target) }
-            ?: openCodec(null, format, target)
+        if (hdr && HdrGpuRenderer.wanted && !gpuRefused) {
+            gpu = HdrGpuRenderer.open(target, width, height, hdrLimited) {
+                gpuRefused = true
+                fail(it)
+            }
+            // Asking again on every return to the app would only repeat the answer.
+            if (gpu == null && target.isValid) gpuRefused = true
+        }
+        fun open(out: Surface) = hardware?.let { openCodec(it, format, out) }
+            ?: openCodec(null, format, out)
+        var codec = open(gpu?.input ?: target)
+        if (codec == null && gpu != null) {
+            Log.w(TAG, "no decoder accepts the HDR GPU renderer - decoding straight to the screen")
+            gpu?.release()
+            gpu = null
+            gpuRefused = true
+            codec = open(target)
+        }
         if (codec == null) {
             onError("decoder for $mime at ${width}x${height}@${fps}fps: no usable decoder")
         }
         return codec
     }
+
+    /**
+     * The host's default mastering metadata in the layout Android wants
+     * (CTA-861.3 static metadata type 1: a zero byte, then twelve LE u16s).
+     *
+     * Mirrors shim.cpp `BuildHdrMetadata` and nova.toml `[hdr]`'s defaults. Note
+     * the order is R, G, B here and G, B, R in the HEVC SEI, and that maximum
+     * luminance is whole nits while minimum is 0.0001 nit.
+     */
+    private fun hdrStaticInfo(): ByteBuffer =
+        ByteBuffer.allocateDirect(25).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(0)
+            for (v in intArrayOf(
+                35400, 14600, // R  (BT.2020, units of 0.00002)
+                8500, 39850,  // G
+                6550, 2300,   // B
+                15635, 16450, // D65 white
+                1000,         // mastering max, nits
+                500,          // mastering min, 0.0001 nit
+                1000,         // MaxCLL
+                400,          // MaxFALL
+            )) putShort(v.toShort())
+            flip()
+        }
 
     /**
      * Open one decoder, by name or by MIME, returning null if it refuses.
@@ -353,6 +418,12 @@ class VideoPlayer(
         // arrived is the one to build against.
         if (c == null) {
             rebuild("a surface arrived with no decoder attached")
+            return
+        }
+        gpu?.let {
+            // The decoder draws into the renderer, so only the renderer moves and
+            // the reference chain is untouched: no keyframe needed.
+            it.retarget(next)
             return
         }
         try {
@@ -562,7 +633,7 @@ class VideoPlayer(
         failed = false
         feeder = thread(name = "echo-feeder") { feedLoop(c) }
         renderer = thread(name = "echo-render") { renderLoop(c) }
-        Log.i(TAG, "decoder rebuilt after: $why")
+        Log.i(TAG, "decoder rebuilt after: $why" + if (gpu != null) " (GPU path)" else " (direct path)")
         // A fresh decoder holds no reference frames at all, so this is not
         // belt-and-braces here — nothing it receives is decodable until an IDR.
         requestKeyframe()
@@ -658,14 +729,19 @@ class VideoPlayer(
                     // The line that answers "is it really HDR": what the
                     // decoder TAGS its output with, which is what the display
                     // acts on. transfer=6 is ST 2084 (PQ), standard=6 BT.2020,
-                    // range=1 full; `hdr-static-info` present means it parsed
-                    // the host's mastering-display SEI.
-                    if (hdr) {
-                        fun key(k: String) = if (f.containsKey(k)) f.getInteger(k).toString() else "-"
-                        Log.i(TAG, "HDR10 output: transfer=${key(MediaFormat.KEY_COLOR_TRANSFER)} " +
-                                   "standard=${key(MediaFormat.KEY_COLOR_STANDARD)} " +
-                                   "range=${key(MediaFormat.KEY_COLOR_RANGE)} " +
-                                   "static-info=${f.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)}")
+                    // range=1 full, 2 limited; `hdr-static-info` present means it
+                    // parsed the host's mastering-display SEI.
+                    fun key(k: String) = if (f.containsKey(k)) f.getInteger(k).toString() else "-"
+                    Log.i(TAG, "decoder output: color-range=${key(MediaFormat.KEY_COLOR_RANGE)} " +
+                               "color-standard=${key(MediaFormat.KEY_COLOR_STANDARD)} " +
+                               "color-transfer=${key(MediaFormat.KEY_COLOR_TRANSFER)} " +
+                               "hdr-static-info=${f.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)}")
+                    if (hdr && f.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                        val want = if (hdrLimited) MediaFormat.COLOR_RANGE_LIMITED
+                                   else MediaFormat.COLOR_RANGE_FULL
+                        val got = f.getInteger(MediaFormat.KEY_COLOR_RANGE)
+                        if (got != want) Log.w(TAG, "the decoder tags its output range $got but " +
+                            "the host encodes range $want - the picture will be washed out or crushed")
                     }
                 }
             }
@@ -686,6 +762,9 @@ class VideoPlayer(
             runCatching { it.stop() }
             runCatching { it.release() }
         }
+        // After the codec, which was drawing into it.
+        gpu?.release()
+        gpu = null
     }
 
     fun stop() {
