@@ -569,6 +569,7 @@ fn negotiated_to_configure_start(n: &session_negotiate::NegotiatedParams) -> ipc
         // last-sent index + 1) on every ConfigureStart it puts on the pipe,
         // including this initial one. See ipc::ConfigureStart::start_frame_index.
         start_frame_index: 1,
+        hdr_limited: false, // GameStream's HDR stays full range
         echo_session: false, // negotiated over RTSP: a GameStream client
     }
 }
@@ -731,11 +732,6 @@ pub async fn start_master_network() -> MasterHandles {
     // `echo::discovery::spawn`.
     spawn_upnp(&cfg);
 
-    // The Echo record — a second service type on the same daemon, for Echo
-    // clients rather than Moonlight ones. Registered on a task because it must
-    // wait for the pairing certificate AND for an address; see `echo::discovery`.
-    echo::discovery::spawn(&mdns, &cfg.echo);
-
     let rtp_sender = Arc::new(Mutex::new(
         rtp::RtpSender::bind_retrying(ECHO_MEDIA_PORT)
             .await
@@ -818,6 +814,13 @@ pub async fn start_master_network() -> MasterHandles {
             servers: echo::wan::DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
         }),
     );
+    // The Echo record — a second service type on the same mDNS daemon, for Echo
+    // clients rather than Moonlight ones. After the gatherer because STUN is how
+    // it learns the public address on a router without UPnP.
+    echo::discovery::spawn(&mdns, &cfg.echo, relay_configured.then(|| echo::discovery::PublicAddress {
+        candidates: wan_candidates.clone(),
+        changes: gather.changes(),
+    }));
     let echo_sessions: Option<Arc<echo::session::SessionManager>> =
         Some(Arc::new(echo::session::SessionManager::new(
             Arc::new(echo::session::WorkerMediaPlane::new(
@@ -2306,6 +2309,7 @@ fn apply_configure_start(
     // Before anything below can re-init the encoder: InitEncoder reads these.
     encoder::set_intra_refresh_allowed(cs.echo_session && cfg.echo.intra_refresh);
     encoder::set_ltr_allowed(!cs.echo_session || cfg.echo.long_term_refs);
+    encoder::set_hdr_limited_range(cs.hdr_limited);
     STILL_KEYFRAME_SESSION.store(
         cs.echo_session && cfg.echo.still_keyframe,
         std::sync::atomic::Ordering::Relaxed,
@@ -2533,7 +2537,9 @@ fn apply_configure_start(
     let vdd_hdr_possible = !defer_for_secure
         && vd.active_device_name().is_some()
         && (cfg.stream.enable_hdr || vd.is_advanced_color_supported());
-    if cs.hdr_confirmed && enc.config.codec == encoder::Codec::Hevc && !enc.config.is_hdr {
+    if cs.hdr_confirmed && enc.config.codec == encoder::Codec::Hevc
+        && (!enc.config.is_hdr || encoder::hdr_range_stale())
+    {
         if vdd_hdr_possible {
             println!("🎨 HEVC Main10/HDR10 encoder active (VDD switching to FP16 mode)");
             let _ = vd.set_active_display_hdr(true);
@@ -5067,7 +5073,7 @@ pub async fn run() -> Result<()> {
     // The Echo record — a second service type on the same daemon, for Echo
     // clients rather than Moonlight ones. Registered on a task because it must
     // wait for the pairing certificate; see `echo::discovery`.
-    echo::discovery::spawn(&mdns, &cfg.echo);
+    echo::discovery::spawn(&mdns, &cfg.echo, None);
 
     // Bind to the GameStream video port (47998) so RTP packets arrive from the
     // port advertised in the RTSP SETUP response — Moonlight validates the source port.

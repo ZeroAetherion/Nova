@@ -162,6 +162,9 @@ pub enum Event {
         fps: u64,
         codec: String,
         hdr: bool,
+        /// HDR10 pixels are limited (studio) range. False for a host that
+        /// predates the field: those always encoded full range.
+        hdr_limited: bool,
         bitrate_kbps: u64,
     },
     /// The host declined — most often the anti-hijack gate doing its job while
@@ -257,7 +260,7 @@ impl Event {
                 "protocol_version": protocol_version,
                 "device_name": device_name,
             }),
-            Event::Granted { session_id, width, height, fps, codec, hdr, bitrate_kbps } => json!({
+            Event::Granted { session_id, width, height, fps, codec, hdr, hdr_limited, bitrate_kbps } => json!({
                 "type": "granted",
                 "session_id": session_id,
                 "width": width,
@@ -265,6 +268,7 @@ impl Event {
                 "fps": fps,
                 "codec": codec,
                 "hdr": hdr,
+                "hdr_range": if *hdr_limited { "limited" } else { "full" },
                 "bitrate_kbps": bitrate_kbps,
             }),
             Event::Refused { reason } => json!({"type": "refused", "reason": reason}),
@@ -342,6 +346,12 @@ pub const DEFAULT_CONTROL_PORT: u16 = 48011;
 
 /// Budget for the LAN control dial when a caller does not choose one.
 pub const DEFAULT_LAN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Budget for dialling the relay: TCP connect plus the TLS handshake.
+///
+/// Without one, a relay on a private address dialled from cellular waits out
+/// the OS's own SYN timeout (over two minutes) before the user is told why.
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long to blast on a LAN rendezvous before giving up.
 ///
@@ -517,9 +527,14 @@ pub struct StreamOptions {
     /// spent a session looking broken while the host was correct.
     ///
     /// Note the range asymmetry it commits to: Nova encodes SDR at LIMITED
-    /// range and HDR at FULL range (`videoFullRangeFlag = is_hdr ? 1 : 0`), so
-    /// turning this on changes the conversion, not just the transfer curve.
+    /// range and HDR at FULL range unless [`Self::hdr_limited`] asks otherwise,
+    /// so turning this on changes the conversion, not just the transfer curve.
     pub hdr: bool,
+    /// Ask for HDR10 in limited range, the form every broadcast and streaming
+    /// HDR10 video uses. Android sets it: its stream goes to the display
+    /// hardware as an overlay, whose HDR path is built for that form. The grant
+    /// says whether the host agreed; an older host ignores it.
+    pub hdr_limited: bool,
     /// Which Nova app the session opens into — `app_launcher::APP_ID_*`,
     /// where 1 is Desktop.
     ///
@@ -565,6 +580,7 @@ impl Default for StreamOptions {
             // should not be handed PQ, and every caller that can render it
             // knows so at the point it builds these options.
             hdr: false,
+            hdr_limited: false,
             app_id: 1,
             control: None,
             // Say goodbye, which is what a one-shot caller means by returning.
@@ -669,7 +685,10 @@ pub async fn open_path(
     let target = RelayTarget::parse(&opts.relay_url).map_err(|e| format!("relay URL: {e}"))?;
     let pin = parse_fingerprint(&opts.relay_pin).map_err(|e| format!("relay pin: {e}"))?;
     let tls = Arc::new(client_config_pinned(identity, pin)?);
-    let mut conn = RelayConnection::connect(&target, tls).await.map_err(|e| {
+    let dialled = tokio::time::timeout(RELAY_CONNECT_TIMEOUT, RelayConnection::connect(&target, tls))
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {RELAY_CONNECT_TIMEOUT:?}")));
+    let mut conn = dialled.map_err(|e| {
         // A relay on a private address is reachable from the host's own network
         // and nowhere else, so this is the failure every cellular connect
         // produces on a LAN-only deployment — and "connect to relay: connection
@@ -1082,6 +1101,9 @@ async fn stream_inner(
     // what the client asked for, and "absent means SDR" is a convention only
     // one side of the wire can see.
     params.insert("hdr".into(), json!(opts.hdr));
+    if opts.hdr_limited {
+        params.insert("hdr_range".into(), json!("limited"));
+    }
 
     let grant = match ctl.call("start_session", params).await {
         Ok(g) => g,
@@ -1104,6 +1126,7 @@ async fn stream_inner(
         codec: control::field_str(&grant, "codec").unwrap_or("?").to_string(),
         // Absent means SDR: a host that predates the field never encoded HDR.
         hdr: grant.get("hdr").and_then(|v| v.as_bool()).unwrap_or(false),
+        hdr_limited: grant.get("hdr_range").and_then(|v| v.as_str()) == Some("limited"),
         bitrate_kbps: control::field_u64(&grant, "bitrate_kbps").unwrap_or(0),
     });
 

@@ -102,6 +102,8 @@ data class UiState(
     val syncEnabled: Boolean = false,
     /** How much video is currently being held back, in milliseconds. */
     val videoDelayMs: Int = 0,
+    /** Whether the host GRANTED HDR10. Meaningful only while [streaming]. */
+    val hdr: Boolean = false,
 )
 
 /**
@@ -237,10 +239,9 @@ class EchoController private constructor(private val context: android.content.Co
      * dialling one host's relay with another host's fingerprint, which fails at
      * the TLS pin with a message about certificates rather than about the mixup.
      *
-     * [appId] is which Nova app the session opens into — see [LaunchMode] and
-     * [QUICK_START_APP_ID]. It defaults to Desktop so every existing caller
-     * keeps its behaviour, and unlike [prefs] it is NOT negotiable: the host
-     * either launches that app or it does not.
+     * [appId] is which Nova app the session opens into — see [LaunchMode].
+     * Unlike [prefs] it is NOT negotiable: the host either launches that app or
+     * it does not.
      */
     /**
      * The host this session is talking to, kept so [stop] can release a session
@@ -252,7 +253,7 @@ class EchoController private constructor(private val context: android.content.Co
      */
     private var lastHost: KnownHost? = null
 
-    fun connect(host: KnownHost, prefs: StreamPrefs, appId: Int = LaunchMode.Mirror.appId) {
+    fun connect(host: KnownHost, prefs: StreamPrefs, appId: Int) {
         lastHost = host
         val asked = prefs
         val effective = decodableOrDowngraded(prefs)
@@ -291,6 +292,11 @@ class EchoController private constructor(private val context: android.content.Co
             put("bitrate_kbps", effective.bitrateKbps)
             put("app_id", appId)
             put("hdr", hdr)
+            // Limited range, like every HDR10 video this phone plays. Nova's
+            // default full-range PQ is right for the Xbox's own shader, but here
+            // the phone's own decoder and display handle the range. It is not what
+            // fixed the Pixel's washed-out HDR: see HdrGpuRenderer.
+            put("hdr_range", "limited")
         }.toString(), pairing = false)
     }
 
@@ -637,6 +643,7 @@ class EchoController private constructor(private val context: android.content.Co
         // And the same again for dynamic range. A host that predates the field
         // never encoded HDR, so absent is SDR.
         val hdr = event.optBoolean("hdr", false)
+        val hdrLimited = event.optString("hdr_range", "full") == "limited"
         val label = "Streaming ${width}x$height@${fps} $codec" + if (hdr) " HDR10" else ""
 
         // A grant arriving over a decoder that can carry it is a HANDOVER, not a
@@ -649,13 +656,14 @@ class EchoController private constructor(private val context: android.content.Co
         // Rebuilding instead would black the screen for the rebuild and
         // manufacture a visible fault out of a successful recovery. This branch
         // is the difference between "it froze for a second" and "it went black".
-        val carried = player?.takeIf { it.canCarry(h, width, height, fps, codec, hdr) }
+        val carried = player?.takeIf { it.canCarry(h, width, height, fps, codec, hdr, hdrLimited) }
         if (carried != null) {
             EchoNative.nativeRequestIdr(h)
             post {
                 it.copy(
                     status = label,
                     streaming = true,
+                    hdr = hdr,
                     reconnecting = false,
                     error = null,
                 )
@@ -671,7 +679,7 @@ class EchoController private constructor(private val context: android.content.Co
         // the old one first matters: two codecs writing into one Surface is the
         // BufferQueue wedge this class exists to avoid.
         player?.stop()
-        player = VideoPlayer(h, target, width, height, fps, codec, hdr) { message ->
+        player = VideoPlayer(h, target, width, height, fps, codec, hdr, hdrLimited) { message ->
             post { it.copy(status = "Failed", error = message) }
         }.also { it.start() }
         // Re-read the field: a surfaceCreated that landed while the decoder was
@@ -680,7 +688,7 @@ class EchoController private constructor(private val context: android.content.Co
         // Cheap, and skipped entirely when nothing changed.
         surface?.let { current -> if (current !== target) player?.setSurface(current) }
 
-        post { it.copy(status = label, streaming = true) }
+        post { it.copy(status = label, streaming = true, hdr = hdr) }
 
         // The microphone starts only once a session exists. Its channel is
         // created with the handle, but nothing drains it until the host grants
@@ -844,8 +852,25 @@ class EchoController private constructor(private val context: android.content.Co
     fun mouseAbsolute(x: Int, y: Int, width: Int, height: Int) =
         send(EchoNative.INPUT_MOUSE_ABS, x, y, width, height)
 
-    fun mouseButton(button: Int, down: Boolean) =
+    /**
+     * Mouse buttons the host currently holds because of us (bit n-1 = button n).
+     * Main thread only, like every caller of [mouseButton] and [releaseAllInput].
+     */
+    private var heldButtons = 0
+
+    /**
+     * Press or release one mouse button.
+     *
+     * A release with no press behind it is dropped: the press may have been
+     * withheld (it landed on Echo's own UI) or already let go by
+     * [releaseAllInput], and Windows acts on an orphan button-up.
+     */
+    fun mouseButton(button: Int, down: Boolean) {
+        val bit = 1 shl (button - 1)
+        if (!down && heldButtons and bit == 0) return
+        heldButtons = if (down) heldButtons or bit else heldButtons and bit.inv()
         send(EchoNative.INPUT_MOUSE_BUTTON, button, if (down) 1 else 0)
+    }
 
     fun scroll(amount: Int) = send(EchoNative.INPUT_SCROLL, amount)
 
@@ -917,21 +942,24 @@ class EchoController private constructor(private val context: android.content.Co
     }
 
     /**
-     * Release every modifier, mouse button and controller on the host.
+     * Release every modifier, HELD mouse button and controller on the host.
+     *
+     * Only held buttons: this runs every time the in-stream menu opens, and it
+     * used to send an up for all five regardless, which the PC saw as a stray
+     * click from the menu button and the back swipe alike.
      *
      * Cheap and idempotent, so it is sent generously: whenever input stops
      * mid-gesture the key-up never went, and the host is left with a key held.
      *
      * The native [EchoNative.INPUT_RELEASE_ALL] covers only modifiers and mouse
-     * buttons — a fixed list, precisely so it needs no state to be correct.
-     * Controllers do need state (which slots are live), so they are released
-     * separately here. Both halves belong behind one call: every existing
+     * buttons. Controllers are released separately here. Both halves belong behind one call: every existing
      * caller — backgrounding, the controls opening, input being switched off,
      * the session stopping — is a moment when a held trigger is exactly as bad
      * as a held key.
      */
     fun releaseAllInput() {
-        send(EchoNative.INPUT_RELEASE_ALL, 0)
+        send(EchoNative.INPUT_RELEASE_ALL, heldButtons)
+        heldButtons = 0
         gamepads.releaseAll()
     }
 

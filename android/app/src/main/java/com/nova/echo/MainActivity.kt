@@ -1,8 +1,13 @@
 package com.nova.echo
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -16,14 +21,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
 
@@ -158,8 +158,6 @@ private fun EchoScreen(controller: EchoController) {
     // and swallowed the touchscreen, which left no way to reach the controls.
     var captureMouse by rememberSaveable { mutableStateOf(false) }
     var lastSource by remember { mutableStateOf("none") }
-    // What the framework actually did, not what we asked for.
-    var captureHeld by remember { mutableStateOf(false) }
     var captureWhy by remember { mutableStateOf("") }
     var captureEverHeld by remember { mutableStateOf(false) }
     // Whether the phone's own keyboard is over the stream, so the mouse can be
@@ -171,6 +169,34 @@ private fun EchoScreen(controller: EchoController) {
     // reflexively, and a declined permission is much harder to recover from
     // than an un-asked one.
     val context = LocalContext.current
+
+    // Landscape while a stream is up, the device's own choice otherwise. The
+    // manifest no longer locks it (see the comment there), so the dashboard,
+    // pairing and settings work in portrait — including on a folded phone's
+    // outer screen. Keyed on `streaming`, which a handover deliberately leaves
+    // true (`path_resuming`), so a network blip never flips the picture; it
+    // goes false only where the stream UI is replaced by the dashboard anyway.
+    // The rotation does not recreate the Activity (configChanges covers it), so
+    // the decoder's Surface survives and just reports a new size.
+    val activity = remember(context) { context.findActivity() }
+    LaunchedEffect(activity, state.streaming) {
+        activity?.requestedOrientation =
+            if (state.streaming) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    // HDR window only while an HDR10 stream is up. The video layer carries its
+    // own PQ dataspace, but the window above it decides how Android treats the
+    // app's brightness and colour as a whole; left at the default it composites
+    // an SDR window over an HDR layer.
+    val hdrActive = state.streaming && state.hdr
+    LaunchedEffect(activity, hdrActive) {
+        val window = activity?.window ?: return@LaunchedEffect
+        window.colorMode =
+            if (hdrActive) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+        Log.i("EchoVideo", "window colour mode: ${if (hdrActive) "HDR" else "default"}")
+    }
+
     // Read live rather than snapshotted: the Clean UI switch is in the same
     // settings sheet the dashboard opens, and `prefsState` is Compose state, so
     // flipping it recomposes the overlay while a stream is running.
@@ -187,7 +213,6 @@ private fun EchoScreen(controller: EchoController) {
                     controller.let { this.controller = it }
                     onDiagnostic = { lastSource = it }
                     onCaptureChanged = {
-                        captureHeld = it
                         // Remembered because the panel that displays this
                         // releases capture to open, so the live value is always
                         // false by the time it can be read. "It has worked at
@@ -213,7 +238,11 @@ private fun EchoScreen(controller: EchoController) {
                             controller.surface = h.surface
                         }
                         override fun surfaceDestroyed(h: SurfaceHolder) {
-                            controller.surface = null
+                            // Only if it is still ours. A second instance of this
+                            // Activity creates its Surface before the first one
+                            // loses its own; clearing blindly left the new screen
+                            // black ("no surface to decode onto").
+                            if (controller.surface === h.surface) controller.surface = null
                         }
                     })
                 }
@@ -261,6 +290,11 @@ private fun EchoScreen(controller: EchoController) {
             else v.releaseMouse()
         }
 
+        // Nothing on the video surface reaches the PC while the menu is open.
+        LaunchedEffect(view, state.streaming, controlsVisible) {
+            view?.overlayOpen = state.streaming && controlsVisible
+        }
+
         // Opening the controls stops input mid-gesture, so anything held has to
         // be let go or it stays held on the host.
         LaunchedEffect(controlsVisible, inputEnabled) {
@@ -273,22 +307,31 @@ private fun EchoScreen(controller: EchoController) {
             BackHandler(enabled = true) {
                 if (controlsVisible) controller.stop() else controlsVisible = true
             }
-            StreamOverlay(
+            StreamMenu(
                 visible = controlsVisible,
                 status = state.status,
                 transport = state.transport,
                 lastSource = lastSource,
-                captureHeld = captureHeld,
-                captureWhy = captureWhy,
                 captureEverHeld = captureEverHeld,
+                captureWhy = captureWhy,
                 inputEnabled = inputEnabled,
-                touchAsPointer = touchAsPointer,
-                absoluteTouch = absoluteTouch,
+                onInputEnabled = { inputEnabled = it },
+                // The view keeps its two flags; absolute wins there when both are set.
+                touchMode = when {
+                    absoluteTouch -> TouchMode.Touch
+                    touchAsPointer -> TouchMode.Pointer
+                    else -> TouchMode.Off
+                },
+                onTouchMode = {
+                    touchAsPointer = it == TouchMode.Pointer
+                    absoluteTouch = it == TouchMode.Touch
+                },
                 captureMouse = captureMouse,
-                micEnabled = state.micEnabled,
+                onCaptureMouse = { captureMouse = it },
                 syncEnabled = state.syncEnabled,
                 videoDelayMs = state.videoDelayMs,
                 onSyncEnabled = { controller.setSyncEnabled(it) },
+                micEnabled = state.micEnabled,
                 micActive = state.micActive,
                 micProblem = state.micProblem,
                 onMicEnabled = { wanted ->
@@ -306,14 +349,11 @@ private fun EchoScreen(controller: EchoController) {
                         }
                     }
                 },
-                onInputEnabled = { inputEnabled = it },
-                onTouchAsPointer = { touchAsPointer = it },
-                onAbsoluteTouch = { absoluteTouch = it },
-                onCaptureMouse = { captureMouse = it },
                 cleanUi = settings.prefsState.cleanUi,
                 onCleanUi = { on -> settings.edit { it.copy(cleanUi = on) } },
                 onKeyboard = { view?.toggleSoftKeyboard() },
                 onToggle = { controlsVisible = !controlsVisible },
+                onMenuBounds = { view?.menuButtonBounds = it },
                 onStop = { controlsVisible = false; controller.stop() },
                 stats = { controller.stats() },
             )
@@ -326,221 +366,9 @@ private fun EchoScreen(controller: EchoController) {
     LaunchedEffect(state.streaming) { if (!state.streaming) controlsVisible = false }
 }
 
-/**
- * The only way out of a live stream.
- *
- * Before this existed the control panel — which holds Stop — was hidden for the
- * whole session, so quitting was impossible from the UI and the stream simply
- * carried on. Deliberately minimal: a small always-present handle that reveals
- * a Stop button, rather than a bar that covers the picture.
- */
-@Composable
-private fun BoxScope.StreamOverlay(
-    visible: Boolean,
-    status: String,
-    transport: String?,
-    lastSource: String,
-    captureHeld: Boolean,
-    captureWhy: String,
-    captureEverHeld: Boolean,
-    inputEnabled: Boolean,
-    touchAsPointer: Boolean,
-    absoluteTouch: Boolean,
-    captureMouse: Boolean,
-    micEnabled: Boolean,
-    syncEnabled: Boolean,
-    videoDelayMs: Int,
-    onSyncEnabled: (Boolean) -> Unit,
-    micActive: Boolean,
-    micProblem: String?,
-    onMicEnabled: (Boolean) -> Unit,
-    onInputEnabled: (Boolean) -> Unit,
-    onTouchAsPointer: (Boolean) -> Unit,
-    onAbsoluteTouch: (Boolean) -> Unit,
-    onCaptureMouse: (Boolean) -> Unit,
-    cleanUi: Boolean,
-    onCleanUi: (Boolean) -> Unit,
-    onKeyboard: () -> Unit,
-    onToggle: () -> Unit,
-    onStop: () -> Unit,
-    stats: () -> String,
-) {
-    if (!visible) {
-        // Clean UI: the button is not drawn at all.
-        //
-        // Compose has no `View.GONE` — there is no view to set a flag on. Not
-        // emitting the node is the same thing and slightly more: GONE leaves a
-        // view in the hierarchy taking hit tests from nothing, while an
-        // un-emitted composable does not exist, so nothing over the video can
-        // swallow a touch meant for the stream.
-        //
-        // The panel stays reachable: the system back gesture opens it (see the
-        // BackHandler above), which is what makes hiding the button safe rather
-        // than a trap.
-        if (cleanUi) return
-        TextButton(onClick = onToggle, modifier = Modifier.align(Alignment.TopEnd)) {
-            Text("☰", color = Ion.copy(alpha = 0.75f), fontSize = 22.sp)
-        }
-        return
-    }
-
-    Surface(
-        modifier = Modifier.align(Alignment.TopCenter).padding(12.dp),
-        color = Carbon.copy(alpha = 0.94f),
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Edge),
-    ) {
-        Column(
-            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(status.uppercase(), style = TelemetryStrong)
-                // The route this session actually took. It belongs here as much
-                // as on the card: mid-stream is when a user is asking why it
-                // feels the way it does, and the dashboard is not on screen to
-                // be asked. "WAN_PUNCH on the sofa" is the answer to a whole
-                // class of latency reports.
-                transport?.let { Badge(transportPresence(it).label(), transportPresence(it).accent()) }
-                Button(
-                    onClick = onStop,
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(4.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Crimson, contentColor = Void),
-                ) { Text("STOP", style = TelemetryStrong.copy(color = Void)) }
-                TextButton(onClick = onToggle) {
-                    Text("RESUME", style = TelemetryStrong.copy(color = Ion))
-                }
-                // The gesture has a button too. A three-finger tap is not
-                // discoverable on its own, and it is unavailable to anyone
-                // driving the session with a mouse rather than the touchscreen.
-                // Closing the panel on the way is deliberate: the keyboard is
-                // wanted over the *stream*, not over the controls.
-                TextButton(onClick = { onToggle(); onKeyboard() }) {
-                    Text("KEYBOARD", style = TelemetryStrong.copy(color = Ion))
-                }
-            }
-
-            OverlayToggle("Send input to PC", inputEnabled, onInputEnabled)
-            OverlayToggle("Capture mouse (games)", captureMouse, onCaptureMouse)
-            OverlayToggle("Touch moves PC pointer", touchAsPointer, onTouchAsPointer)
-            OverlayToggle("Touchscreen mode (1:1 Windows touch)", absoluteTouch, onAbsoluteTouch)
-            OverlayToggle("Microphone → PC", micEnabled, onMicEnabled)
-            OverlayToggle("A/V sync (adds input lag)", syncEnabled, onSyncEnabled)
-            OverlayToggle("Clean UI (hide the ☰ button)", cleanUi, onCleanUi)
-
-            // Said on screen because a gesture nobody knows about is a gesture
-            // nobody has. Also names the way back in, which is the one question
-            // Clean UI raises: with the button gone, Back is the only route to
-            // this panel.
-            Text(
-                "Three-finger tap opens the phone keyboard over the stream.\n" +
-                    "Swipe back to reach these controls" +
-                    (if (cleanUi) " — the ☰ button is hidden." else "."),
-                style = Telemetry,
-            )
-
-            // The trade, said on screen rather than buried in a doc. Audio sits
-            // at a device-imposed floor that cannot be lowered, so sync is
-            // reached by holding video back to meet it — which is the right
-            // call while watching something and the wrong one while playing.
-            if (syncEnabled) {
-                Text(
-                    if (videoDelayMs > 0) "video held ${videoDelayMs}ms to match audio"
-                    else "measuring audio latency…",
-                    style = Telemetry,
-                )
-            }
-
-            // Switched on but not capturing. Said plainly, because the only
-            // other evidence is the absence of a system microphone indicator —
-            // and "my mic doesn't work" with nothing on screen to explain it is
-            // exactly the report that costs an evening to diagnose remotely.
-            if (micEnabled && !micActive) {
-                Text(
-                    micProblem ?: "microphone starting…",
-                    style = Telemetry,
-                )
-            }
-
-            // Whether capture actually engaged, not whether it was requested.
-            // Two cursors with no explanation is what this line exists to end.
-            // Capture is deliberately released while this panel is open — a
-            // captured pointer cannot click these controls. Saying so matters:
-            // the panel is the only place the state is visible, so it always
-            // reads "off" here, and without this note that looks like a failure
-            // rather than the intended behaviour.
-            if (captureMouse) {
-                Text(
-                    (if (captureEverHeld) "capture WORKS — it has been granted this session.\n"
-                     else "capture has not been granted yet this session.\n") +
-                        "It is released while this panel is open (a grabbed mouse " +
-                        "can't tap these controls) — close it to grab the mouse.\n" +
-                        "last attempt: " + captureWhy.ifEmpty { "none yet" },
-                    style = Telemetry,
-                )
-            } else {
-                Text(
-                    "capture is off — the mouse works, but stops at the screen edges.",
-                    style = Telemetry,
-                )
-            }
-
-            // Names the device the last event came from. When something moves
-            // that nobody touched, this says what to blame.
-            Text(
-                "capture: ${if (captureHeld) "held" else "off"}   " +
-                    "last input source: $lastSource",
-                style = Telemetry,
-            )
-
-            // Live pipeline latency. The one number that separates "the host
-            // got my input late" from "the host reacted instantly and I saw it
-            // late" — two faults that feel identical while streaming, and which
-            // three rounds of guessing failed to tell apart.
-            var pipeline by remember { mutableStateOf("") }
-            LaunchedEffect(Unit) {
-                while (true) {
-                    pipeline = runCatching {
-                        val j = JSONObject(stats())
-                        "video ${j.optInt("frame_age_ms")}ms (worst ${j.optInt("worst_frame_age_ms")}ms)  " +
-                            "drops ${j.optInt("frames_dropped_overflow")}\n" +
-                            "NETWORK round trip ${j.optInt("rtt_ms")}ms (best ${j.optInt("rtt_best_ms")}ms)\n" +
-                            "input batch ${j.optInt("input_batch")} (worst ${j.optInt("input_batch_worst")})"
-                    }.getOrDefault("")
-                    kotlinx.coroutines.delay(500)
-                }
-            }
-            if (pipeline.isNotEmpty()) {
-                Text(
-                    pipeline,
-                    style = Telemetry,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun OverlayToggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Switch(
-            checked = checked,
-            onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Void,
-                checkedTrackColor = Ion,
-                checkedBorderColor = Ion,
-                uncheckedThumbColor = TextDim,
-                uncheckedTrackColor = Carbon,
-                uncheckedBorderColor = Edge,
-            ),
-        )
-        Text(label, color = Text, fontSize = 12.sp)
-    }
+/** The Activity behind a Compose context, unwrapping any theme wrappers. */
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

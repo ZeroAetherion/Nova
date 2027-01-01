@@ -349,6 +349,7 @@ impl Bench {
     }
 
     fn encoder(&self, preset: i32, aq: i32, intra_refresh: bool, recon: bool) -> Encoder {
+        encoder::set_hdr_limited_range(false);
         encoder::set_encoder_tuning(preset, aq, 0);
         encoder::set_intra_refresh_allowed(intra_refresh);
         encoder::set_ltr_allowed(false);
@@ -647,4 +648,85 @@ fn encode_bench() {
                                 s.changed_per_dup, W * H, s.max_step, s.psnr),
         }
     }
+}
+
+/// The HDR10 code range, end to end on the GPU: what the shaders write, what
+/// NVENC reconstructs, and what the SPS says about it.
+///
+/// A range bug is silent everywhere else — the stream decodes, and the picture
+/// is merely washed out or crushed on the client.
+///
+/// `cargo test -p nova-server --release --lib hdr_code_range -- --ignored --nocapture`
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn hdr_code_range_matches_the_signalled_range() {
+    const TW: u32 = 1280;
+    const TH: u32 = 720;
+    let device = crate::capture::WgcCapturer::create_d3d11_device().expect("D3D11 device");
+    // Left half black, right half 10,000 nits (125 in scRGB): PQ 0.0 and 1.0.
+    let mut px = vec![0u16; (TW * TH * 4) as usize];
+    for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        let l = if (i as u32 % TW) < TW / 2 { 0.0 } else { 125.0 };
+        p.copy_from_slice(&[f32_to_f16(l), f32_to_f16(l), f32_to_f16(l), f32_to_f16(1.0)]);
+    }
+    let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr().cast(), SysMemPitch: TW * 8, SysMemSlicePitch: 0 };
+    let frame = texture(&device, TW, TH, Some(&init));
+
+    // Returns (black, white, chroma) 10-bit codes of the encoder's INPUT and of
+    // its reconstruction, plus the SPS NAL.
+    let run = |limited: bool| {
+        encoder::set_encoder_tuning(1, 0, 0);
+        encoder::set_intra_refresh_allowed(false);
+        encoder::set_hdr_limited_range(limited);
+        assert!(!limited || encoder::hdr_range_stale(), "a range change must ask for a rebuild");
+        encoder::set_bench_recon_output(true);
+        let mut enc = Encoder::new(&device, EncoderConfig {
+            width: TW as i32, height: TH as i32, fps: 60, bitrate_kbps: 20_000,
+            codec: Codec::Hevc, is_hdr: true,
+        }).expect("Encoder::new");
+        encoder::set_bench_recon_output(false);
+        assert!(!encoder::hdr_range_stale());
+        let mut out = vec![0u8; 4 << 20];
+        let n = enc.encode_frame(&frame, &mut out, 1);
+        assert!(n > 0, "encode_frame returned {n}");
+        let plane = (TW * TH * 3 / 2) as usize;
+        let (mut src, mut rec) = (vec![0u16; plane], vec![0u16; plane]);
+        assert_eq!(encoder::bench_read_planes(&mut src, &mut rec), 0, "no reconstruction");
+        enc.cleanup();
+        let at = |p: &[u16]| {
+            let row = (TH / 2 * TW) as usize;
+            let uv = (TH * TW + TH / 4 * TW) as usize;
+            [p[row + 100] >> 6, p[row + TW as usize - 100] >> 6, p[uv + 100] >> 6]
+        };
+        // Split on start codes; HEVC NAL type 33 is the SPS.
+        let bytes = &out[..n as usize];
+        let starts: Vec<usize> = bytes.windows(3).enumerate()
+            .filter(|(_, w)| *w == [0, 0, 1]).map(|(i, _)| i + 3).collect();
+        let sps = starts.iter().enumerate()
+            .find(|(_, &s)| (bytes[s] >> 1) & 0x3f == 33)
+            .map(|(k, &s)| bytes[s..starts.get(k + 1).map_or(bytes.len(), |e| e - 3)].to_vec())
+            .expect("an SPS on the keyframe");
+        (at(&src), at(&rec), sps)
+    };
+
+    let near = |got: [u16; 3], want: [u16; 3], what: &str| {
+        println!("  {what}: black/white/chroma = {got:?}, expected {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.abs_diff(w) <= 2, "{what}: {got:?} is not {want:?}");
+        }
+    };
+    let (src, rec, full_sps) = run(false);
+    near(src, [0, 1023, 512], "full input");
+    near(rec, [0, 1023, 512], "full decoded");
+    let (src, rec, limited_sps) = run(true);
+    near(src, [64, 940, 512], "limited input");
+    near(rec, [64, 940, 512], "limited decoded");
+    encoder::set_hdr_limited_range(false);
+
+    // Same session otherwise, so the SPS may differ in one bit only:
+    // video_full_range_flag.
+    assert_eq!(full_sps.len(), limited_sps.len());
+    let flipped: u32 = full_sps.iter().zip(&limited_sps).map(|(a, b)| (a ^ b).count_ones()).sum();
+    println!("  SPS bits that differ between the ranges: {flipped}");
+    assert_eq!(flipped, 1, "video_full_range_flag must follow the pixels, and nothing else may change");
 }

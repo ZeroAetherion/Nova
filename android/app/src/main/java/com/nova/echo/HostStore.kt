@@ -53,9 +53,8 @@ data class KnownHost(
     /**
      * A WAN address or domain the user entered by hand.
      *
-     * Recorded for the LAN-direct selector being built host-side; today it is
-     * displayed and persisted but not yet dialled, because `session::open_path`
-     * is still unconditionally relay-mediated.
+     * Offered to the hole punch as one more candidate, after the LAN attempt.
+     * Normally blank: the host publishes its own public address (STUN).
      */
     val wanEndpoint: String?,
     /** Whether a PIN handshake has completed with this machine. */
@@ -68,7 +67,11 @@ data class KnownHost(
      * the PC is awake, and the only time it is needed is while it is not.
      */
     val macAddress: String? = null,
+    /** What a tap on this card opens into: a [LaunchMode] app id. */
+    val launchAppId: Int = LaunchMode.Default.appId,
 ) {
+    val launchMode: LaunchMode get() = LaunchMode.of(launchAppId)
+
     /** What to draw. */
     val displayName: String get() = alias?.takeIf { it.isNotBlank() } ?: name
 
@@ -103,6 +106,7 @@ data class KnownHost(
         .put("paired", paired)
         .put("seen", lastSeenMs)
         .put("mac", macAddress ?: JSONObject.NULL)
+        .put("launch", launchAppId)
 
     companion object {
         const val DEFAULT_PORT = 48011
@@ -122,6 +126,7 @@ data class KnownHost(
                 paired = o.optBoolean("paired", false),
                 lastSeenMs = o.optLong("seen", 0L),
                 macAddress = o.optStringOrNull("mac"),
+                launchAppId = o.optInt("launch", LaunchMode.Default.appId),
             )
         }
     }

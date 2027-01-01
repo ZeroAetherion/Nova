@@ -415,7 +415,7 @@ fn proto_name(p: PortMappingProtocol) -> &'static str {
 /// The CGNAT range is the one that matters most here and is the one a plain
 /// "is_private" check misses: an ISP handing out 100.64.x.x is precisely the
 /// case where a forwarded port cannot help.
-fn is_private_v4(ip: Ipv4Addr) -> bool {
+pub(crate) fn is_private_v4(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     ip.is_private()
         || ip.is_loopback()

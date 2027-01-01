@@ -1,0 +1,5 @@
+<resources>
+    <!-- Overrides main's app_name so the side-by-side debug build is
+         recognisable in the launcher. See applicationIdSuffix in build.gradle.kts. -->
+    <string name="app_name">Echo Debug</string>
+</resources>

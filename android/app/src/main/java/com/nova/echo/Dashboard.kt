@@ -1,28 +1,23 @@
 package com.nova.echo
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -103,25 +98,23 @@ fun transportPresence(transport: String): Presence = when (transport) {
  * id has drifted is not a dead button, it is a session that opens on the wrong
  * desktop, which is far harder to recognise as a bug.
  *
- * [Mirror] is app 1 (Desktop) — the one mode that shows the physical primary
- * rather than a virtual display, which is why it earns a button beside the
- * three launchers.
+ * [Desktop] is app 1, the one mode that mirrors the PC's physical monitor;
+ * every other mode gets a virtual display at the phone's own resolution.
  */
 enum class LaunchMode(val label: String, val appId: Int) {
+    VirtualDesktop("VIRTUAL DESKTOP", 5),
+    Desktop("DESKTOP (MIRROR)", 1),
     Steam("STEAM", 2),
     Xbox("XBOX", 3),
-    RetroArch("RETROARCH", 4),
-    Mirror("MIRROR", 1),
-}
+    RetroArch("RETROARCH", 4);
 
-/**
- * What a double-tap opens: app 5, Virtual Desktop.
- *
- * A top-level constant rather than a fifth [LaunchMode], because
- * `LaunchMode.entries` IS the launch row — adding it there would draw a fifth
- * button for the mode whose whole point is that it needs no button.
- */
-const val QUICK_START_APP_ID = 5
+    companion object {
+        /** What a card opens into until the user picks something else. */
+        val Default = VirtualDesktop
+
+        fun of(appId: Int): LaunchMode = entries.firstOrNull { it.appId == appId } ?: Default
+    }
+}
 
 /** How long a wake watches for the PC to come back. Nova advertises within
  *  seconds of boot; a full cold start plus sign-in screen fits well inside. */
@@ -199,18 +192,6 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
     var activeHostId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(state.connected) { if (!state.connected) activeHostId = null }
 
-    // Which card has its launch row open. Hoisted out of the card so that at
-    // most ONE is ever open — an accordion is the right shape for a list of
-    // machines, since two open panels are two identical sets of buttons with
-    // nothing saying which belongs to which. It also has to live above the
-    // card because card-local state is lost every time the store re-emits,
-    // which it does on every mDNS sighting.
-    var expandedHostId by remember { mutableStateOf<String?>(null) }
-
-    // A session starting is the end of choosing. Collapsing here also means the
-    // panel is not still sitting open behind the stream when it ends.
-    LaunchedEffect(state.connected) { if (state.connected) expandedHostId = null }
-
     fun presence(host: KnownHost): Presence = when {
         // A live path outranks every probe. The engine classifies from the peer
         // the punch latched, which is the only source that can distinguish a
@@ -263,14 +244,18 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
     }
 
     /**
-     * Start a session on [host], opening into [appId].
+     * Connect to [host], opening into the launch mode its card is set to. The
+     * engine tries the LAN first, then the relay and hole punch.
      *
      * The unpaired and unroutable branches come first because they are not
-     * failures of the app id — no app id is reachable on a host with no route,
+     * failures of the launch mode — none is reachable on a host with no route,
      * and saying so is more use than a session that cannot open.
      */
-    fun activate(host: KnownHost, appId: Int = LaunchMode.Mirror.appId) {
+    fun activate(host: KnownHost) {
         when {
+            // A second tap on a card that is already connecting must not restart
+            // the attempt: `connect` begins by stopping whatever is running.
+            state.connected && activeHostId == host.id -> Unit
             !host.paired -> {
                 val address = host.lanAddress
                 if (address.isNullOrBlank()) {
@@ -286,41 +271,25 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
             else -> {
                 activeHostId = host.id
                 lastConnectId = host.id
-                controller.connect(host, prefs, appId)
+                controller.connect(host, prefs, host.launchAppId)
             }
         }
     }
 
-    /**
-     * A launch button was pressed: stream, opening into that mode's app.
-     *
-     * The panel closes on its own when the session starts — the collapse is
-     * driven by `state.connected`, not from here, so a connect that never
-     * lands leaves the row open with the other three modes still in reach.
-     */
-    fun launch(host: KnownHost, mode: LaunchMode) = activate(host, mode.appId)
-
-    /**
-     * Double-tap: straight into a stream, no panel, no choice.
-     *
-     * App 5 is Virtual Desktop, the mode that exists precisely to be the one
-     * you take without thinking about it — which is why it is the gesture with
-     * no menu in front of it.
-     */
-    fun quickStart(host: KnownHost) = activate(host, QUICK_START_APP_ID)
-
     // ── Wake-on-LAN ─────────────────────────────────────────────────────────
     //
-    // A paired OFFLINE card with a known MAC wakes its PC instead of trying a
-    // session that cannot answer. Success is the host REAPPEARING (on the LAN,
+    // An explicit item in the card's menu, never what a tap does. Away
+    // from home EVERY host looks OFFLINE: mDNS cannot see it, and the relay probe
+    // may be pending or have failed. Only a real connect, which runs the whole
+    // LAN → relay → punch cascade, can tell "asleep" from "elsewhere", so it must
+    // never be replaced by a magic packet that only works on the PC's own LAN.
+    //
+    // Success is the host REAPPEARING (on the LAN,
     // or registered with its relay) — never "the packet was sent", which only
-    // proves this phone has a radio. The same flow as the Xbox client.
+    // proves this phone has a radio.
     var wakingIds by remember { mutableStateOf(setOf<String>()) }
     val currentOnLan by rememberUpdatedState(onLan)
     val currentWan by rememberUpdatedState(wan)
-
-    fun canWake(host: KnownHost): Boolean =
-        presence(host) == Presence.Cached && host.paired && !host.macAddress.isNullOrBlank()
 
     fun sendWake(host: KnownHost) = scope.launch {
         val mac = host.macAddress ?: return@launch
@@ -427,34 +396,15 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
                 EmptyState(browsing)
             } else {
                 known.forEach { host ->
-                    // A host that cannot stream yet keeps the old meaning of a
-                    // tap. Expanding into four launch buttons that would all
-                    // fail is a worse answer than starting the pairing the card
-                    // is already telling the user to start.
-                    val expandable = host.paired && host.streamable
                     HostCard(
                         host = host,
                         presence = presence(host),
                         relay = wan[host.id],
                         showTelemetry = prefs.showTelemetry,
-                        busy = state.connected && !state.streaming,
-                        expandable = expandable,
-                        expanded = expandable && expandedHostId == host.id,
+                        busy = state.connected && !state.streaming && host.id == activeHostId,
                         waking = host.id in wakingIds,
-                        wakeable = canWake(host),
-                        onTap = {
-                            when {
-                                // Asleep or off: there is nothing to launch on
-                                // yet, so a tap wakes it.
-                                canWake(host) -> wake(host)
-                                expandable ->
-                                    expandedHostId = if (expandedHostId == host.id) null else host.id
-                                else -> activate(host)
-                            }
-                        },
-                        onDoubleTap = { if (canWake(host)) wake(host) else quickStart(host) },
-                        onLongPress = { sheetHostId = host.id },
-                        onLaunch = { mode -> launch(host, mode) },
+                        onTap = { activate(host) },
+                        onMenu = { sheetHostId = host.id },
                     )
                 }
             }
@@ -505,6 +455,9 @@ fun EchoDashboard(controller: EchoController, state: UiState) {
                 store = store,
                 controller = controller,
                 showTelemetry = prefs.showTelemetry,
+                waking = host.id in wakingIds,
+                onWake = { sheetHostId = null; wake(host) },
+                onConnect = { sheetHostId = null; activate(host) },
                 onDismiss = { sheetHostId = null },
             )
         }
@@ -599,20 +552,9 @@ private fun EmptyState(browsing: Boolean) {
 /**
  * One machine.
  *
- * Three gestures, routed by one [detectTapGestures] rather than by
- * `combinedClickable`: tap opens the launch row, double-tap skips it and
- * streams, hold configures. The card IS the control — a card wearing four
- * little icons at all times is the cluttered thing this replaced.
- *
- * **The cost of the double-tap, stated plainly:** once a detector has an
- * `onDoubleTap`, it can no longer report a single tap until the double-tap
- * window has passed, so [onTap] fires roughly 300 ms late. That is inherent to
- * the gesture, not a tunable — and it is why [onDoubleTap] is the one wired to
- * streaming: the fast path stays fast, and the delay lands on opening a panel,
- * where nobody can feel it.
- *
- * [expanded] is passed in rather than remembered here so the list behaves as an
- * accordion; see the note at its declaration in [EchoDashboard].
+ * Tap connects. Hold, or the ⋮, opens the menu: wake, launch mode, addresses,
+ * forget. There is no double-tap, deliberately — a detector that listens for one
+ * must hold every single tap back ~300 ms to rule it out.
  */
 @Composable
 private fun HostCard(
@@ -621,16 +563,10 @@ private fun HostCard(
     relay: RelayStatus?,
     showTelemetry: Boolean,
     busy: Boolean,
-    expandable: Boolean,
-    expanded: Boolean,
     /** A wake is in flight for this host. */
     waking: Boolean,
-    /** A tap would wake this host (paired, offline, MAC known). */
-    wakeable: Boolean,
     onTap: () -> Unit,
-    onDoubleTap: () -> Unit,
-    onLongPress: () -> Unit,
-    onLaunch: (LaunchMode) -> Unit,
+    onMenu: () -> Unit,
 ) {
     // Amber while waking: neither the dim of OFFLINE nor the green that only
     // "the network answered" may wear.
@@ -638,12 +574,10 @@ private fun HostCard(
 
     // The gesture detector is keyed on Unit so a recomposition never restarts it
     // mid-gesture — which means it captures the FIRST callbacks it is given, and
-    // those close over state that moves (which card is expanded, this host's
-    // current record). rememberUpdatedState is what keeps the frozen detector
+    // those close over state that moves (this host's current record). rememberUpdatedState is what keeps the frozen detector
     // calling today's lambdas.
     val currentTap by rememberUpdatedState(onTap)
-    val currentDoubleTap by rememberUpdatedState(onDoubleTap)
-    val currentLongPress by rememberUpdatedState(onLongPress)
+    val currentMenu by rememberUpdatedState(onMenu)
 
     // combinedClickable brought its own ripple and its own semantics; a raw
     // pointerInput brings neither. Both are re-supplied here rather than
@@ -666,15 +600,14 @@ private fun HostCard(
                         else interaction.emit(PressInteraction.Cancel(press))
                     },
                     onTap = { currentTap() },
-                    onDoubleTap = { currentDoubleTap() },
-                    onLongPress = { currentLongPress() },
+                    onLongPress = { currentMenu() },
                 )
             }
             .semantics(mergeDescendants = true) {
-                onClick(label = if (expandable) "Launch modes" else "Connect") {
+                onClick(label = if (host.paired) "Connect" else "Pair") {
                     currentTap(); true
                 }
-                onLongClick(label = "Configure host") { currentLongPress(); true }
+                onLongClick(label = "Host menu") { currentMenu(); true }
             },
         colors = CardDefaults.cardColors(containerColor = Carbon),
         // The border is the glow: an online host is outlined in its accent, a
@@ -683,28 +616,29 @@ private fun HostCard(
         border = BorderStroke(1.dp, if (presence == Presence.Cached) Edge else accent.copy(alpha = 0.55f)),
         shape = RoundedCornerShape(6.dp),
     ) {
-        // animateContentSize sits on the OUTER column, which owns no padding of
-        // its own, so the height it animates is exactly the panel's. It clips to
-        // the animating bounds too, and that is what makes the row read as
-        // sliding out from under the metrics rather than popping in beneath them.
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .animateContentSize(animationSpec = tween(durationMillis = 180))
-        ) {
+        Column(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
                         host.displayName,
+                        modifier = Modifier.weight(1f),
                         color = Text,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Badge(if (waking) "WAKING…" else presence.label(), accent)
+                    IconButton(onClick = onMenu, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Filled.MoreVert,
+                            contentDescription = "Menu for ${host.displayName}",
+                            tint = TextDim,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
 
                 Text(
@@ -719,15 +653,12 @@ private fun HostCard(
                     Tag(if (host.hasRelay) "RELAY" else "NO RELAY", if (host.hasRelay) Ion else TextDim)
                 }
 
-                // What tapping will do, when it is not "open the launch row". A
-                // card that quietly does something other than what it says is
-                // worse than a card that says so.
+                // What a tap will do, or why the badge says what it says.
                 val hint = when {
                     busy -> "session starting…"
                     waking -> "MAGIC PACKET SENT — WATCHING FOR THE PC TO COME ONLINE"
-                    wakeable -> "ASLEEP OR OFF — TAP TO WAKE THIS PC"
                     !host.paired -> "TAP TO PAIR — Nova shows a PIN on the PC"
-                    !host.streamable -> "HOLD TO SET AN ADDRESS OR A RELAY — no route to try"
+                    !host.streamable -> "HOLD FOR THE MENU AND SET AN ADDRESS — no route to try"
                     // Reachable here and nowhere else. Worth saying plainly rather
                     // than letting the user discover it on the train.
                     !host.hasRelay -> "LAN ONLY — add a relay to reach this host from elsewhere"
@@ -737,9 +668,7 @@ private fun HostCard(
                     // is up and this host is not announcing to it".
                     presence == Presence.Cached && relay != null && relay.detail.isNotBlank() ->
                         relay.detail.uppercase()
-                    expandable && !expanded -> "TAP FOR MODES — DOUBLE-TAP STREAMS — HOLD CONFIGURES"
-                    expandable -> "DOUBLE-TAP ANYWHERE ON THE CARD TO STREAM NOW"
-                    else -> null
+                    else -> "TAP TO CONNECT — ${host.launchMode.label}"
                 }
                 hint?.let { Text(it, style = Telemetry.copy(color = if (host.streamable) TextDim else Amber)) }
 
@@ -751,75 +680,7 @@ private fun HostCard(
                 }
             }
 
-            if (expanded) LaunchRow(onLaunch)
         }
-    }
-}
-
-/**
- * The four launch modes, revealed under a card's metrics.
- *
- * Ground is [Void], not [Carbon] — the panel drops to the pitch black the rest
- * of the app sits on, so on an OLED screen the buttons float in what looks like
- * a hole cut out of the card. That is the whole visual trick and it costs
- * nothing: unlit pixels are the cheapest thing this screen can draw.
- */
-@Composable
-private fun LaunchRow(onLaunch: (LaunchMode) -> Unit) {
-    Column(Modifier.fillMaxWidth()) {
-        HorizontalDivider(color = Edge)
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(Void)
-                .padding(vertical = 10.dp, horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LaunchMode.entries.forEach { mode ->
-                LaunchAction(mode.label) { onLaunch(mode) }
-            }
-        }
-    }
-}
-
-
-/**
- * One text-only launch button.
- *
- * Deliberately not a [TextButton]: Material's 48dp minimum target plus its own
- * horizontal content padding makes four of these overflow a phone-width card,
- * and its container defaults fight the black ground the panel exists to show.
- * This is a Box with a ripple, which is all a text button really is.
- *
- * The labels rest in [Ion] against [Void] — neon on black, lit rather than
- * printed. Press therefore cannot be signalled by going cyan, since they
- * already are, so it goes the other way: the label flares up to near-white for
- * 90 ms, the way a filament does when the current rises. The [Ion] ripple
- * underneath is the other half; on pitch black a ripple alone is easy to miss
- * at the arm's length these are actually pressed from.
- */
-@Composable
-private fun LaunchAction(label: String, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val color by animateColorAsState(
-        targetValue = if (pressed) Text else Ion,
-        animationSpec = tween(durationMillis = 90),
-        label = "launchActionColor",
-    )
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .clickable(
-                interactionSource = interaction,
-                indication = ripple(color = Ion),
-                onClick = onClick,
-            )
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, style = TelemetryStrong.copy(color = color, fontSize = 11.sp, letterSpacing = 1.sp))
     }
 }
 

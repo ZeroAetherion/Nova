@@ -348,6 +348,19 @@ pub fn gamepad(controller_number: u8, active_mask: u16, state: &GamepadState) ->
 /// Idempotent by construction — releasing a key that is not held is a no-op on
 /// the host — so this can be sent whenever there is any doubt.
 pub fn release_all() -> Vec<Vec<u8>> {
+    release_held(0b1_1111)
+}
+
+/// [`release_all`], but letting go only of the mouse buttons in `buttons`
+/// (bit `n - 1` = button code `n`).
+///
+/// A button-up with no matching down is NOT a no-op on Windows: it is delivered
+/// to whatever is under the cursor, and the default handling of a lone right-up
+/// is a context menu, of a lone X-up a browser Back. A caller that knows which
+/// buttons it pressed must use this, or opening a menu clicks the host.
+/// Modifiers stay unconditional: a lone modifier-up does nothing, and a stuck
+/// one turns the next keystroke into a shortcut.
+pub fn release_held(buttons: u8) -> Vec<Vec<u8>> {
     // Windows virtual-key codes for both sides of every modifier, matching the
     // ones `Keycodes` can produce.
     const MODIFIERS: [u16; 8] = [
@@ -372,7 +385,9 @@ pub fn release_all() -> Vec<Vec<u8>> {
         MouseButton::X1,
         MouseButton::X2,
     ] {
-        out.push(mouse_button(button, false));
+        if buttons & (1 << (button as u8 - 1)) != 0 {
+            out.push(mouse_button(button, false));
+        }
     }
     out
 }
@@ -856,6 +871,23 @@ mod tests {
             .map(|p| p[8])
             .collect();
         assert_eq!(buttons, vec![1, 2, 3, 4, 5], "all five buttons, in order");
+    }
+
+    /// Opening Echo's menu with nothing pressed must not send the host a single
+    /// mouse event.
+    #[test]
+    fn release_held_sends_only_the_buttons_that_were_held() {
+        let buttons = |mask| -> Vec<u8> {
+            release_held(mask)
+                .iter()
+                .filter(|p| magic_of(p) == MOUSE_BUTTON_UP)
+                .map(|p| p[8])
+                .collect()
+        };
+        assert!(buttons(0).is_empty());
+        assert_eq!(buttons(0b0_0001), vec![1]);
+        assert_eq!(buttons(0b1_0100), vec![3, 5]);
+        assert_eq!(release_held(0).len(), 8, "modifiers are always released");
     }
 
     /// It is sent at moments of doubt, so coalescing must not quietly discard
