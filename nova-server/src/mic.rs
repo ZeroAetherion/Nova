@@ -251,6 +251,12 @@ fn resolve_render(name: &str) -> Option<Vec<u16>> {
     Some(id)
 }
 
+/// Is VB-CABLE's playback side ("CABLE Input") present and active? The
+/// microphone has nowhere to render without it.
+pub fn cable_installed() -> bool {
+    resolve_render(DEFAULT_RENDER_DEVICE).is_some()
+}
+
 /// The handle the network side holds. Dropping it stops the render thread.
 pub struct MicSink {
     tx: Mutex<Option<Sender<MicPacket>>>,

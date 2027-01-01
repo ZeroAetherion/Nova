@@ -22,6 +22,10 @@ typedef struct CUarray_st*       CUarray;
 typedef struct CUmod_st*         CUmodule;
 typedef struct CUfunc_st*        CUfunction;
 typedef struct CUstream_st*      CUstream;
+typedef struct CUgraphicsResource_st* CUgraphicsResource;
+
+// cuGraphicsGLRegisterImage's flags.
+enum { CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY = 1 };
 
 enum CUmemorytype { CU_MEMORYTYPE_HOST = 1, CU_MEMORYTYPE_DEVICE = 2, CU_MEMORYTYPE_ARRAY = 3 };
 
@@ -63,6 +67,16 @@ struct Api {
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, CUstream, void**, void**);
     CUresult (*cuCtxSynchronize)();
+
+    // Graphics interop, OPTIONAL (null when the driver lacks them): the Linux
+    // host's zero-copy path registers an OpenGL texture holding an imported
+    // DMA-BUF (egl_dmabuf.cpp). Nothing else depends on them, so a driver
+    // without them still encodes from shared memory.
+    CUresult (*cuGraphicsGLRegisterImage)(CUgraphicsResource*, unsigned int, unsigned int, unsigned int);
+    CUresult (*cuGraphicsUnregisterResource)(CUgraphicsResource);
+    CUresult (*cuGraphicsMapResources)(unsigned int, CUgraphicsResource*, CUstream);
+    CUresult (*cuGraphicsUnmapResources)(unsigned int, CUgraphicsResource*, CUstream);
+    CUresult (*cuGraphicsSubResourceGetMappedArray)(CUarray*, CUgraphicsResource, unsigned int, unsigned int);
 };
 
 // The loaded API, or null when the driver is absent or too old (logged once).

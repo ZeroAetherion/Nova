@@ -72,9 +72,11 @@ Usage:
   nova-server browse [SECONDS]    list the Nova hosts advertised on this network
   nova-server probe               report the GPU encoders and screen capture Nova would use
   nova-server log-path            print where the host's log file is (nova.log)
+  nova-server running             exit 0 if a host already runs for this user, else 1
   nova-server service install     start Nova when you sign in (a systemd user unit), and now
   nova-server service uninstall   stop starting it at sign-in, and remove the unit
   nova-server service status      say whether the unit is installed, enabled and running
+  nova-server service unit <EXE>  print that unit for the binary EXE (for packagers)
   nova-server --version
 
 The host logs to nova.log in its data folder (~/.config/nova unless
@@ -91,6 +93,20 @@ pub fn main() -> i32 {
         }
         ["log-path"] => {
             println!("{}", crate::debug::log_path().display());
+            0
+        }
+        ["running"] => {
+            if host::is_running() {
+                println!("Nova is running.");
+                0
+            } else {
+                println!("Nova is not running.");
+                1
+            }
+        }
+        ["service", "unit", exe] => {
+            // For packagers: the unit `service install` would write, for `exe`.
+            print!("{}", service::unit_text(std::path::Path::new(exe)));
             0
         }
         ["service", action] => service::command(action),

@@ -107,6 +107,9 @@ mod tag {
     pub const RUMBLE: u8 = 24;
     /// Master -> Worker: a keyframe storm began / ended (control.rs).
     pub const KEYFRAME_STORM: u8 = 25;
+    /// Master -> Worker: an Echo client's microphone is sending, but VB-CABLE
+    /// (what the Master renders it into) is not installed: offer to install it.
+    pub const PROMPT_INSTALL_VB_CABLE: u8 = 26;
     pub const VIDEO_FRAME: u8 = 10;
     pub const AUDIO_FRAME: u8 = 11;
 }
@@ -394,6 +397,10 @@ pub enum ControlMsg {
     /// the user session. The Master is headless in Session 0 and cannot show
     /// UI; the Worker's tray is the only session-visible surface left.
     OpenPairDialog,
+    /// Master -> Worker: an Echo client has its microphone on and its audio
+    /// is arriving, but VB-CABLE is not installed, so it has nowhere to go.
+    /// The Master is headless; the Worker shows the install prompt.
+    PromptInstallVbCable,
     /// Master -> Worker: the client's session ended (disconnect, RTSP
     /// TEARDOWN, or /cancel) — deactivate VDD/audio/encoder WITHOUT exiting
     /// the process, so the Worker stays alive and ready for the next
@@ -639,6 +646,7 @@ impl ControlMsg {
             ControlMsg::EndSession => vec![tag::END_SESSION],
             ControlMsg::ClearPaired => vec![tag::CLEAR_PAIRED],
             ControlMsg::OpenPairDialog => vec![tag::OPEN_PAIR_DIALOG],
+            ControlMsg::PromptInstallVbCable => vec![tag::PROMPT_INSTALL_VB_CABLE],
             ControlMsg::SecureDesktopChanged { secure } => {
                 vec![tag::SECURE_DESKTOP_CHANGED, *secure as u8]
             }
@@ -737,6 +745,7 @@ impl ControlMsg {
             tag::END_SESSION => Ok(ControlMsg::EndSession),
             tag::CLEAR_PAIRED => Ok(ControlMsg::ClearPaired),
             tag::OPEN_PAIR_DIALOG => Ok(ControlMsg::OpenPairDialog),
+            tag::PROMPT_INSTALL_VB_CABLE => Ok(ControlMsg::PromptInstallVbCable),
             tag::SECURE_DESKTOP_CHANGED => Ok(ControlMsg::SecureDesktopChanged {
                 secure: rest.first().copied().unwrap_or(0) != 0,
             }),
@@ -1312,6 +1321,7 @@ mod tests {
             ControlMsg::WorkerError("something went sideways".to_string()),
             ControlMsg::Stop,
             ControlMsg::OpenPairDialog,
+            ControlMsg::PromptInstallVbCable,
             ControlMsg::PinRelay { pin: "1234".to_string(), device: "PiXeL".to_string() },
             ControlMsg::SecureDesktopChanged { secure: true },
             ControlMsg::SecureDesktopChanged { secure: false },

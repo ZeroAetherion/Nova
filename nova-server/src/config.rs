@@ -385,6 +385,7 @@ pub const DEFAULT_BUG_REPOSITORY: &str = "ZeroAetherion/Nova";
 /// The project's tracker before the GitHub account was renamed. `nova.toml`s
 /// written by earlier versions still carry it; GitHub redirects it today, but
 /// only until somebody registers the old name, so it is read as the default.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // read by bugreport.rs (Windows)
 pub const FORMER_BUG_REPOSITORY: &str = "Zero19-85/Nova";
 
 impl Default for BugReportConfig {

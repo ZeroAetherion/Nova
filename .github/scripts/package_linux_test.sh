@@ -24,8 +24,9 @@ install -m 0755 "$bin_dir/libnova_vaapi.so"  "$stage/libnova_vaapi.so"
 install -m 0644 "$repo/nova-server/packaging/linux/nova.png" "$stage/nova.png"
 # A Windows checkout may carry CRLF text; the bundle never does. The nova-*.sh
 # helpers and "Nova Setup.desktop" are the click-to-run versions of what the
-# README says to type (see nova-setup.sh).
-scripts="test-probe.sh nova-setup.sh nova-host.sh nova-pair.sh nova-probe.sh nova-log.sh nova-uninstall.sh"
+# README says to type (see nova-setup.sh); nova-install.sh is the universal
+# installer behind it (apt, dnf, pacman, zypper).
+scripts="nova-install.sh test-probe.sh nova-setup.sh nova-launch.sh nova-host.sh nova-pair.sh nova-probe.sh nova-log.sh nova-uninstall.sh"
 for f in $scripts nova-term.sh 60-nova-uinput.rules README-test.txt "Nova Setup.desktop"; do
     case "$f" in
         README-test.txt) dst=README.txt ;;

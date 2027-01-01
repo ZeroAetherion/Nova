@@ -46,7 +46,7 @@ resolver = "2"
 # ProductVersion (a SignPath requirement). Keep Nova.iss's MyAppFileVersion
 # equal to it.
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 
 # Single source of version truth for anything more than one member uses, so a
 # crate can never end up compiled twice at two versions in one binary.

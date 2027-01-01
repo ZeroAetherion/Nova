@@ -12,6 +12,14 @@
 //! dialogs. It is not a system service on purpose: screen capture goes
 //! through the user's portal, and nothing here needs root.
 //!
+//! **A packaged unit.** The `.deb` (and `nova-install.sh --system`) ship the
+//! same unit as `/usr/lib/systemd/user/nova.service`, pointing at
+//! `/usr/bin/nova-server`. When the unit there names *this* binary, nothing
+//! is written to `~/.config`: `install` and the tray only `enable` it, and a
+//! unit left in `~/.config` by an earlier per-user install (which would
+//! shadow the packaged one) is removed. `uninstall` then disables it and
+//! leaves the file to the package manager.
+//!
 //! Its logs go to `nova.log` (the host writes it itself, `crate::debug`), and
 //! the journal gets a copy: `journalctl --user -u nova`.
 
@@ -44,8 +52,42 @@ fn enabled_link() -> PathBuf {
     user_unit_dir().join("graphical-session.target.wants").join(UNIT_NAME)
 }
 
+/// Where packages put user units, in systemd's search order (an admin's
+/// `/etc` copy first).
+const PACKAGED_UNIT_DIRS: &[&str] = &["/etc/systemd/user", "/usr/local/lib/systemd/user", "/usr/lib/systemd/user"];
+
+/// The marker every unit Nova writes carries, so only our own file in
+/// `~/.config` is ever removed.
+const UNIT_DESCRIPTION: &str = "Description=Nova game-streaming host";
+
+/// Does this unit text start `exe`?
+fn unit_runs(text: &str, exe: &Path) -> bool {
+    text.lines().any(|line| {
+        let Some(cmd) = line.trim().strip_prefix("ExecStart=") else { return false };
+        let cmd = cmd.trim();
+        cmd == quote_exec(exe) || cmd == exe.to_string_lossy() || cmd.split_whitespace().next() == Some(&*exe.to_string_lossy())
+    })
+}
+
+/// A unit installed by a package that starts this binary.
+fn packaged_unit_for(exe: &Path) -> Option<PathBuf> {
+    PACKAGED_UNIT_DIRS.iter().map(|d| Path::new(d).join(UNIT_NAME)).find(|p| {
+        std::fs::read_to_string(p).map(|t| unit_runs(&t, exe)).unwrap_or(false)
+    })
+}
+
+fn packaged_unit() -> Option<PathBuf> {
+    packaged_unit_for(&this_exe().ok()?)
+}
+
+/// The unit file in `~/.config`, if Nova wrote it.
+fn our_user_unit() -> Option<PathBuf> {
+    let path = unit_path();
+    std::fs::read_to_string(&path).ok().filter(|t| t.contains(UNIT_DESCRIPTION)).map(|_| path)
+}
+
 pub fn is_installed() -> bool {
-    unit_path().is_file()
+    unit_path().is_file() || packaged_unit().is_some()
 }
 
 pub fn is_enabled() -> bool {
@@ -129,6 +171,15 @@ fn this_exe() -> Result<PathBuf, String> {
 /// place.
 fn write_unit() -> Result<PathBuf, String> {
     let exe = this_exe()?;
+    if let Some(packaged) = packaged_unit_for(&exe) {
+        // The package's unit is the one to use; ours would shadow it.
+        if let Some(stale) = our_user_unit() {
+            std::fs::remove_file(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
+            println!("🧹 Removed {} (an earlier install's unit; the package provides {}).", stale.display(), packaged.display());
+        }
+        systemctl(&["daemon-reload"])?;
+        return Ok(packaged);
+    }
     let path = unit_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -183,6 +234,17 @@ pub fn command(action: &str) -> i32 {
             }
         },
         "uninstall" => {
+            if our_user_unit().is_none() {
+                if let Some(packaged) = packaged_unit() {
+                    let _ = systemctl(&["disable", "--now", UNIT_NAME]);
+                    let _ = std::fs::remove_file(enabled_link());
+                    println!(
+                        "✅ Nova no longer starts at sign-in. ({} belongs to the package and stays until it is removed.)",
+                        packaged.display()
+                    );
+                    return 0;
+                }
+            }
             if !is_installed() {
                 println!("ℹ️  No {} to remove.", unit_path().display());
                 return 0;
@@ -200,7 +262,11 @@ pub fn command(action: &str) -> i32 {
         }
         "status" => {
             let active = systemctl(&["is-active", "--quiet", UNIT_NAME]).is_ok();
-            println!("unit:      {}{}", unit_path().display(), if is_installed() { "" } else { " (not installed)" });
+            match (our_user_unit(), packaged_unit()) {
+                (Some(p), _) => println!("unit:      {}", p.display()),
+                (None, Some(p)) => println!("unit:      {} (from the package)", p.display()),
+                (None, None) => println!("unit:      {} (not installed)", unit_path().display()),
+            }
             println!("at sign-in: {}", if is_enabled() { "yes" } else { "no" });
             println!("running:   {}", if active { "yes (as the unit)" } else { "not as the unit" });
             println!("log:       {}", crate::debug::log_path().display());
@@ -232,6 +298,16 @@ mod tests {
         assert!(text.contains("ExecStart=\"/home/u/.local/lib/nova/nova-server\"\n"));
         assert!(text.contains(&format!("RestartPreventExitStatus={EXIT_ALREADY_RUNNING}\n")));
         assert!(text.contains("WantedBy=graphical-session.target\n"));
+    }
+
+    #[test]
+    fn a_packaged_unit_is_recognised_by_its_exec_line() {
+        let exe = Path::new("/usr/bin/nova-server");
+        assert!(unit_runs(&unit_text(exe), exe));
+        assert!(unit_runs("[Service]\nExecStart=/usr/bin/nova-server\n", exe));
+        assert!(unit_runs("ExecStart=/usr/bin/nova-server --flag\n", exe));
+        assert!(!unit_runs(&unit_text(Path::new("/home/u/.local/lib/nova/nova-server")), exe));
+        assert!(!unit_runs("ExecStartPre=/usr/bin/nova-server\n", exe));
     }
 
     /// `systemd-analyze verify` on the generated unit, where it exists (CI
